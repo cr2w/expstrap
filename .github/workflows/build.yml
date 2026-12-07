@@ -50,8 +50,17 @@ jobs:
           cmake -B build-${{ matrix.arch }} -G Ninja -DCMAKE_BUILD_TYPE=Release -DEXPSTRAP_BUILD_TESTS=ON -DEXPSTRAP_BUILD_SAMPLES=ON
 
       - name: Build expstrap, expstrap-thumbsvc, tests, and sample plugins
+        shell: pwsh
         run: |
-          cmake --build build-${{ matrix.arch }} --config Release --parallel
+          cmake --build build-${{ matrix.arch }} --config Release --parallel 2>&1 | Tee-Object -FilePath build-ci-${{ matrix.arch }}.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ matrix.arch }}
+          path: build-ci-${{ matrix.arch }}.log
 
       - name: Generate crash/codec fixtures & run unit + cold-start (<300 ms) smoke tests
         if: matrix.can_execute

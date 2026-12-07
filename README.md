@@ -1,6 +1,6 @@
 # expstrap
 
-fast, lightweight, portable windows explorer replacement (`0.0.3`).
+fast, lightweight, portable windows explorer replacement (`0.0.4`).
 
 ## what it is
 
@@ -19,7 +19,7 @@ fast, lightweight, portable windows explorer replacement (`0.0.3`).
 
 ## run portable
 
-1. download `expstrap-0.0.3-win-x64.zip` or `expstrap-0.0.3-win-arm64.zip` from [releases](https://github.com/shipri/expstrap/releases).
+1. download `expstrap-0.0.4-win-x64.zip` or `expstrap-0.0.4-win-arm64.zip` from [releases](https://github.com/shipri/expstrap/releases).
 2. extract anywhere — no installer, no admin.
 3. double-click `expstrap.exe`.
 
@@ -54,7 +54,7 @@ docs:
 
 - [x] `0.0.1-alpha` — core shell, tabs, dual-pane, `ifileoperation`, two-layer context menu, search, plugins, portable release
 - [x] `0.0.2-alpha` — `expstrap-thumbsvc.exe` crash isolation, hardened previews, cascading submenus, borderless chrome, settings window, 14 themes, multi-rename, archive/remote browsing, `x64` + `arm64` portable releases
-- [x] `0.0.3` — stable: experimental open/save dialog interception (ui automation, win10+11), zero-startup-index search, known-folder quick access, folder-view stability fixes
+- [x] `0.0.4` — stable: experimental open/save dialog interception (ui automation, win10+11), zero-startup-index search, known-folder quick access, folder-view stability fixes
 - [ ] `0.1.0-beta` — indexed content search, cloud provider status badges, multi-tab workspace profiles
 
 ## license

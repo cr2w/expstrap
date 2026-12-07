@@ -99,10 +99,14 @@ void MainViewModel::initialize_startup(std::string_view cli_folder) {
         }
     } else if (startup == "default-folder" && !env_.settings().default_start_folder.empty()) {
         new_tab(env_.settings().default_start_folder);
+    } else {
+        // "open-home" (and any unknown value): always land on the Home page, never on the
+        // custom startup folder — that was the bug where Home couldn't be configured.
+        new_tab("shell:Home");
     }
 
     if (tabs_.empty()) {
-        new_tab(env_.settings().default_start_folder);
+        new_tab("shell:Home");
     }
 
     // Merge any plugin-contributed custom columns into tabs
@@ -170,6 +174,17 @@ void MainViewModel::new_tab(std::string_view path) {
     active_tab_ = tabs_.size() - 1;
     right_pane_focused_ = false;
     refresh_preview();
+}
+
+void MainViewModel::open_home_tab_singleton() {
+    // Win+E: never stack duplicate Home tabs — activate the existing one if present.
+    for (size_t i = 0; i < tabs_.size(); ++i) {
+        if (tabs_[i].current_path == "shell:Home") {
+            select_tab(i);
+            return;
+        }
+    }
+    new_tab("shell:Home");
 }
 
 void MainViewModel::reopen_closed_tab() {
@@ -954,7 +969,16 @@ void MainViewModel::cmd_paste() {
 void MainViewModel::cmd_delete_selection(bool permanent) {
     const auto sel = selected_paths();
     if (sel.empty()) return;
-    const auto res = coordinator_.delete_items(sel, !permanent);
+    // §4: `delete_to_recycle_bin=false` makes even plain Delete permanent;
+    //     `ask_before_permanent_delete` and `multi_delete_confirm_threshold` guard the blast radius.
+    const bool force_perm = permanent || !env_.settings().delete_to_recycle_bin;
+    const bool count_guard = static_cast<int>(sel.size()) >= std::max(2, env_.settings().multi_delete_confirm_threshold);
+    if (force_perm && (env_.settings().ask_before_permanent_delete || count_guard)) {
+        pending_permanent_delete_ = sel;
+        overlay_ = ActiveOverlay::ConfirmPermanentDelete;
+        return;
+    }
+    const auto res = coordinator_.delete_items(sel, !force_perm);
     if (!res.success) {
         file_op_dialog_.error_title = "Delete failed";
         file_op_dialog_.error_detail = res.error_message;
@@ -964,6 +988,25 @@ void MainViewModel::cmd_delete_selection(bool permanent) {
         overlay_ = ActiveOverlay::FileOpErrorDialog;
     } else {
         status_message_ = permanent ? "Deleted permanently" : "Moved to Recycle Bin";
+    }
+    refresh_current();
+}
+
+void MainViewModel::confirm_pending_permanent_delete(bool accept) {
+    const auto pending = pending_permanent_delete_;
+    pending_permanent_delete_.clear();
+    overlay_ = ActiveOverlay::None;
+    if (!accept || pending.empty()) return;
+    const auto res = coordinator_.delete_items(pending, false);
+    if (!res.success) {
+        file_op_dialog_.error_title = "Delete failed";
+        file_op_dialog_.error_detail = res.error_message;
+        file_op_dialog_.retry_sources = pending;
+        file_op_dialog_.retry_dest = focused_pane().current_path;
+        file_op_dialog_.retry_is_move = false;
+        overlay_ = ActiveOverlay::FileOpErrorDialog;
+    } else {
+        status_message_ = "Deleted permanently";
     }
     refresh_current();
 }

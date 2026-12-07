@@ -435,7 +435,7 @@ const std::vector<SettingDescriptor>& SettingsCatalog::all_descriptors() {
         {"advanced.dual_pane",          "Advanced", "Dual-Pane Split View Active",    "Show side-by-side commander panes (F3)", SettingControlKind::Toggle, {}},
 
         // 12. About (2)
-        {"about.version",               "About", "expstrap Version",                 "0.0.3 (Portable x64 + ARM64)", SettingControlKind::Action, {}},
+        {"about.version",               "About", "expstrap Version",                 "0.0.4 (Portable x64 + ARM64)", SettingControlKind::Action, {}},
         {"about.license",               "About", "Open-Source License",              "MIT License — Copyright (c) 2026 shipri (Zero Telemetry)", SettingControlKind::Action, {}},
     };
     return kAll;
@@ -579,7 +579,7 @@ std::string SettingsCatalog::format_value(const AppSettings& s, std::string_view
     if (id == "advanced.customize_mode")     return yn(s.customize_mode_overlay);
     if (id == "advanced.dual_pane")          return yn(s.dual_pane);
 
-    if (id == "about.version")               return "0.0.3";
+    if (id == "about.version")               return "0.0.4";
     if (id == "about.license")               return "MIT";
     return "";
 }

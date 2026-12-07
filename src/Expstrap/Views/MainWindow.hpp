@@ -12,6 +12,7 @@
 ///          and Tray `WH_KEYBOARD_LL` `Win+E` Interceptor
 
 #include "../ViewModels/ExplorerState.hpp"
+#include "../Shell/MediaPlayback.hpp"
 
 #include <chrono>
 #include <functional>
@@ -78,6 +79,27 @@ struct HitZone {
         QuickViewZoomOut,
         QuickViewScrubBar,
         QuickViewOpenExternal,
+        QuickViewBlocker,
+        QuickViewPlayPause,
+        QuickViewMuteToggle,
+        QuickViewVolumeDown,
+        QuickViewVolumeUp,
+        PreviewPaneClose,
+        SettingsDropdownOption,
+        FileOpErrorRetry,
+        FileOpErrorClose,
+        UntrustedRunOnce,
+        UntrustedTrust,
+        UntrustedCancel,
+        ConfirmDeleteYes,
+        ConfirmDeleteNo,
+        GenericOverlayClose,
+        ThemeEditorOpenBtn,
+        SizesToggleBtn,
+        PanelToggleBtn,
+        ViewGridBtn,
+        DualIconBtn,
+        SettingsGearBtn,
         CustomizeZoneTarget,
         EditorActionBtn,
         OverlayCloseBtn
@@ -127,6 +149,26 @@ private:
     float qv_drag_off_x_ = 0.0f;
     float qv_drag_off_y_ = 0.0f;
 
+    // Quick View media playback (MCI child window; §2.5 real audio/video playback, 0.0.4)
+    shell::MediaPlayback quickview_media_;
+    std::string media_open_attempted_for_;
+    bool media_open_failed_ = false;
+
+    // File drag-out gesture (left-button drag from a selected file row; §24)
+    bool file_drag_maybe_ = false;
+#if defined(_WIN32)
+    POINT file_drag_start_{};
+#else
+    struct { long x = 0, y = 0; } file_drag_start_{};
+#endif
+    size_t file_drag_index_ = static_cast<size_t>(-1);
+
+    // OLE drop target for files dropped onto the window (§25: copy into the folder on screen)
+    void* drop_target_ = nullptr; // shell::DropTarget* (OLE IDropTarget, §25)
+
+    // Window title path cache (settings show_full_path_in_title)
+    std::string last_title_path_;
+
     // Context menu editor draft fields
     std::string draft_menu_label_ = "Open in PowerShell";
     std::string draft_menu_cmd_   = "powershell.exe";
@@ -173,6 +215,10 @@ private:
     void render_settings_window(ID2D1SolidColorBrush* br, float win_w, float win_h);
     void render_multi_rename_dialog(ID2D1SolidColorBrush* br, float win_w, float win_h);
     void render_customize_overlay(float win_w, float win_h);
+    void sync_quickview_media(const D2D1_RECT_F& stage);
+    void close_quickview_media();
+    float measure_text_width(IDWriteTextFormat* fmt, std::string_view utf8);
+    void update_window_title();
 
     void on_left_click(float px, float py, bool double_click, bool ctrl, bool shift);
     void on_middle_click(float px, float py);

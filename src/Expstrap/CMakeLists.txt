@@ -4,6 +4,7 @@ add_library(ExpstrapRuntime STATIC
     Shell/ShellEnumerator.cpp
     Shell/ShellFileOperations.cpp
     Shell/ShellContextMenu.cpp
+    Shell/MediaPlayback.cpp
     Shell/ThumbnailCache.cpp
     Shell/FilePickerInterceptor.cpp
     Shell/FileDialogInjection.cpp
@@ -40,6 +41,7 @@ if (WIN32)
             comctl32
             uiautomationcore
             d2d1
+            winmm
             dwrite
             windowscodecs
             dwmapi

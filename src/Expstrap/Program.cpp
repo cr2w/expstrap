@@ -1,5 +1,5 @@
 /// @file Program.cpp
-/// @brief Entry point for `expstrap.exe` (`0.0.3`).
+/// @brief Entry point for `expstrap.exe` (`0.0.4`).
 ///        Installs atomic single-instance crash coordinator (`crash-YYYYMMDD-HHMMSS.log`, zero mojibake,
 ///        Open Folder & Restart actions), handles `--ifeo-shim` (`DEBUG_ONLY_THIS_PROCESS` bypass!),
 ///        `--apply-ifeo` / `--remove-ifeo` elevated helpers, initializes COM STA + portable data dir,
@@ -263,7 +263,7 @@ int app_main(const std::vector<std::string>& args, int cmd_show) {
             return run_headless_smoke_test();
         }
         if (a == "--version" || a == "-v") {
-            std::printf("expstrap 0.0.3\n");
+            std::printf("expstrap 0.0.4\n");
             return 0;
         }
         if (a == "--apply-ifeo" || a == "--remove-ifeo") {

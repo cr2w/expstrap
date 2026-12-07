@@ -2,6 +2,7 @@
 #include "../Shell/WinUtils.hpp"
 #include "../Shell/FilePickerInterceptor.hpp"
 #include "../Shell/FileDialogInjection.hpp"
+#include "../Shell/FileDrop.hpp"
 #include "Expstrap/Core/SettingsCatalog.hpp"
 
 #include <algorithm>
@@ -27,6 +28,7 @@ constexpr UINT WM_EXPSTRAP_LIGHT_REPAINT = WM_APP + 44;
 constexpr UINT_PTR TIMER_SUBMENU_HOVER = 0xE571;
 constexpr UINT_PTR TIMER_PREVIEW_DEBOUNCE = 0xE572;
 constexpr UINT_PTR TIMER_FS_DEBOUNCE      = 0xE573;
+constexpr UINT_PTR TIMER_QUICKVIEW_MEDIA   = 0xE574;
 constexpr int  HOTKEY_GLOBAL_SUMMON   = 0xE570;
 
 // Optional low-level Win+E hook (ONLY installed when user explicitly enables Settings -> Integration -> Intercept Win+E!)
@@ -104,6 +106,79 @@ void draw_utf8_text(
         rect,
         brush,
         D2D1_DRAW_TEXT_OPTIONS_CLIP);
+}
+
+float MainWindow::measure_text_width(IDWriteTextFormat* fmt, std::string_view utf8) {
+    if (!dwrite_factory_ || !fmt || utf8.empty()) return 0.0f;
+    const std::wstring wide = win::utf8_to_wide(utf8);
+    IDWriteTextLayout* layout = nullptr;
+    DWRITE_TEXT_METRICS metrics{};
+    if (FAILED(dwrite_factory_->CreateTextLayout(wide.c_str(), static_cast<UINT32>(wide.size()),
+                                                 fmt, 4096.0f, 64.0f, &layout)) || !layout) {
+        return static_cast<float>(utf8.size()) * 7.0f;
+    }
+    layout->GetMetrics(&metrics);
+    const float w = metrics.width;
+    layout->Release();
+    return w;
+}
+
+void MainWindow::close_quickview_media() {
+#if defined(_WIN32)
+    if (hwnd_) KillTimer(hwnd_, TIMER_QUICKVIEW_MEDIA);
+#endif
+    quickview_media_.close();
+    media_open_attempted_for_.clear();
+    media_open_failed_ = false;
+}
+
+void MainWindow::sync_quickview_media(const D2D1_RECT_F& stage) {
+    auto& qv = vm_.quick_view();
+#if defined(_WIN32)
+    const bool is_video = qv.data.type == core::PreviewType::Video || qv.data.type == core::PreviewType::AudioVideo;
+    const bool is_audio = qv.data.type == core::PreviewType::Audio;
+    if (!is_video && !is_audio) { close_quickview_media(); return; }
+    if (is_video && !vm_.env().settings().preview_video) { close_quickview_media(); return; }
+
+    if (media_open_attempted_for_ != qv.target_path) {
+        close_quickview_media();
+        media_open_attempted_for_ = qv.target_path;
+        media_open_failed_ = false;
+        qv.media_volume = qv.media_volume <= 0.0f ? 0.85f : qv.media_volume;
+        const bool ok = quickview_media_.open(qv.target_path, is_video, hwnd_,
+                                              static_cast<int>(stage.left), static_cast<int>(stage.top),
+                                              static_cast<int>(stage.right - stage.left),
+                                              static_cast<int>(stage.bottom - stage.top));
+        if (ok) {
+            quickview_media_.set_volume(static_cast<int>(qv.media_volume * 1000.0f));
+            quickview_media_.set_mute(qv.media_muted);
+            SetTimer(hwnd_, TIMER_QUICKVIEW_MEDIA, 250, nullptr);
+        } else {
+            media_open_failed_ = true;
+        }
+    }
+    quickview_media_.set_rect(static_cast<int>(stage.left), static_cast<int>(stage.top),
+                              static_cast<int>(stage.right - stage.left),
+                              static_cast<int>(stage.bottom - stage.top));
+    const bool modal_up = vm_.is_context_menu_open() || vm_.active_overlay() != vm::ActiveOverlay::None || vm_.is_customize_mode();
+    quickview_media_.set_visible(!modal_up);
+#else
+    (void)stage;
+#endif
+}
+
+void MainWindow::update_window_title() {
+#if defined(_WIN32)
+    const auto& pane = vm_.focused_pane();
+    const std::string path = pane.is_home() ? std::string("Home") : pane.current_path;
+    if (path == last_title_path_) return;
+    last_title_path_ = path;
+    const std::string title = vm_.env().settings().show_full_path_in_title && !pane.is_home()
+        ? (path + "  —  expstrap")
+        : std::string("expstrap");
+    const std::wstring wtitle = win::utf8_to_wide(title);
+    if (hwnd_) SetWindowTextW(hwnd_, wtitle.c_str());
+#endif
 }
 
 const shell::UnifiedMenuItem* resolve_submenu_parent(
@@ -462,6 +537,53 @@ void MainWindow::draw_vector_icon(
     } else if (icon_id == "trash") {
         rt_->DrawRectangle({x + 3.5f, y + 4.5f, x + sz - 3.5f, y + sz - 2}, br, sw);
         rt_->DrawLine({x + 2, y + 4.5f}, {x + sz - 2, y + 4.5f}, br, sw);
+    } else if (icon_id == "play") {
+        const D2D1_POINT_2F a{x + sz * 0.32f, y + sz * 0.18f}, b{x + sz * 0.32f, y + sz * 0.82f}, c{x + sz * 0.84f, y + sz * 0.50f};
+        rt_->DrawLine(a, b, br, sw); rt_->DrawLine(b, c, br, sw); rt_->DrawLine(c, a, br, sw);
+    } else if (icon_id == "pause") {
+        const float bw = sz * 0.18f;
+        rt_->FillRectangle({x + sz * 0.28f, y + sz * 0.20f, x + sz * 0.28f + bw, y + sz * 0.80f}, br);
+        rt_->FillRectangle({x + sz * 0.56f, y + sz * 0.20f, x + sz * 0.56f + bw, y + sz * 0.80f}, br);
+    } else if (icon_id == "volume") {
+        rt_->DrawLine({x + 2.0f, y + sz * 0.40f}, {x + sz * 0.38f, y + sz * 0.40f}, br, sw);
+        rt_->DrawLine({x + 2.0f, y + sz * 0.62f}, {x + sz * 0.38f, y + sz * 0.62f}, br, sw);
+        rt_->DrawLine({x + sz * 0.38f, y + sz * 0.24f}, {x + sz * 0.38f, y + sz * 0.78f}, br, sw);
+        rt_->DrawEllipse(D2D1::Ellipse({x + sz * 0.55f, y + sz * 0.51f}, sz * 0.14f, sz * 0.18f), br, sw);
+        rt_->DrawEllipse(D2D1::Ellipse({x + sz * 0.68f, y + sz * 0.51f}, sz * 0.22f, sz * 0.30f), br, sw);
+    } else if (icon_id == "mute") {
+        rt_->DrawLine({x + 2.0f, y + sz * 0.40f}, {x + sz * 0.36f, y + sz * 0.40f}, br, sw);
+        rt_->DrawLine({x + 2.0f, y + sz * 0.62f}, {x + sz * 0.36f, y + sz * 0.62f}, br, sw);
+        rt_->DrawLine({x + sz * 0.36f, y + sz * 0.24f}, {x + sz * 0.36f, y + sz * 0.78f}, br, sw);
+        rt_->DrawLine({x + sz * 0.56f, y + sz * 0.38f}, {x + sz * 0.88f, y + sz * 0.64f}, br, sw);
+        rt_->DrawLine({x + sz * 0.88f, y + sz * 0.38f}, {x + sz * 0.56f, y + sz * 0.64f}, br, sw);
+    } else if (icon_id == "view_grid") {
+        const float c = sz * 0.16f, g = sz * 0.10f;
+        rt_->DrawRectangle({x + c, y + c, x + c + sz * 0.28f, y + c + sz * 0.28f}, br, sw);
+        rt_->DrawRectangle({x + sz - c - sz * 0.28f, y + c, x + sz - c, y + c + sz * 0.28f}, br, sw);
+        rt_->DrawRectangle({x + c, y + sz - c - sz * 0.28f, x + c + sz * 0.28f, y + sz - c}, br, sw);
+        rt_->DrawRectangle({x + sz - c - sz * 0.28f, y + sz - c - sz * 0.28f, x + sz - c, y + sz - c}, br, sw);
+        (void)g;
+    } else if (icon_id == "dual_pane") {
+        rt_->DrawRectangle({x + 1.5f, y + 2.5f, x + sz - 1.5f, y + sz - 2.5f}, br, sw);
+        rt_->DrawLine({x + sz * 0.5f, y + 2.5f}, {x + sz * 0.5f, y + sz - 2.5f}, br, sw);
+    } else if (icon_id == "sizes") {
+        // Ascending bar chart = size column emphasis
+        const float bw = sz * 0.14f;
+        rt_->FillRectangle({x + sz * 0.14f, y + sz * 0.62f, x + sz * 0.14f + bw, y + sz * 0.86f}, br);
+        rt_->FillRectangle({x + sz * 0.40f, y + sz * 0.40f, x + sz * 0.40f + bw, y + sz * 0.86f}, br);
+        rt_->FillRectangle({x + sz * 0.66f, y + sz * 0.18f, x + sz * 0.66f + bw, y + sz * 0.86f}, br);
+    } else if (icon_id == "panel_right") {
+        rt_->DrawRectangle({x + 1.5f, y + 2.5f, x + sz - 1.5f, y + sz - 2.5f}, br, sw);
+        rt_->DrawLine({x + sz * 0.66f, y + 2.5f}, {x + sz * 0.66f, y + sz - 2.5f}, br, sw);
+    } else if (icon_id == "gear") {
+        const D2D1_ELLIPSE c{{x + sz * 0.5f, y + sz * 0.5f}, sz * 0.20f, sz * 0.20f};
+        rt_->DrawEllipse(c, br, sw);
+        for (int i = 0; i < 6; ++i) {
+            const float ang = 3.14159265f * i / 3.0f + 0.52359877f;
+            const float dx = std::cos(ang), dy = std::sin(ang);
+            rt_->DrawLine({x + sz * 0.5f + dx * sz * 0.24f, y + sz * 0.5f + dy * sz * 0.24f},
+                          {x + sz * 0.5f + dx * sz * 0.40f, y + sz * 0.5f + dy * sz * 0.40f}, br, sw);
+        }
     } else {
         // Crisp file page with folded corner
         rt_->DrawRectangle({x + 2.5f, y + 1.5f, x + sz - 2.5f, y + sz - 1.5f}, br, sw);
@@ -599,6 +721,28 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
         case WM_MOUSEMOVE: {
             mouse_x_ = static_cast<float>(GET_X_LPARAM(lp));
             mouse_y_ = static_cast<float>(GET_Y_LPARAM(lp));
+            // §24: initiate OLE drag-out when the user drags a selected file row
+            if (file_drag_maybe_ && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) {
+                const float dx = mouse_x_ - static_cast<float>(file_drag_start_.x);
+                const float dy = mouse_y_ - static_cast<float>(file_drag_start_.y);
+                if (dx * dx + dy * dy > 36.0f) {
+                    file_drag_maybe_ = false;
+                    std::vector<std::string> drag_paths;
+                    const auto& sel = vm_.selected_paths();
+                    if (!sel.empty()) drag_paths = sel;
+                    else {
+                        const auto& pane_now = vm_.focused_pane();
+                        if (file_drag_index_ < pane_now.items.size()) drag_paths.push_back(pane_now.items[file_drag_index_].full_path);
+                    }
+                    if (!drag_paths.empty()) {
+                        shell::start_file_drag_out(drag_paths, hwnd_);
+                    }
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                    return 0;
+                }
+            } else if (file_drag_maybe_) {
+                file_drag_maybe_ = false;
+            }
             if (dragging_quick_view_ && vm_.quick_view().open) {
                 vm_.quick_view().pos_x = std::max(8.0f, mouse_x_ - qv_drag_off_x_);
                 vm_.quick_view().pos_y = std::max(40.0f, mouse_y_ - qv_drag_off_y_);
@@ -621,6 +765,22 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_TIMER: {
+            if (wp == TIMER_QUICKVIEW_MEDIA) {
+                if (vm_.quick_view().open && quickview_media_.is_open()) {
+                    const uint64_t len = quickview_media_.duration_ms();
+                    const uint64_t pos = quickview_media_.position_ms();
+                    if (quickview_media_.at_end()) {
+                        quickview_media_.pause();
+                        vm_.quick_view().video_scrub_ratio = 1.0f;
+                    } else if (len > 0) {
+                        vm_.quick_view().video_scrub_ratio = std::clamp(static_cast<float>(pos) / static_cast<float>(len), 0.0f, 1.0f);
+                    }
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                } else {
+                    KillTimer(hwnd_, TIMER_QUICKVIEW_MEDIA);
+                }
+                return 0;
+            }
             if (wp == TIMER_FS_DEBOUNCE) {
                 KillTimer(hwnd_, TIMER_FS_DEBOUNCE);
                 vm_.refresh_current();
@@ -656,6 +816,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_LBUTTONUP: {
             dragging_quick_view_ = false;
+            file_drag_maybe_ = false;
             return 0;
         }
         case WM_MOUSEWHEEL: {
@@ -679,7 +840,13 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             auto& pane = vm_.focused_pane();
+            const float before = pane.scroll_y;
             pane.scroll_y = std::max(0.0f, pane.scroll_y - static_cast<float>(delta) * 0.6f);
+            if (pane.scroll_y != before) {
+                // §1 FIX: fast scrolling through video thumbnails used to enqueue one shell
+                // decode per video per flick — bump the epoch so only in-view jobs survive.
+                vm_.thumbnails().advance_viewport_epoch();
+            }
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
         }
@@ -730,6 +897,19 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
         }
+        case WM_CREATE: {
+            // §25: OLE IDropTarget — accepts HDROP **and** CIDA (7-Zip/shell PIDL arrays)
+            OleInitialize(nullptr); // IDropTarget registration requires OLE on this thread
+            drop_target_ = new shell::DropTarget([this](const std::vector<std::string>& paths) {
+                if (vm_.focused_pane().is_home()) return;
+                shell::Win32ShellFileOperation ops(hwnd_);
+                ops.copy_items(paths, vm_.focused_pane().current_path, core::ConflictResolution::RenameWithSuffix);
+                vm_.refresh_current();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            });
+            RegisterDragDrop(hwnd_, static_cast<IDropTarget*>(drop_target_));
+            return 0;
+        }
         case WM_DROPFILES: {
             HDROP hDrop = reinterpret_cast<HDROP>(wp);
             const UINT count = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
@@ -775,7 +955,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
             if (wp == HOTKEY_GLOBAL_SUMMON) {
                 ShowWindow(hwnd_, SW_RESTORE);
                 SetForegroundWindow(hwnd_);
-                vm_.new_tab("shell:Home");
+                vm_.open_home_tab_singleton(); // §11: reuse an existing Home tab instead of stacking
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }
             return 0;
@@ -789,9 +969,16 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_DESTROY: {
+            if (drop_target_) {
+                RevokeDragDrop(hwnd_);
+                static_cast<shell::DropTarget*>(drop_target_)->Release();
+                drop_target_ = nullptr;
+            }
             KillTimer(hwnd_, TIMER_SUBMENU_HOVER);
             KillTimer(hwnd_, TIMER_PREVIEW_DEBOUNCE);
             KillTimer(hwnd_, TIMER_FS_DEBOUNCE);
+            KillTimer(hwnd_, TIMER_QUICKVIEW_MEDIA);
+            close_quickview_media();
             UnregisterHotKey(hwnd_, HOTKEY_GLOBAL_SUMMON);
             shell::FilePickerInterceptor::instance().stop(); // §5: unhook file-picker interception promptly
             shell::FileDialogInjection::instance().unregister_hook(); // §5 (Method 2): drop the global hook promptly
@@ -816,25 +1003,32 @@ void MainWindow::render_frame() {
     cap_bar_h_ = th.metrics.titlebar_height;
     constexpr float kToolbarH   = 44.0f;
     constexpr float kStatusBarH = 26.0f;
+    const bool show_toolbar_now    = vm_.env().settings().show_toolbar;
+    const bool show_statusbar_now  = vm_.env().settings().show_status_bar;
+    const float toolbar_h   = show_toolbar_now   ? kToolbarH   : 0.0f;
+    const float statusbar_h = show_statusbar_now ? kStatusBarH : 0.0f;
 
     render_tab_bar(sz.width, 0.0f, cap_bar_h_);
-    render_nav_toolbar(sz.width, cap_bar_h_, kToolbarH);
+    if (show_toolbar_now) {
+        render_nav_toolbar(sz.width, cap_bar_h_, kToolbarH);
+    }
+    update_window_title();
 
-    const float body_y = cap_bar_h_ + kToolbarH;
-    const float body_h = std::max(0.0f, sz.height - body_y - kStatusBarH);
+    const float body_y = cap_bar_h_ + toolbar_h;
+    const float body_h = std::max(0.0f, sz.height - body_y - statusbar_h);
 
     float content_x = 0.0f;
     float content_w = sz.width;
 
     if (vm_.env().settings().show_sidebar) {
-        const float sb_w = th.metrics.sidebar_width;
+        const float sb_w = static_cast<float>(std::clamp(vm_.env().settings().sidebar_width_px, 160, 480));
         render_sidebar(0.0f, body_y, sb_w, body_h);
         content_x += sb_w;
         content_w = std::max(0.0f, content_w - sb_w);
     }
 
     if (vm_.env().settings().show_preview_pane && !vm_.active_tab().is_home()) {
-        const float pv_w = th.metrics.preview_width;
+        const float pv_w = static_cast<float>(std::clamp(vm_.env().settings().preview_width_px, 200, 640));
         if (content_w > pv_w + 260.0f) {
             content_w -= pv_w;
             render_preview_pane(content_x + content_w, body_y, pv_w, body_h);
@@ -856,7 +1050,9 @@ void MainWindow::render_frame() {
         }
     }
 
-    render_status_bar(sz.width, sz.height - kStatusBarH, kStatusBarH);
+    if (show_statusbar_now) {
+        render_status_bar(sz.width, sz.height - kStatusBarH, kStatusBarH);
+    }
 
     // Subtle paper grain / scanline option (off by default on Terminal per §2.4!)
     if (th.effects.scanlines) {
@@ -872,6 +1068,8 @@ void MainWindow::render_frame() {
 
     if (vm_.quick_view().open) {
         render_quick_view_popup(sz.width, sz.height);
+    } else {
+        close_quickview_media();
     }
     if (vm_.is_context_menu_open()) {
         render_context_menu(sz.width, sz.height);
@@ -1058,9 +1256,10 @@ void MainWindow::render_nav_toolbar(float width, float y, float h) {
         x += 34.0f;
     }
 
-    //Right-side utility buttons: View, Dual, Themes, Settings (Ctrl+,), Search
+    // Right-side utility cluster: neat mono icons (View / Dual Pane / Folder Sizes / Info Panel / Settings).
+    // Themes moved into Settings -> Appearance (Theme Gallery + In-App Theme Editor), no more pills.
     const float search_w = 196.0f;
-    const float right_btns_w = 278.0f;
+    const float right_btns_w = 200.0f;
     const float addr_w = std::max(140.0f, width - x - search_w - right_btns_w - 20.0f);
 
     const D2D1_RECT_F addr_r{x + 4.0f, y + 6.0f, x + 4.0f + addr_w, y + h - 6.0f};
@@ -1105,17 +1304,21 @@ void MainWindow::render_nav_toolbar(float width, float y, float h) {
     hit_zones_.push_back({HitZone::Kind::SearchField, sr.left, sr.top, search_w, sr.bottom - sr.top, 0, {}, false, 0});
 
     float ux = sr.right + 8.0f;
-    auto draw_pill = [&](const char* txt, float w, HitZone::Kind kind) {
-        const D2D1_RECT_F r{ux, y + 6.0f, ux + w, y + h - 6.0f};
-        draw_rect_themed(rt_, br, th, r, th.metrics.button_radius, th.colors.surface, &th.colors.border);
-        draw_utf8_text(rt_, fmt_small_, br, th.colors.text_primary, txt, {r.left + 8.0f, r.top, r.right - 4.0f, r.bottom});
-        hit_zones_.push_back({kind, r.left, r.top, w, r.bottom - r.top, 0, {}, false, 0});
-        ux += w + 5.0f;
+    const auto& focused_now = vm_.focused_pane();
+    auto draw_icon_btn = [&](const char* icon, HitZone::Kind kind, bool active) {
+        const D2D1_RECT_F r{ux, y + 6.0f, ux + 34.0f, y + h - 6.0f};
+        const bool hov = (mouse_x_ >= r.left && mouse_x_ <= r.right && mouse_y_ >= r.top && mouse_y_ <= r.bottom);
+        const core::RgbaColor fill = active ? th.colors.selection_bg : (hov ? th.colors.hover_bg : th.colors.surface);
+        draw_rect_themed(rt_, br, th, r, th.metrics.button_radius, fill, active ? &th.colors.accent : &th.colors.border);
+        draw_vector_icon(br, icon, r.left + 9.0f, r.top + (r.bottom - r.top - 16.0f) * 0.5f, 16.0f, th.colors.text_primary);
+        hit_zones_.push_back({kind, r.left, r.top, 34.0f, r.bottom - r.top, 0, {}, false, 0});
+        ux += 38.0f;
     };
-    draw_pill("View", 50.0f, HitZone::Kind::ViewModeCycle);
-    draw_pill(vm_.is_dual_pane() ? "Dual*" : "Dual", 56.0f, HitZone::Kind::DualPaneButton);
-    draw_pill("Themes", 68.0f, HitZone::Kind::ThemeButton);
-    draw_pill("Settings", 72.0f, HitZone::Kind::SettingsButton);
+    draw_icon_btn("view_grid",    HitZone::Kind::ViewModeCycle, false);
+    draw_icon_btn("dual_pane",    HitZone::Kind::DualPaneButton, vm_.is_dual_pane());
+    draw_icon_btn("sizes",        HitZone::Kind::SizesToggleBtn, focused_now.folder_sizes_view);
+    draw_icon_btn("panel_right",  HitZone::Kind::PanelToggleBtn, vm_.env().settings().show_preview_pane);
+    draw_icon_btn("gear",         HitZone::Kind::SettingsButton, false);
 
     br->Release();
 }
@@ -1274,6 +1477,19 @@ void MainWindow::render_pane(vm::TabState& pane, bool is_right_pane, float x, fl
 
     rt_->PushAxisAlignedClip({x, y, x + w, y + h}, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
+    // §16 FIX: clamp scroll to the real content height every frame (wheel overshoot at list end
+    // produced an infinite-looking scroll / blank rows).
+    {
+        const float cell_w0 = (pane.view_mode == core::ViewMode::Grid) ? 140.0f
+                            : (pane.view_mode == core::ViewMode::Tiles) ? 230.0f : 0.0f;
+        const size_t cols0 = (cell_w0 > 0.0f) ? std::max<size_t>(1, static_cast<size_t>(std::floor((w - 16.0f) / cell_w0))) : 1;
+        const float row_h0 = (cell_w0 > 0.0f) ? 114.0f : th.metrics.row_height;
+        const float list_h0 = h - ((pane.view_mode == core::ViewMode::Details) ? 28.0f : 0.0f);
+        const double rows = std::ceil(pane.items.size() / static_cast<double>(cols0));
+        const float max_scroll = std::max(0.0f, static_cast<float>(rows) * row_h0 - std::max(0.0f, list_h0));
+        pane.scroll_y = std::clamp(pane.scroll_y, 0.0f, max_scroll);
+    }
+
     float list_y = y;
     float list_h = h;
 
@@ -1317,7 +1533,15 @@ void MainWindow::render_pane(vm::TabState& pane, bool is_right_pane, float x, fl
         const D2D1_RECT_F rrect{rx, ry, rx + rw, ry + row_h - 1.0f};
 
         const bool selected = pane.selected_indices.count(idx) > 0;
-        const bool hovered  = (mouse_x_ >= rrect.left && mouse_x_ <= rrect.right && mouse_y_ >= rrect.top && mouse_y_ <= rrect.bottom);
+        const auto& qv_state = vm_.quick_view();
+        const bool qv_open = qv_state.open;
+        const bool modal_up = vm_.is_context_menu_open()
+            || vm_.active_overlay() != vm::ActiveOverlay::None
+            || vm_.is_customize_mode()
+            || (qv_open && mouse_x_ >= qv_state.pos_x && mouse_x_ <= qv_state.pos_x + qv_state.width
+                && mouse_y_ >= qv_state.pos_y && mouse_y_ <= qv_state.pos_y + qv_state.height);
+        const bool hovered  = !modal_up
+            && mouse_x_ >= rrect.left && mouse_x_ <= rrect.right && mouse_y_ >= rrect.top && mouse_y_ <= rrect.bottom;
 
         if (selected) {
             draw_rect_themed(rt_, br, th, rrect, th.metrics.button_radius, th.colors.selection_bg, &th.colors.accent);
@@ -1348,8 +1572,13 @@ void MainWindow::render_pane(vm::TabState& pane, bool is_right_pane, float x, fl
                 }
             }
 
+            std::string display_name = entry.name;
+            if (!vm_.env().settings().show_file_extensions && !entry.is_directory) {
+                const size_t dot = display_name.find_last_of('.');
+                if (dot != std::string::npos && dot > 0) display_name = display_name.substr(0, dot);
+            }
             draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary,
-                           entry.name,
+                           display_name,
                            {rrect.left + 6.0f, rrect.top + 66.0f, rrect.right - 6.0f, rrect.top + 88.0f});
             draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted,
                            entry.is_directory ? "Folder" : entry.formatted_size(),
@@ -1373,9 +1602,14 @@ void MainWindow::render_pane(vm::TabState& pane, bool is_right_pane, float x, fl
                 float text_pad = 0.0f;
                 if (col.id == "name") {
                     text_pad = 22.0f;
+                    std::string dn = entry.name;
+                    if (!vm_.env().settings().show_file_extensions && !entry.is_directory) {
+                        const size_t dot = dn.find_last_of('.');
+                        if (dot != std::string::npos && dot > 0) dn = dn.substr(0, dot);
+                    }
                     cell = (pane.is_renaming && pane.rename_index == idx)
                         ? (pane.rename_buffer + "|")
-                        : entry.name;
+                        : dn;
                 } else if (col.id == "size") cell = entry.formatted_size();
                 else if (col.id == "type") cell = entry.type_label;
                 else if (col.id == "modified") cell = entry.formatted_modified();
@@ -1421,6 +1655,18 @@ void MainWindow::render_preview_pane(float x, float y, float w, float h) {
     br->SetColor(to_d2d(th.colors.border));
     rt_->DrawLine({x, y}, {x, y + h}, br, 1.0f);
 
+    // §15: explicit close button (persistent hide; Space / Alt+P toggles back)
+    const D2D1_RECT_F pclose{x + w - 30.0f, y + 10.0f, x + w - 8.0f, y + 30.0f};
+    {
+        const bool hov = (mouse_x_ >= pclose.left && mouse_x_ <= pclose.right && mouse_y_ >= pclose.top && mouse_y_ <= pclose.bottom);
+        draw_rect_themed(rt_, br, th, pclose, 4.0f, hov ? th.colors.hover_bg : th.colors.surface_alt, &th.colors.border);
+        const float cxp = (pclose.left + pclose.right) * 0.5f, cyp = (pclose.top + pclose.bottom) * 0.5f;
+        br->SetColor(to_d2d(th.colors.text_primary));
+        rt_->DrawLine({cxp - 4.0f, cyp - 4.0f}, {cxp + 4.0f, cyp + 4.0f}, br, 1.3f);
+        rt_->DrawLine({cxp + 4.0f, cyp - 4.0f}, {cxp - 4.0f, cyp + 4.0f}, br, 1.3f);
+        hit_zones_.push_back({HitZone::Kind::PreviewPaneClose, pclose.left, pclose.top, 22.0f, 20.0f, 0, {}, false, 0});
+    }
+
     const auto& pv = vm_.current_preview();
     if (pv.type == core::PreviewType::None) {
         draw_utf8_text(rt_, fmt_body_, br, th.colors.text_muted, "Select or Middle-Click a file to Quick View",
@@ -1437,7 +1683,9 @@ void MainWindow::render_preview_pane(float x, float y, float w, float h) {
 
     const bool video_pane_ok = (pv.type == core::PreviewType::Video || pv.type == core::PreviewType::AudioVideo)
         && vm_.env().settings().preview_video;
-    if ((pv.type == core::PreviewType::Image || video_pane_ok) && !pv.image_path.empty()) {
+    // §22: preview_images gates image poster frames in the info pane
+    const bool image_pane_ok = (pv.type == core::PreviewType::Image) && vm_.env().settings().preview_images;
+    if ((image_pane_ok || video_pane_ok) && !pv.image_path.empty()) {
         shell::RgbaIconBitmap bmp;
         if (vm_.thumbnails().try_get_or_request_thumbnail_async(pv.image_path, 256, bmp, shell::ThumbnailPriority::Visible, false) && bmp.width > 0 && bmp.height > 0) {
             const float max_w = w - 28.0f;
@@ -1499,11 +1747,22 @@ void MainWindow::render_preview_pane(float x, float y, float w, float h) {
             ly += 19.0f;
         }
     } else if (!pv.text_body.empty() && cy + 40.0f < y + h) {
-        const D2D1_RECT_F box{x + 12.0f, cy + 6.0f, x + w - 12.0f, y + h - 12.0f};
-        draw_rect_themed(rt_, br, th, box, 4.0f, th.colors.background, &th.colors.border);
-        draw_utf8_text(rt_, fmt_mono_, br, th.colors.text_primary,
-                       pv.text_body.substr(0, 2800),
-                       {box.left + 8.0f, box.top + 6.0f, box.right - 8.0f, box.bottom - 6.0f});
+        if (vm_.env().settings().preview_text_and_lrc) {
+            const D2D1_RECT_F box{x + 12.0f, cy + 6.0f, x + w - 12.0f, y + h - 12.0f};
+            draw_rect_themed(rt_, br, th, box, 4.0f, th.colors.background, &th.colors.border);
+            const size_t limit_mb = static_cast<size_t>(std::max(1, vm_.env().settings().preview_size_limit_mb));
+            const size_t limit_bytes = limit_mb * 1024ull * 1024ull;
+            const std::string body_txt = pv.text_body.size() > limit_bytes
+                ? pv.text_body.substr(0, limit_bytes) + "\n... (truncated at preview size limit)"
+                : pv.text_body.substr(0, 2800);
+            draw_utf8_text(rt_, fmt_mono_, br, th.colors.text_primary,
+                           body_txt,
+                           {box.left + 8.0f, box.top + 6.0f, box.right - 8.0f, box.bottom - 6.0f});
+        } else {
+            draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted,
+                           "Text preview disabled in Settings (previewTextAndLrc).",
+                           {x + 14.0f, cy + 8.0f, x + w - 14.0f, cy + 32.0f});
+        }
     }
 
     br->Release();
@@ -1520,6 +1779,11 @@ void MainWindow::render_quick_view_popup(float win_w, float win_h) {
     qv.pos_x = std::clamp(qv.pos_x, 8.0f, std::max(8.0f, win_w - qv.width - 8.0f));
     qv.pos_y = std::clamp(qv.pos_y, 38.0f, std::max(38.0f, win_h - qv.height - 28.0f));
     const D2D1_RECT_F box{qv.pos_x, qv.pos_y, qv.pos_x + qv.width, qv.pos_y + qv.height};
+
+    // §7 FIX: the popup swallows ALL mouse input in its rect. Without this, clicks/hover fell
+    // through to the file list behind it (selection changes, hover highlight) which made Quick
+    // View unusable. Buttons/sliders pushed later win over this blocker (reverse zone iteration).
+    hit_zones_.push_back({HitZone::Kind::QuickViewBlocker, box.left, box.top, box.right - box.left, box.bottom - box.top, 0, {}, false, 0});
 
     // Subtle elevation shadow + crisp themed card
     br->SetColor(D2D1::ColorF(0, 0, 0, 0.35f));
@@ -1568,32 +1832,33 @@ void MainWindow::render_quick_view_popup(float win_w, float win_h) {
             draw_utf8_text(rt_, fmt_body_, br, th.colors.text_muted,
                            "Video preview disabled in Settings (previewVideo).",
                            {stage.left + 16.0f, stage.top + 20.0f, stage.right - 16.0f, stage.top + 48.0f});
-        } else {
-        shell::RgbaIconBitmap bmp;
-        if (vm_.thumbnails().try_get_or_request_thumbnail_async(qv.target_path, 384, bmp, shell::ThumbnailPriority::Visible, false) && bmp.width > 0 && bmp.height > 0) {
-            const float fit = std::min((stage.right - stage.left - 16.0f) / bmp.width, (stage.bottom - stage.top - 64.0f) / bmp.height);
-            const float dw = bmp.width * fit, dh = bmp.height * fit;
-            const float ix = (stage.left + stage.right - dw) * 0.5f;
-            draw_bgra_bitmap(bmp, {ix, stage.top + 8.0f, ix + dw, stage.top + 8.0f + dh});
-        } else {
+            sync_quickview_media(stage);
+        } else if (media_open_failed_) {
+            sync_quickview_media(stage);
             draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary,
-                           "Video Stream Inspector (" + (qv.data.media_codec.empty() ? "ISO-BMFF" : qv.data.media_codec) + ")",
-                           {stage.left + 16.0f, stage.top + 20.0f, stage.right - 16.0f, stage.top + 48.0f});
-        }
-        float my = stage.bottom - 74.0f;
-        for (const auto& [k, v] : qv.data.metadata_kv) {
-            if (my + 16.0f > stage.bottom - 4.0f) break;
-            draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary, k + ": " + v, {stage.left + 14.0f, my, stage.right - 14.0f, my + 16.0f});
-            my += 17.0f;
-        }
+                           "Video codec unsupported on this PC",
+                           {stage.left + 16.0f, stage.top + 18.0f, stage.right - 16.0f, stage.top + 44.0f});
+            draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted,
+                           "Tried the built-in Windows MCI decoder (mpegvideo + auto). Install the codec (e.g. K-Lite / Windows Media Feature Pack) or press 'Open App' to play in your default player.",
+                           {stage.left + 16.0f, stage.top + 48.0f, stage.right - 16.0f, stage.top + 96.0f});
+            float my = stage.bottom - 74.0f;
+            for (const auto& [k, v] : qv.data.metadata_kv) {
+                if (my + 16.0f > stage.bottom - 4.0f) break;
+                draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary, k + ": " + v, {stage.left + 14.0f, my, stage.right - 14.0f, my + 16.0f});
+                my += 17.0f;
+            }
+        } else {
+            // MCI child window paints the actual video into `stage`; keep it clean behind.
+            sync_quickview_media(stage);
+            if (!quickview_media_.is_open()) {
+                draw_utf8_text(rt_, fmt_body_, br, th.colors.text_muted, "Loading video...",
+                               {stage.left + 16.0f, stage.top + 18.0f, stage.right - 16.0f, stage.top + 44.0f});
+            }
         }
     } else if (qv.data.type == core::PreviewType::Audio ||
               (qv.data.type == core::PreviewType::AudioVideo && !qv.data.audio_waveform.empty())) {
-        if (!vm_.env().settings().preview_audio_waveform) {
-            draw_utf8_text(rt_, fmt_body_, br, th.colors.text_muted,
-                           "Audio waveform preview disabled in Settings (previewAudioWaveform).",
-                           {stage.left + 16.0f, stage.top + 20.0f, stage.right - 16.0f, stage.top + 48.0f});
-        } else {
+        sync_quickview_media(stage);
+        if (vm_.env().settings().preview_audio_waveform && !qv.data.audio_waveform.empty()) {
         const float ww = stage.right - stage.left - 28.0f;
         const float wy = (stage.top + stage.bottom) * 0.5f;
         br->SetColor(to_d2d(th.colors.accent));
@@ -1603,6 +1868,13 @@ void MainWindow::render_quick_view_popup(float win_w, float win_h) {
             const float bx  = stage.left + 14.0f + i * step;
             rt_->DrawLine({bx, wy - amp}, {bx, wy + amp}, br, std::max(1.5f, step - 1.5f));
         }
+        } else {
+            draw_utf8_text(rt_, fmt_title_, br, th.colors.text_primary,
+                           (qv.data.media_codec.empty() ? "Audio" : qv.data.media_codec),
+                           {stage.left + 18.0f, stage.top + 24.0f, stage.right - 18.0f, stage.top + 64.0f});
+            draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted,
+                           "Use the play button below to listen.",
+                           {stage.left + 18.0f, stage.top + 70.0f, stage.right - 18.0f, stage.top + 96.0f});
         }
     } else if (qv.data.type == core::PreviewType::Font) {
         if (!vm_.env().settings().preview_fonts) {
@@ -1666,11 +1938,51 @@ void MainWindow::render_quick_view_popup(float win_w, float win_h) {
         hit_zones_.push_back({HitZone::Kind::QuickViewZoomIn,  zm_in.left,  zm_in.top,  36.0f, 26.0f, 0, {}, false, 0});
     } else if (qv.data.type == core::PreviewType::AudioVideo || qv.data.type == core::PreviewType::Video ||
                qv.data.type == core::PreviewType::Audio) {
-        const D2D1_RECT_F scrub{box.left + 14.0f, fy + 10.0f, box.right - 14.0f, fy + 18.0f};
+        // §2.5 Transport bar: play/pause + time + scrub + mute + volume (MCI-backed; works for real files)
+        const bool media_ok = quickview_media_.is_open();
+        const bool is_playing = media_ok && quickview_media_.is_playing();
+
+        const D2D1_RECT_F pp{box.left + 14.0f, fy + 2.0f, box.left + 56.0f, box.bottom - 6.0f};
+        draw_rect_themed(rt_, br, th, pp, 4.0f, media_ok ? th.colors.accent : th.colors.surface_alt, &th.colors.border);
+        draw_vector_icon(br, is_playing ? "pause" : "play", pp.left + 12.0f, pp.top + 4.0f, 16.0f,
+                         media_ok ? core::RgbaColor{255,255,255,255} : th.colors.text_muted);
+        hit_zones_.push_back({HitZone::Kind::QuickViewPlayPause, pp.left, pp.top, 42.0f, pp.bottom - pp.top, 0, {}, false, 0});
+
+        // Time label mm:ss / mm:ss
+        const uint64_t pos_ms = media_ok ? quickview_media_.position_ms() : 0;
+        const uint64_t len_ms = media_ok ? quickview_media_.duration_ms() : 0;
+        char tbuf[64];
+        std::snprintf(tbuf, sizeof(tbuf), "%u:%02u / %u:%02u",
+            static_cast<unsigned>((pos_ms / 1000) / 60), static_cast<unsigned>((pos_ms / 1000) % 60),
+            static_cast<unsigned>((len_ms / 1000) / 60), static_cast<unsigned>((len_ms / 1000) % 60));
+        draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary, tbuf,
+                       {box.left + 64.0f, fy + 2.0f, box.left + 176.0f, box.bottom - 6.0f});
+
+        // Scrub bar
+        const D2D1_RECT_F scrub{box.left + 182.0f, fy + 12.0f, box.right - 118.0f, fy + 22.0f};
         draw_rect_themed(rt_, br, th, scrub, 4.0f, th.colors.surface_alt, &th.colors.border);
-        const float fill = (scrub.right - scrub.left) * std::clamp(qv.video_scrub_ratio, 0.05f, 1.0f);
+        const float ratio = media_ok && len_ms > 0
+            ? std::clamp(static_cast<float>(pos_ms) / static_cast<float>(len_ms), 0.0f, 1.0f)
+            : std::clamp(qv.video_scrub_ratio, 0.0f, 1.0f);
+        const float fill = (scrub.right - scrub.left) * std::max(0.02f, ratio);
         draw_rect_themed(rt_, br, th, {scrub.left, scrub.top, scrub.left + fill, scrub.bottom}, 4.0f, th.colors.accent);
-        hit_zones_.push_back({HitZone::Kind::QuickViewScrubBar, scrub.left, fy + 4.0f, scrub.right - scrub.left, 20.0f, 0, {}, false, 0});
+        hit_zones_.push_back({HitZone::Kind::QuickViewScrubBar, scrub.left, fy + 4.0f, scrub.right - scrub.left, 22.0f, 0, {}, false, 0});
+
+        // Mute
+        const D2D1_RECT_F mbtn{box.right - 112.0f, fy + 2.0f, box.right - 78.0f, box.bottom - 6.0f};
+        draw_rect_themed(rt_, br, th, mbtn, 4.0f, qv.media_muted ? th.colors.selection_bg : th.colors.surface_alt, &th.colors.border);
+        draw_vector_icon(br, qv.media_muted ? "mute" : "volume", mbtn.left + 8.0f, mbtn.top + 4.0f, 14.0f, th.colors.text_primary);
+        hit_zones_.push_back({HitZone::Kind::QuickViewMuteToggle, mbtn.left, mbtn.top, 34.0f, mbtn.bottom - mbtn.top, 0, {}, false, 0});
+
+        // Volume - / +
+        const D2D1_RECT_F vdn{box.right - 72.0f, fy + 2.0f, box.right - 42.0f, box.bottom - 6.0f};
+        const D2D1_RECT_F vup{box.right - 38.0f, fy + 2.0f, box.right - 8.0f,  box.bottom - 6.0f};
+        draw_rect_themed(rt_, br, th, vdn, 4.0f, th.colors.surface_alt, &th.colors.border);
+        draw_rect_themed(rt_, br, th, vup, 4.0f, th.colors.surface_alt, &th.colors.border);
+        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, " -", vdn);
+        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, " +", vup);
+        hit_zones_.push_back({HitZone::Kind::QuickViewVolumeDown, vdn.left, vdn.top, 30.0f, vdn.bottom - vdn.top, 0, {}, false, 0});
+        hit_zones_.push_back({HitZone::Kind::QuickViewVolumeUp,   vup.left, vup.top, 30.0f, vup.bottom - vup.top, 0, {}, false, 0});
     } else {
         draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted,
                        "Drag titlebar to move  |  Mouse wheel to scroll  |  Esc to close",
@@ -1716,8 +2028,18 @@ void MainWindow::render_context_menu(float win_w, float win_h) {
     if (!br) return;
 
     // §2.6: Render root menu + cascading open submenus up to arbitrary depth!
+    const float max_menu_w = static_cast<float>(std::clamp(vm_.env().settings().context_menu_max_width_px, 200, 720));
     auto render_menu_column = [&](const std::vector<shell::UnifiedMenuItem>& items, float base_x, float base_y, int depth, float& out_right_x, std::vector<float>& row_ys_out) {
-        const float mw = 276.0f;
+        // §1.7/§18: auto-size each column to its widest row (measured with DirectWrite metrics),
+        // capped by contextMenuMaxWidthPx; text is clipped to avoid overlap but never bleeds.
+        const float max_text = max_menu_w - 36.0f - 96.0f;
+        float widest = 0.0f;
+        for (const auto& it : items) {
+            if (it.origin == shell::MenuEntryOrigin::Separator) continue;
+            widest = std::max(widest, measure_text_width(it.is_default ? fmt_bold_ : fmt_body_, it.label));
+        }
+        const float mw = std::clamp(36.0f + widest + 96.0f, 180.0f, max_menu_w);
+        (void)max_text;
         float mh = 12.0f;
         for (const auto& it : items) {
             mh += (it.origin == shell::MenuEntryOrigin::Separator) ? 9.0f : 27.0f;
@@ -1755,9 +2077,12 @@ void MainWindow::render_context_menu(float win_w, float win_h) {
                 draw_bgra_bitmap(it.icon_bitmap, {ir.left + 6.0f, ir.top + 5.0f, ir.left + 22.0f, ir.top + 21.0f});
             }
 
+            const D2D1_RECT_F label_rect{ir.left + 28.0f, ir.top, ir.right - 78.0f, ir.bottom};
+            rt_->PushAxisAlignedClip(label_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             draw_utf8_text(rt_, it.is_default ? fmt_bold_ : fmt_body_, br,
                            it.disabled ? th.colors.text_muted : th.colors.text_primary,
-                           it.label, {ir.left + 28.0f, ir.top, ir.right - 78.0f, ir.bottom});
+                           it.label, label_rect);
+            rt_->PopAxisAlignedClip();
 
             if (!it.children.empty()) {
                 // Submenu chevron '>'
@@ -1843,7 +2168,10 @@ void MainWindow::render_settings_window(ID2D1SolidColorBrush* br, float win_w, f
     draw_rect_themed(rt_, br, th, sbox, 4.0f, th.colors.background, sui.search_focused ? &th.colors.accent : &th.colors.border);
     const std::string stxt = sui.search_focused
         ? (sui.search_query + "|")
-        : (sui.search_query.empty() ? "Filter 72 settings across 12 sections..." : sui.search_query);
+        : (sui.search_query.empty()
+            ? ("Filter " + std::to_string(core::SettingsCatalog::all_descriptors().size()) +
+               " settings across " + std::to_string(core::SettingsCatalog::sections().size()) + " sections...")
+            : sui.search_query);
     draw_utf8_text(rt_, fmt_body_, br, sui.search_query.empty() && !sui.search_focused ? th.colors.text_muted : th.colors.text_primary,
                    stxt, {sbox.left + 10.0f, sbox.top, sbox.right - 10.0f, sbox.bottom});
     hit_zones_.push_back({HitZone::Kind::SettingsSearchField, sbox.left, sbox.top, sbox.right - sbox.left, 30.0f, 0, {}, false, 0});
@@ -1900,7 +2228,21 @@ void MainWindow::render_settings_window(ID2D1SolidColorBrush* br, float win_w, f
 
     // Special rich cards for Appearance (Theme Gallery), Integration (Status + Restore Windows Defaults), and About!
     if (sui.search_query.empty() && active_sec_name == "Appearance") {
-        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, "Hand-Crafted Theme Gallery (14 Built-in Themes)", {body.left, cy, body.right, cy + 24.0f});
+        const D2D1_RECT_F te_card{body.left, cy, body.right - 8.0f, cy + 56.0f};
+        draw_rect_themed(rt_, br, th, te_card, 5.0f, th.colors.surface_alt, &th.colors.accent);
+        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary,
+                       "In-App Theme Editor",
+                       {te_card.left + 14.0f, te_card.top + 7.0f, te_card.right - 190.0f, te_card.top + 28.0f});
+        draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary,
+                       "Duplicate any palette, tweak colors live, and save your own themes into expstrap/data/themes/.",
+                       {te_card.left + 14.0f, te_card.top + 27.0f, te_card.right - 190.0f, te_card.bottom - 4.0f});
+        const D2D1_RECT_F te_btn{te_card.right - 182.0f, te_card.top + 12.0f, te_card.right - 12.0f, te_card.bottom - 12.0f};
+        draw_rect_themed(rt_, br, th, te_btn, 4.0f, th.colors.accent);
+        draw_utf8_text(rt_, fmt_bold_, br, {255,255,255,255}, "Open Theme Editor",
+                       {te_btn.left + 12.0f, te_btn.top, te_btn.right - 4.0f, te_btn.bottom});
+        hit_zones_.push_back({HitZone::Kind::SettingsActionBtn, te_btn.left, te_btn.top, 170.0f, 32.0f, 0, "open_theme_editor", false, 0});
+        cy += 64.0f;
+        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, "Hand-Crafted Theme Gallery (16 Built-in Themes + Adaptive)", {body.left, cy, body.right, cy + 24.0f});
         cy += 28.0f;
         float gx = body.left;
         for (const auto& t : vm_.env().themes()) {
@@ -1959,7 +2301,7 @@ void MainWindow::render_settings_window(ID2D1SolidColorBrush* br, float win_w, f
         }
         cy += 174.0f;
     } else if (sui.search_query.empty() && active_sec_name == "About") {
-        draw_utf8_text(rt_, fmt_title_, br, th.colors.text_primary, "expstrap 0.0.3", {body.left, cy, body.right, cy + 30.0f});
+        draw_utf8_text(rt_, fmt_title_, br, th.colors.text_primary, "expstrap 0.0.4", {body.left, cy, body.right, cy + 30.0f});
         cy += 34.0f;
         draw_utf8_text(rt_, fmt_body_, br, th.colors.text_secondary,
                        "Portable native C++20 / Direct2D Windows file explorer  |  Zero telemetry  |  Out-of-process shell sandbox",
@@ -1976,6 +2318,19 @@ void MainWindow::render_settings_window(ID2D1SolidColorBrush* br, float win_w, f
     const auto descriptors = sui.search_query.empty()
         ? core::SettingsCatalog::filter_descriptors(active_sec_name, "")
         : core::SettingsCatalog::filter_descriptors("", sui.search_query);
+
+    D2D1_RECT_F drop_anchor{};
+    std::string drop_current;
+    const core::SettingDescriptor* drop_desc = nullptr;
+    if (!sui.open_choice_setting_id.empty()) {
+        for (const auto& d : core::SettingsCatalog::all_descriptors()) {
+            if (d.id == sui.open_choice_setting_id && d.kind == core::SettingControlKind::Choice && !d.choices.empty()) {
+                drop_desc = &d;
+                break;
+            }
+        }
+        if (drop_desc) drop_current = core::SettingsCatalog::format_value(st, drop_desc->id);
+    }
 
     for (const auto& d : descriptors) {
         const float rh = 52.0f;
@@ -2000,6 +2355,7 @@ void MainWindow::render_settings_window(ID2D1SolidColorBrush* br, float win_w, f
             hit_zones_.push_back({
                 d.kind == core::SettingControlKind::Toggle ? HitZone::Kind::SettingsToggleControl : HitZone::Kind::SettingsCycleControl,
                 ctrl.left, ctrl.top, ctrl.right - ctrl.left, ctrl.bottom - ctrl.top, 0, d.id, false, 0});
+            if (drop_desc && d.id == drop_desc->id) drop_anchor = ctrl;
 
             if (val_str != def_str) {
                 const D2D1_RECT_F rbtn{row.right - 62.0f, row.top + 10.0f, row.right - 10.0f, row.bottom - 10.0f};
@@ -2012,6 +2368,38 @@ void MainWindow::render_settings_window(ID2D1SolidColorBrush* br, float win_w, f
     }
 
     rt_->PopAxisAlignedClip();
+
+    // §1.5 Inline dropdown menu for Choice settings (drawn above everything in the panel)
+    if (drop_desc && drop_anchor.right > drop_anchor.left) {
+        const float item_h = 26.0f;
+        const float pad    = 6.0f;
+        const size_t n     = drop_desc->choices.size();
+        const float list_h = pad * 2.0f + static_cast<float>(n) * item_h;
+        float list_y = drop_anchor.bottom + 4.0f;
+        if (list_y + list_h > win_h - 10.0f) {
+            list_y = drop_anchor.top - list_h - 4.0f;
+        }
+        float list_x = drop_anchor.left;
+        const float max_w = std::min(320.0f, win_w - list_x - 10.0f);
+        const D2D1_RECT_F list_rect{list_x, list_y, list_x + std::max(180.0f, max_w), list_y + list_h};
+        draw_rect_themed(rt_, br, th, list_rect, 5.0f, th.colors.surface, &th.colors.accent);
+        float iy = list_rect.top + pad;
+        for (size_t i = 0; i < n; ++i) {
+            const D2D1_RECT_F ir{list_rect.left + 4.0f, iy, list_rect.right - 4.0f, iy + item_h - 2.0f};
+            const bool hov = (mouse_x_ >= ir.left && mouse_x_ <= ir.right && mouse_y_ >= ir.top && mouse_y_ <= ir.bottom);
+            const bool sel = (drop_desc->choices[i] == drop_current);
+            if (hov || sel) {
+                draw_rect_themed(rt_, br, th, ir, 3.0f, sel ? th.colors.selection_bg : th.colors.hover_bg);
+            }
+            if (sel) {
+                draw_utf8_text(rt_, fmt_bold_, br, th.colors.accent, "✓", {ir.left + 4.0f, ir.top, ir.left + 20.0f, ir.bottom});
+            }
+            draw_utf8_text(rt_, fmt_body_, br, th.colors.text_primary, drop_desc->choices[i],
+                           {ir.left + 22.0f, ir.top, ir.right - 6.0f, ir.bottom});
+            hit_zones_.push_back({HitZone::Kind::SettingsDropdownOption, ir.left, ir.top, ir.right - ir.left, ir.bottom - ir.top, i, drop_desc->id, false, 0});
+            iy += item_h;
+        }
+    }
 }
 
 void MainWindow::render_multi_rename_dialog(ID2D1SolidColorBrush* br, float win_w, float win_h) {
@@ -2264,6 +2652,109 @@ void MainWindow::render_active_overlay(float win_w, float win_h) {
         draw_utf8_text(rt_, fmt_body_, br, th.colors.text_primary, "Close",
                        {close_btn.left + 24.0f, close_btn.top, close_btn.right, close_btn.bottom});
         hit_zones_.push_back({HitZone::Kind::OverlayCloseBtn, close_btn.left, close_btn.top, 90.0f, 32.0f, 0, {}, false, 0});
+    } else if (ov == vm::ActiveOverlay::ConfirmPermanentDelete) {
+        // §permanent-delete: explicit danger confirmation (paths list + danger/cancel)
+        const auto& paths = vm_.pending_permanent_delete();
+        const float dw = 520.0f, dh = 210.0f;
+        const float dx = (win_w - dw) * 0.5f, dy = (win_h - dh) * 0.5f;
+        draw_rect_themed(rt_, br, th, {dx, dy, dx + dw, dy + dh}, th.metrics.corner_radius + 2.0f, th.colors.surface, &core::RgbaColor{200, 60, 60, 255});
+
+        draw_vector_icon(br, "file", dx + 22.0f, dy + 20.0f, 26.0f, core::RgbaColor{225, 80, 80, 255});
+        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, "Delete permanently?",
+                       {dx + 58.0f, dy + 16.0f, dx + dw - 20.0f, dy + 42.0f});
+        draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary,
+                       std::to_string(paths.size()) + " item(s) will be permanently deleted (Shift+Delete). This action cannot be undone.",
+                       {dx + 58.0f, dy + 42.0f, dx + dw - 20.0f, dy + 66.0f});
+        std::string list;
+        const size_t show = std::min<size_t>(4, paths.size());
+        for (size_t i = 0; i < show; ++i) {
+            list += "  - " + core::PathUtils::file_name(paths[i]) + "\n";
+        }
+        if (paths.size() > show) list += "  ... and " + std::to_string(paths.size() - show) + " more";
+        draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, list,
+                       {dx + 24.0f, dy + 72.0f, dx + dw - 24.0f, dy + 130.0f});
+
+        const D2D1_RECT_F cancel_btn{dx + dw - 300.0f, dy + dh - 46.0f, dx + dw - 156.0f, dy + dh - 12.0f};
+        draw_rect_themed(rt_, br, th, cancel_btn, 5.0f, th.colors.surface_alt, &th.colors.border);
+        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, "Cancel",
+                       {cancel_btn.left + 26.0f, cancel_btn.top, cancel_btn.right, cancel_btn.bottom});
+        hit_zones_.push_back({HitZone::Kind::ConfirmDeleteNo, cancel_btn.left, cancel_btn.top, cancel_btn.right - cancel_btn.left, 34.0f, 0, {}, false, 0});
+
+        const D2D1_RECT_F danger_btn{dx + dw - 148.0f, dy + dh - 46.0f, dx + dw - 16.0f, dy + dh - 12.0f};
+        draw_rect_themed(rt_, br, th, danger_btn, 5.0f, core::RgbaColor{200, 60, 60, 255});
+        draw_utf8_text(rt_, fmt_bold_, br, {255,255,255,255}, "Delete",
+                       {danger_btn.left + 30.0f, danger_btn.top, danger_btn.right, danger_btn.bottom});
+        hit_zones_.push_back({HitZone::Kind::ConfirmDeleteYes, danger_btn.left, danger_btn.top, danger_btn.right - danger_btn.left, 34.0f, 0, {}, false, 0});
+    } else if (ov == vm::ActiveOverlay::FileOpErrorDialog) {
+        // §4: our own themed file-op error dialog (was previously unreachable — VM-only overlay)
+        const auto& fo = vm_.file_op_dialog();
+        const float fw = 520.0f, fh = 250.0f;
+        const float fx = (win_w - fw) * 0.5f, fy = (win_h - fh) * 0.5f;
+        draw_rect_themed(rt_, br, th, {fx, fy, fx + fw, fy + fh}, th.metrics.corner_radius + 2.0f, th.colors.surface, &th.colors.border);
+
+        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, fo.error_title.empty() ? "File operation failed" : fo.error_title,
+                       {fx + 22.0f, fy + 16.0f, fx + fw - 22.0f, fy + 44.0f});
+        draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary, fo.error_detail.empty() ? "One or more items could not be processed." : fo.error_detail,
+                       {fx + 22.0f, fy + 46.0f, fx + fw - 22.0f, fy + 110.0f});
+
+        float fy2 = fy + 122.0f;
+        if (fo.total > 0) {
+            char prog[96];
+            std::snprintf(prog, sizeof(prog), "Completed %zu / %zu%s", fo.completed, fo.total, fo.speed.empty() ? "" : "  -  ");
+            draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, prog,
+                           {fx + 22.0f, fy2, fx + fw - 22.0f, fy2 + 20.0f});
+            fy2 += 22.0f;
+        }
+        if (!fo.current_item.empty()) {
+            draw_utf8_text(rt_, fmt_mono_, br, th.colors.text_muted, core::PathUtils::file_name(fo.current_item),
+                           {fx + 22.0f, fy2, fx + fw - 22.0f, fy2 + 20.0f});
+        }
+
+        const D2D1_RECT_F retry_btn{fx + fw - 320.0f, fy + fh - 52.0f, fx + fw - 174.0f, fy + fh - 14.0f};
+        draw_rect_themed(rt_, br, th, retry_btn, 5.0f, th.colors.accent);
+        draw_utf8_text(rt_, fmt_bold_, br, {255,255,255,255}, "Retry",
+                       {retry_btn.left + 32.0f, retry_btn.top, retry_btn.right, retry_btn.bottom});
+        hit_zones_.push_back({HitZone::Kind::FileOpErrorRetry, retry_btn.left, retry_btn.top, retry_btn.right - retry_btn.left, 38.0f, 0, {}, false, 0});
+
+        const D2D1_RECT_F close_btn{fx + fw - 166.0f, fy + fh - 52.0f, fx + fw - 18.0f, fy + fh - 14.0f};
+        draw_rect_themed(rt_, br, th, close_btn, 5.0f, th.colors.surface_alt, &th.colors.border);
+        draw_utf8_text(rt_, fmt_body_, br, th.colors.text_primary, "Close",
+                       {close_btn.left + 32.0f, close_btn.top, close_btn.right, close_btn.bottom});
+        hit_zones_.push_back({HitZone::Kind::FileOpErrorClose, close_btn.left, close_btn.top, 148.0f, 38.0f, 0, {}, false, 0});
+    } else if (ov == vm::ActiveOverlay::UntrustedCommandPrompt) {
+        // §4: themed confirmation for user-authored context menu commands flagged as untrusted
+        const auto& up = vm_.untrusted_prompt();
+        const float uw = 540.0f, uh = 250.0f;
+        const float ux = (win_w - uw) * 0.5f, uy = (win_h - uh) * 0.5f;
+        draw_rect_themed(rt_, br, th, {ux, uy, ux + uw, uy + uh}, th.metrics.corner_radius + 2.0f, th.colors.surface, &core::RgbaColor{214, 158, 46, 255});
+
+        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, "Run this command?",
+                       {ux + 22.0f, uy + 16.0f, ux + uw - 22.0f, uy + 44.0f});
+        draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary,
+                       "This context menu action was created from a command you (or a previous session) added. Run it only if you trust it.",
+                       {ux + 22.0f, uy + 46.0f, ux + uw - 22.0f, uy + 84.0f});
+        const std::string cmdline = up.expanded.executable + (up.expanded.arguments.empty() ? "" : (" " + up.expanded.arguments));
+        draw_rect_themed(rt_, br, th, {ux + 16.0f, uy + 88.0f, ux + uw - 16.0f, uy + 130.0f}, 4.0f, th.colors.background, &th.colors.border);
+        draw_utf8_text(rt_, fmt_mono_, br, th.colors.text_primary, cmdline.substr(0, 220),
+                       {ux + 24.0f, uy + 94.0f, ux + uw - 24.0f, uy + 126.0f});
+
+        const D2D1_RECT_F once_btn{ux + 16.0f, uy + uh - 48.0f, ux + 160.0f, uy + uh - 12.0f};
+        draw_rect_themed(rt_, br, th, once_btn, 5.0f, th.colors.surface_alt, &th.colors.border);
+        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, "Run once",
+                       {once_btn.left + 28.0f, once_btn.top, once_btn.right, once_btn.bottom});
+        hit_zones_.push_back({HitZone::Kind::UntrustedRunOnce, once_btn.left, once_btn.top, 144.0f, 36.0f, 0, {}, false, 0});
+
+        const D2D1_RECT_F trust_btn{ux + 172.0f, uy + uh - 48.0f, ux + 344.0f, uy + uh - 12.0f};
+        draw_rect_themed(rt_, br, th, trust_btn, 5.0f, th.colors.accent);
+        draw_utf8_text(rt_, fmt_bold_, br, {255,255,255,255}, "Always trust",
+                       {trust_btn.left + 24.0f, trust_btn.top, trust_btn.right, trust_btn.bottom});
+        hit_zones_.push_back({HitZone::Kind::UntrustedTrust, trust_btn.left, trust_btn.top, 172.0f, 36.0f, 0, {}, false, 0});
+
+        const D2D1_RECT_F cancel_btn{ux + 356.0f, uy + uh - 48.0f, ux + uw - 16.0f, uy + uh - 12.0f};
+        draw_rect_themed(rt_, br, th, cancel_btn, 5.0f, th.colors.surface_alt, &th.colors.border);
+        draw_utf8_text(rt_, fmt_body_, br, th.colors.text_primary, "Cancel",
+                       {cancel_btn.left + 24.0f, cancel_btn.top, cancel_btn.right, cancel_btn.bottom});
+        hit_zones_.push_back({HitZone::Kind::UntrustedCancel, cancel_btn.left, cancel_btn.top, cancel_btn.right - cancel_btn.left, 36.0f, 0, {}, false, 0});
     } else if (ov == vm::ActiveOverlay::PropertiesDialog) {
         const float pw = 480.0f, ph = 320.0f;
         const float px = (win_w - pw) * 0.5f, py = (win_h - ph) * 0.5f;
@@ -2360,8 +2851,41 @@ void MainWindow::on_left_click(float px, float py, bool double_click, bool ctrl,
             case HitZone::Kind::QuickViewZoomOut:
                 vm_.quick_view().image_zoom = std::clamp(vm_.quick_view().image_zoom - 0.25f, 0.25f, 5.0f);
                 return;
-            case HitZone::Kind::QuickViewScrubBar:
-                vm_.quick_view().video_scrub_ratio = std::clamp((px - it->x) / std::max(1.0f, it->w), 0.0f, 1.0f);
+            case HitZone::Kind::QuickViewBlocker:
+                return; // §7: swallow clicks inside the popup so the file list behind never sees them
+            case HitZone::Kind::QuickViewPlayPause:
+                if (quickview_media_.is_open()) quickview_media_.toggle();
+                return;
+            case HitZone::Kind::QuickViewMuteToggle: {
+                auto& qv = vm_.quick_view();
+                qv.media_muted = !qv.media_muted;
+                if (quickview_media_.is_open()) quickview_media_.set_mute(qv.media_muted);
+                return;
+            }
+            case HitZone::Kind::QuickViewVolumeDown: {
+                auto& qv = vm_.quick_view();
+                qv.media_volume = std::clamp(qv.media_volume - 0.1f, 0.0f, 1.0f);
+                if (quickview_media_.is_open()) quickview_media_.set_volume(static_cast<int>(qv.media_volume * 1000.0f));
+                return;
+            }
+            case HitZone::Kind::QuickViewVolumeUp: {
+                auto& qv = vm_.quick_view();
+                qv.media_volume = std::clamp(qv.media_volume + 0.1f, 0.0f, 1.0f);
+                if (quickview_media_.is_open()) quickview_media_.set_volume(static_cast<int>(qv.media_volume * 1000.0f));
+                return;
+            }
+            case HitZone::Kind::QuickViewScrubBar: {
+                auto& qv = vm_.quick_view();
+                const float ratio = std::clamp((px - it->x) / std::max(1.0f, it->w), 0.0f, 1.0f);
+                qv.video_scrub_ratio = ratio;
+                if (quickview_media_.is_open()) {
+                    const uint64_t len = quickview_media_.duration_ms();
+                    if (len > 0) quickview_media_.seek_ms(static_cast<uint64_t>(ratio * static_cast<double>(len)));
+                }
+                return;
+            }
+            case HitZone::Kind::PreviewPaneClose:
+                vm_.set_right_panel_visible(false);
                 return;
             case HitZone::Kind::QuickViewOpenExternal:
                 shell::ShellContextMenuExtractor::execute_shell_command(hwnd_, it->payload, "", "", false);
@@ -2381,8 +2905,42 @@ void MainWindow::on_left_click(float px, float py, bool double_click, bool ctrl,
             case HitZone::Kind::SettingsSearchField:
                 vm_.settings_ui().search_focused = true;
                 return;
+            case HitZone::Kind::SettingsCycleControl: {
+                // §1.5: Choice settings open an inline dropdown menu (no more blind click-cycling).
+                const core::SettingDescriptor* desc = nullptr;
+                for (const auto& d : core::SettingsCatalog::all_descriptors()) {
+                    if (d.id == it->payload) { desc = &d; break; }
+                }
+                if (desc && desc->kind == core::SettingControlKind::Choice && !desc->choices.empty()) {
+                    auto& sui = vm_.settings_ui();
+                    sui.open_choice_setting_id = (sui.open_choice_setting_id == it->payload) ? std::string() : it->payload;
+                    return;
+                }
+                core::SettingsCatalog::cycle_or_toggle(vm_.env().settings(), it->payload);
+                vm_.thumbnails().set_out_of_proc_enabled(vm_.env().settings().run_shell_extensions_out_of_proc);
+                vm_.env().set_active_theme(vm_.env().settings().theme_id);
+                vm_.env().save_settings();
+                rebuild_text_formats();
+                update_tray_and_win_e_hook();
+                return;
+            }
+            case HitZone::Kind::SettingsDropdownOption: {
+                const core::SettingDescriptor* desc = nullptr;
+                for (const auto& d : core::SettingsCatalog::all_descriptors()) {
+                    if (d.id == it->payload) { desc = &d; break; }
+                }
+                if (desc && it->index < desc->choices.size()) {
+                    core::SettingsCatalog::set_value(vm_.env().settings(), it->payload, desc->choices[it->index]);
+                }
+                vm_.settings_ui().open_choice_setting_id.clear();
+                vm_.thumbnails().set_out_of_proc_enabled(vm_.env().settings().run_shell_extensions_out_of_proc);
+                vm_.env().set_active_theme(vm_.env().settings().theme_id);
+                vm_.env().save_settings();
+                rebuild_text_formats();
+                update_tray_and_win_e_hook();
+                return;
+            }
             case HitZone::Kind::SettingsToggleControl:
-            case HitZone::Kind::SettingsCycleControl:
                 core::SettingsCatalog::cycle_or_toggle(vm_.env().settings(), it->payload);
                 vm_.thumbnails().set_out_of_proc_enabled(vm_.env().settings().run_shell_extensions_out_of_proc);
                 vm_.env().set_active_theme(vm_.env().settings().theme_id);
@@ -2409,6 +2967,23 @@ void MainWindow::on_left_click(float px, float py, bool double_click, bool ctrl,
                 } else if (it->payload == "open_data_dir") {
                     vm_.set_overlay(vm::ActiveOverlay::None);
                     vm_.navigate_to(core::PathUtils::to_utf8(vm_.env().data_dir()), true);
+                } else if (it->payload == "jump_integration") {
+                    // §8: hero "Configure Replacement ->" actually jumps to the Integration section.
+                    const auto secs = core::SettingsCatalog::sections();
+                    for (size_t i = 0; i < secs.size(); ++i) {
+                        if (secs[i] == "Integration") {
+                            vm_.settings_ui().section_index = i;
+                            break;
+                        }
+                    }
+                    vm_.settings_ui().search_query.clear();
+                    vm_.settings_ui().scroll_y = 0.0f;
+                    vm_.settings_ui().search_focused = false;
+                } else if (it->payload == "toggle_ifeo") {
+                    // §8: the "Intercept explorer.exe (UAC)" button was unwired — it now works.
+                    vm_.toggle_system_ifeo_redirect(!vm_.settings_ui().integration_status.system_wide_ifeo_active);
+                } else if (it->payload == "open_theme_editor") {
+                    vm_.set_overlay(vm::ActiveOverlay::ThemeEditor);
                 }
                 return;
             case HitZone::Kind::MultiRenameField:
@@ -2466,6 +3041,12 @@ void MainWindow::on_left_click(float px, float py, bool double_click, bool ctrl,
             case HitZone::Kind::DualPaneButton:
                 vm_.toggle_dual_pane();
                 return;
+            case HitZone::Kind::SizesToggleBtn:
+                vm_.execute_command_by_id("view:folder_sizes");
+                return;
+            case HitZone::Kind::PanelToggleBtn:
+                vm_.toggle_right_panel();
+                return;
             case HitZone::Kind::ThemeButton:
                 vm_.set_overlay(vm::ActiveOverlay::ThemeEditor);
                 return;
@@ -2516,6 +3097,12 @@ void MainWindow::on_left_click(float px, float py, bool double_click, bool ctrl,
                 } else {
                     vm_.select_single(it->index, shift, ctrl, true);
                     SetTimer(hwnd_, TIMER_PREVIEW_DEBOUNCE, 35, nullptr);
+                    // §24: remember this press so WM_MOUSEMOVE can turn it into an OLE drag-out
+                    if (!shift && !ctrl) {
+                        file_drag_maybe_ = true;
+                        file_drag_start_ = POINT{static_cast<LONG>(px), static_cast<LONG>(py)};
+                        file_drag_index_ = it->index;
+                    }
                 }
                 return;
             case HitZone::Kind::PaletteRow:
@@ -2569,11 +3156,37 @@ void MainWindow::on_left_click(float px, float py, bool double_click, bool ctrl,
             case HitZone::Kind::OverlayCloseBtn:
                 vm_.set_overlay(vm::ActiveOverlay::None);
                 return;
+            case HitZone::Kind::FileOpErrorRetry:
+                vm_.retry_failed_file_op();
+                return;
+            case HitZone::Kind::FileOpErrorClose:
+                vm_.file_op_dialog().retry_sources.clear();
+                vm_.set_overlay(vm::ActiveOverlay::None);
+                return;
+            case HitZone::Kind::UntrustedRunOnce:
+                vm_.confirm_untrusted_command(false);
+                return;
+            case HitZone::Kind::UntrustedTrust:
+                vm_.confirm_untrusted_command(true);
+                return;
+            case HitZone::Kind::UntrustedCancel:
+                vm_.set_overlay(vm::ActiveOverlay::None);
+                return;
+            case HitZone::Kind::ConfirmDeleteYes:
+                vm_.confirm_pending_permanent_delete(true);
+                return;
+            case HitZone::Kind::ConfirmDeleteNo:
+                vm_.confirm_pending_permanent_delete(false);
+                return;
+            case HitZone::Kind::GenericOverlayClose:
+                vm_.set_overlay(vm::ActiveOverlay::None);
+                return;
             default:
                 break;
         }
     }
 
+    vm_.settings_ui().open_choice_setting_id.clear(); // §1.5: click anywhere else closes the dropdown
     open_submenu_path_.clear();
     vm_.close_context_menu();
     vm_.set_address_edit_mode(false);
@@ -2605,6 +3218,9 @@ void MainWindow::on_key_down(WPARAM vk, bool ctrl, bool shift, bool alt) {
         }
         if (vm_.is_customize_mode()) { vm_.toggle_customize_mode(); return; }
         if (vm_.quick_view().open) { vm_.close_quick_view(); return; }
+        if (vm_.active_overlay() == vm::ActiveOverlay::ConfirmPermanentDelete) { vm_.confirm_pending_permanent_delete(false); return; }
+        if (vm_.active_overlay() == vm::ActiveOverlay::FileOpErrorDialog) { vm_.set_overlay(vm::ActiveOverlay::None); return; }
+        if (vm_.active_overlay() == vm::ActiveOverlay::UntrustedCommandPrompt) { vm_.set_overlay(vm::ActiveOverlay::None); return; }
         if (vm_.active_overlay() != vm::ActiveOverlay::None) { vm_.set_overlay(vm::ActiveOverlay::None); return; }
         if (vm_.address_edit_mode()) { vm_.set_address_edit_mode(false); return; }
         if (vm_.focused_pane().is_renaming) { vm_.cancel_inline_rename(); return; }
@@ -2633,6 +3249,21 @@ void MainWindow::on_key_down(WPARAM vk, bool ctrl, bool shift, bool alt) {
 
     if ((ctrl && vk == 'K') || (ctrl && shift && vk == 'P')) {
         vm_.set_overlay(vm::ActiveOverlay::CommandPalette);
+        return;
+    }
+    if (vm_.active_overlay() == vm::ActiveOverlay::ConfirmPermanentDelete) {
+        if (vk == VK_RETURN) vm_.confirm_pending_permanent_delete(true);
+        else if (vk == VK_ESCAPE) vm_.confirm_pending_permanent_delete(false);
+        return;
+    }
+    if (vm_.active_overlay() == vm::ActiveOverlay::UntrustedCommandPrompt) {
+        if (vk == VK_RETURN) vm_.confirm_untrusted_command(false); // Run once (least privilege by default)
+        else if (vk == VK_ESCAPE) vm_.set_overlay(vm::ActiveOverlay::None);
+        return;
+    }
+    if (vm_.active_overlay() == vm::ActiveOverlay::FileOpErrorDialog) {
+        if (vk == VK_RETURN) vm_.retry_failed_file_op();
+        else if (vk == VK_ESCAPE) vm_.set_overlay(vm::ActiveOverlay::None);
         return;
     }
 
@@ -2702,10 +3333,15 @@ void MainWindow::on_key_down(WPARAM vk, bool ctrl, bool shift, bool alt) {
         return;
     }
 
-    // Spacebar toggles Quick View on selected file!
-    if (vk == VK_SPACE && !ctrl && !alt && !vm_.focused_pane().selected_indices.empty()) {
-        if (vm_.quick_view().open) vm_.close_quick_view();
-        else vm_.open_quick_view_for_index(*vm_.focused_pane().selected_indices.begin());
+    if (vk == VK_BACK && vm_.focused_pane().type_to_search_active) {
+        vm_.backspace_type_to_search();
+        return;
+    }
+
+    // §13: Space follows the configurable spacebar action (default: toggle the right info panel)
+    if (vk == VK_SPACE && !ctrl && !alt) {
+        if (vm_.quick_view().open) { vm_.close_quick_view(); return; }
+        vm_.handle_spacebar_shortcut();
         return;
     }
 
@@ -2735,7 +3371,7 @@ void MainWindow::on_key_down(WPARAM vk, bool ctrl, bool shift, bool alt) {
     if (alt && vk == VK_UP)     { vm_.go_up(); return; }
     if (alt && vk == VK_LEFT)   { vm_.go_back(); return; }
     if (alt && vk == VK_RIGHT)  { vm_.go_forward(); return; }
-    if (vk == VK_BACK)          { vm_.go_up(); return; }
+    if (vk == VK_BACK)          { vm_.go_up(); return; } // (type-to-search backspace handled above)
 
     auto& pane = vm_.focused_pane();
     if (vk == VK_RETURN && !pane.selected_indices.empty()) {
@@ -2772,6 +3408,10 @@ void MainWindow::on_char_input(wchar_t ch) {
         search_input_ += utf8;
     } else if (vm_.focused_pane().is_renaming) {
         vm_.focused_pane().rename_buffer += utf8;
+    } else if (!vm_.focused_pane().is_home()) {
+        // §1 type-to-search: typing in the file list filters it instantly (like Explorer's incremental search)
+        vm_.append_type_to_search_utf8(utf8);
+        return;
     }
 }
 

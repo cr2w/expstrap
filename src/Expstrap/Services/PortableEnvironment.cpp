@@ -129,7 +129,7 @@ void PortableEnvironment::initialize() {
                 ks.default_chord = el.get_string("defaultChord", ks.chord);
                 if (!ks.command_id.empty()) keybindings_.push_back(std::move(ks));
             }
-            // Ensure new v0.0.3 keybindings (Ctrl+Shift+B, Ctrl+Shift+T, view:toggle_info) exist
+            // Ensure new v0.0.4 keybindings (Ctrl+Shift+B, Ctrl+Shift+T, view:toggle_info) exist
             for (const auto& def_kb : core::KeybindingSpec::default_keybindings()) {
                 const bool exists = std::any_of(keybindings_.begin(), keybindings_.end(), [&](const auto& k) {
                     return k.command_id == def_kb.command_id;

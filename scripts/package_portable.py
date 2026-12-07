@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Stages and packages the self-contained portable expstrap distribution (v0.0.3):
+Stages and packages the self-contained portable expstrap distribution (v0.0.4):
 
 expstrap-<version>-win-<arch>/
 ├─ expstrap.exe
@@ -133,7 +133,7 @@ SEEDED_CONTEXT_MENU = {
     ],
 }
 
-PORTABLE_README_TXT = """expstrap 0.0.3 (Portable Edition)
+PORTABLE_README_TXT = """expstrap 0.0.4 (Portable Edition)
 =======================================
 
 Quick Start:
@@ -197,7 +197,7 @@ def find_artifact(bin_dir: Path, filename: str) -> Path:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Package portable expstrap release archive.")
     parser.add_argument("--build-dir", required=True, help="CMake build directory containing bin/expstrap.exe")
-    parser.add_argument("--version", default="0.0.3", help="Release version (e.g. 0.0.3)")
+    parser.add_argument("--version", default="0.0.4", help="Release version (e.g. 0.0.4)")
     parser.add_argument("--arch", default="x64", help="Target architecture (x64 or arm64)")
     parser.add_argument("--out-dir", default="dist", help="Output directory for zip archives")
     parser.add_argument("--include-src", action="store_true", help="Also build expstrap-<version>-src.zip")

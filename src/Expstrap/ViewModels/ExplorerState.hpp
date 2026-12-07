@@ -107,7 +107,8 @@ enum class ActiveOverlay {
     DuplicateFinderDialog,  // §4.7 streaming duplicate file finder
     UndoHistoryDialog,      // §4.9 visual undo/redo stack inspector
     PerformancePanel,       // §2.5 live Performance & Diagnostics panel
-    SessionsDialog          // §4.2 save / switch named tab & split-view sessions
+    SessionsDialog,         // §4.2 save / switch named tab & split-view sessions
+    ConfirmPermanentDelete  // 0.0.4 destructive-action confirmation (§delete_to_recycle_bin)
 };
 
 struct QuickViewState {
@@ -226,6 +227,9 @@ public:
     const TabState& active_tab() const;
 
     void new_tab(std::string_view path = "shell:Home");
+    /// Win+E behavior: reuse the existing Home tab when one is open (never stack duplicate
+    /// Home tabs); create one only when none exists. Manual Ctrl+T still creates a new Home tab.
+    void open_home_tab_singleton();
     void reopen_closed_tab();
     void duplicate_tab(size_t index);
     void close_tab(size_t index);
@@ -308,6 +312,9 @@ public:
     void cmd_copy_selection(bool is_cut);
     void cmd_paste();
     void cmd_delete_selection(bool permanent);
+    /// Pending permanent-delete confirmation (UX §4: ask before destroying data).
+    const std::vector<std::string>& pending_permanent_delete() const noexcept { return pending_permanent_delete_; }
+    void confirm_pending_permanent_delete(bool accept);
     void cmd_undo();
     void cmd_redo();
     void cmd_compress_zip();
@@ -467,6 +474,7 @@ private:
 
     ActiveOverlay overlay_ = ActiveOverlay::None;
     QuickViewState quick_view_;
+    std::vector<std::string> pending_permanent_delete_;
     FileOpDialogState file_op_dialog_;
     UntrustedPromptState untrusted_prompt_;
     DuplicateUiState duplicate_ui_;

@@ -3484,9 +3484,12 @@ void MainWindow::on_key_down(WPARAM vk, bool ctrl, bool shift, bool alt) {
     }
 
     if (ctrl && vk == 'T' && !shift) { vm_.open_home_tab_singleton(); return; } // §11: browser-style Ctrl+T, but single Home
+    if (ctrl && vk >= '1' && vk <= '9') { vm_.select_tab(static_cast<size_t>(vk - '1')); return; } // §11: Ctrl+1..9 jump to tab N
     if (ctrl && vk == 'W')           { vm_.close_tab(vm_.active_tab_index()); return; }
     if (ctrl && vk == VK_TAB)        { vm_.cycle_tab(!shift); return; }
     if (ctrl && vk == 'D')           { vm_.duplicate_tab(vm_.active_tab_index()); return; }
+    if (ctrl && alt && vk == 'T')    { vm_.duplicate_tab(vm_.active_tab_index()); return; } // §20: duplicate current tab into a new tab
+    if (ctrl && vk == 'R')           { vm_.refresh_current(); return; } // §21: Ctrl+R refresh
     if (ctrl && vk == 'L')           { vm_.set_address_edit_mode(true); return; }
     if (ctrl && vk == 'F')           { search_focused_ = true; return; }
     if (ctrl && vk == 'N' && shift)  { vm_.cmd_new_folder(); return; }
@@ -3499,6 +3502,23 @@ void MainWindow::on_key_down(WPARAM vk, bool ctrl, bool shift, bool alt) {
     if (ctrl && vk == 'Z')           { vm_.cmd_undo(); return; }
     if (ctrl && vk == 'Y')           { vm_.cmd_redo(); return; }
 
+    if (vk == VK_F10 && shift) {
+        // §21: Shift+F10 (menu key) opens the context menu for the keyboard-focused item
+        const auto& pane2 = vm_.focused_pane();
+        if (pane2.is_home() || (pane2.items.empty() && pane2.all_items.empty())) return;
+        auto& pane3 = vm_.focused_pane();
+        if (pane3.items.empty()) return;
+        // Approximate the row's screen position: body starts below tabs+toolbar; rows are row_height apart.
+        const float row_h = vm_.env().active_theme().metrics.row_height;
+        const float body_top = vm_.env().active_theme().metrics.titlebar_height + 44.0f;
+        const float sidebar_w = vm_.env().settings().show_sidebar ? static_cast<float>(vm_.env().settings().sidebar_width_px) : 0.0f;
+        const float y = body_top + pane3.focused_index * row_h - pane3.scroll_y + row_h;
+        const float x = sidebar_w + 40.0f;
+        vm_.set_right_pane_focused(false);
+        if (pane3.selected_indices.empty()) vm_.select_single(pane3.focused_index, false, false);
+        vm_.open_context_menu_at(static_cast<int>(x), static_cast<int>(y), false);
+        return;
+    }
     if (vk == VK_F2)     { vm_.begin_inline_rename(); return; }
     if (vk == VK_F3)     { vm_.toggle_dual_pane(); return; }
     if (vk == VK_F4)     { vm_.set_address_edit_mode(!vm_.address_edit_mode()); return; }

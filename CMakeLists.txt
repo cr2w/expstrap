@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 
 project(expstrap
-    VERSION 0.0.1
+    VERSION 0.0.2
     DESCRIPTION "Fast, lightweight, portable Windows Explorer replacement"
     LANGUAGES CXX
 )
@@ -19,6 +19,7 @@ option(EXPSTRAP_BUILD_SAMPLES "Build sample plugins (template, sample-columns, s
 
 add_subdirectory(src/Expstrap.Plugin.Abstractions)
 add_subdirectory(src/Expstrap.Core)
+add_subdirectory(src/Expstrap.ThumbnailService)
 add_subdirectory(src/Expstrap)
 
 if (EXPSTRAP_BUILD_SAMPLES)

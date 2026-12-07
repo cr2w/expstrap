@@ -1,5 +1,6 @@
 #include "MainWindow.hpp"
 #include "../Shell/WinUtils.hpp"
+#include "Expstrap/Core/SettingsCatalog.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -19,7 +20,30 @@ namespace expstrap::views {
 namespace {
 
 constexpr UINT WM_EXPSTRAP_FS_CHANGED = WM_APP + 42;
+constexpr UINT WM_EXPSTRAP_TRAY_EVENT = WM_APP + 43;
+constexpr UINT_PTR TIMER_SUBMENU_HOVER = 0xE571;
 constexpr int  HOTKEY_GLOBAL_SUMMON   = 0xE570;
+
+// Optional low-level Win+E hook (ONLY installed when user explicitly enables Settings -> Integration -> Intercept Win+E!)
+HHOOK g_win_e_hook = nullptr;
+HWND  g_win_e_target_hwnd = nullptr;
+
+LRESULT CALLBACK win_e_low_level_proc(int code, WPARAM wp, LPARAM lp) {
+    if (code == HC_ACTION && (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN)) {
+        const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lp);
+        if (kb && kb->vkCode == 'E') {
+            const bool win_down = ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0) ||
+                                  ((GetAsyncKeyState(VK_RWIN) & 0x8000) != 0);
+            const bool shift_down = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+            const bool ctrl_down  = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+            if (win_down && !shift_down && !ctrl_down && g_win_e_target_hwnd) {
+                PostMessageW(g_win_e_target_hwnd, WM_HOTKEY, HOTKEY_GLOBAL_SUMMON, 0);
+                return 1; // Swallow default explorer.exe launch cleanly!
+            }
+        }
+    }
+    return CallNextHookEx(g_win_e_hook, code, wp, lp);
+}
 
 D2D1_COLOR_F to_d2d(const core::RgbaColor& c) noexcept {
     return D2D1::ColorF(c.rf(), c.gf(), c.bf(), c.af());
@@ -74,7 +98,22 @@ void draw_utf8_text(
         fmt,
         rect,
         brush,
-        D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+        D2D1_DRAW_TEXT_OPTIONS_CLIP);
+}
+
+const shell::UnifiedMenuItem* resolve_submenu_parent(
+    const std::vector<shell::UnifiedMenuItem>& root_items,
+    const std::vector<size_t>& path,
+    size_t depth) {
+    const std::vector<shell::UnifiedMenuItem>* cur = &root_items;
+    const shell::UnifiedMenuItem* found = nullptr;
+    for (size_t d = 0; d <= depth && d < path.size(); ++d) {
+        const size_t idx = path[d];
+        if (idx >= cur->size()) return nullptr;
+        found = &(*cur)[idx];
+        cur = &found->children;
+    }
+    return found;
 }
 
 } // namespace
@@ -84,6 +123,14 @@ MainWindow::MainWindow(vm::MainViewModel& view_model) : vm_(view_model) {}
 
 MainWindow::~MainWindow() {
 #if defined(_WIN32)
+    if (g_win_e_hook) {
+        UnhookWindowsHookEx(g_win_e_hook);
+        g_win_e_hook = nullptr;
+    }
+    if (tray_icon_added_) {
+        Shell_NotifyIconW(NIM_DELETE, &tray_nid_);
+        tray_icon_added_ = false;
+    }
     discard_device_resources();
     if (fmt_body_) fmt_body_->Release();
     if (fmt_bold_) fmt_bold_->Release();
@@ -124,7 +171,7 @@ bool MainWindow::create_and_show(int cmd_show, double* cold_start_ms_out) {
         wc.lpszClassName,
         L"expstrap",
         WS_OVERLAPPEDWINDOW,
-        CW_USEDEFAULT, CW_USEDEFAULT, 1280, 780,
+        CW_USEDEFAULT, CW_USEDEFAULT, 1300, 800,
         nullptr, nullptr, wc.hInstance, this);
     if (!hwnd_) return false;
 
@@ -140,6 +187,11 @@ bool MainWindow::create_and_show(int cmd_show, double* cold_start_ms_out) {
     }
 
     apply_dwm_frame_theme();
+    update_tray_and_win_e_hook();
+    // Force frame recalculation so custom borderless chrome activates cleanly on first paint
+    SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
+                 SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+
     ShowWindow(hwnd_, cmd_show);
     UpdateWindow(hwnd_);
 
@@ -185,9 +237,55 @@ LRESULT CALLBACK MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
 void MainWindow::apply_dwm_frame_theme() {
     if (!hwnd_) return;
-    const BOOL dark = vm_.env().active_theme().is_dark ? TRUE : FALSE;
-    // DWMWA_USE_IMMERSIVE_DARK_MODE = 20
+    const auto& th = vm_.env().active_theme();
+    const auto& st = vm_.env().settings();
+
+    // 1. Dark/light frame hint (DWMWA_USE_IMMERSIVE_DARK_MODE = 20)
+    const BOOL dark = th.is_dark ? TRUE : FALSE;
     DwmSetWindowAttribute(hwnd_, 20, &dark, sizeof(dark));
+
+    // 2. Extend 1 px DWM shadow frame into client area for borderless chrome (`0003-custom-chrome.md`)
+    if (st.custom_window_chrome) {
+        const MARGINS margins{0, 0, 1, 0};
+        DwmExtendFrameIntoClientArea(hwnd_, &margins);
+    }
+
+    // 3. Windows 11 corner preference (DWMWA_WINDOW_CORNER_PREFERENCE = 33: 1=DONOTROUND, 2=ROUND)
+    const DWORD corner_pref = (!st.rounded_window_corners || th.metrics.corner_radius < 1.0f) ? 1u : 2u;
+    DwmSetWindowAttribute(hwnd_, 33, &corner_pref, sizeof(corner_pref));
+
+    // 4. Optional Mica / Acrylic backdrop (DWMWA_SYSTEMBACKDROP_TYPE = 38: 1=None, 2=Mica, 3=Acrylic)
+    DWORD backdrop = 1u;
+    if (st.backdrop_mode == "mica") backdrop = 2u;
+    else if (st.backdrop_mode == "acrylic" || th.effects.glass_blur) backdrop = 3u;
+    DwmSetWindowAttribute(hwnd_, 38, &backdrop, sizeof(backdrop));
+}
+
+void MainWindow::update_tray_and_win_e_hook() {
+    if (!hwnd_) return;
+    const bool want_win_e = vm_.env().settings().intercept_win_e_hotkey;
+    if (want_win_e && !tray_icon_added_) {
+        tray_nid_ = {};
+        tray_nid_.cbSize = sizeof(tray_nid_);
+        tray_nid_.hWnd   = hwnd_;
+        tray_nid_.uID    = 1;
+        tray_nid_.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+        tray_nid_.uCallbackMessage = WM_EXPSTRAP_TRAY_EVENT;
+        tray_nid_.hIcon  = LoadIconW(nullptr, IDI_APPLICATION);
+        wcsncpy(tray_nid_.szTip, L"expstrap (Win+E interceptor active)", 63);
+        tray_icon_added_ = (Shell_NotifyIconW(NIM_ADD, &tray_nid_) != FALSE);
+    } else if (!want_win_e && tray_icon_added_) {
+        Shell_NotifyIconW(NIM_DELETE, &tray_nid_);
+        tray_icon_added_ = false;
+    }
+
+    if (want_win_e && !g_win_e_hook) {
+        g_win_e_target_hwnd = hwnd_;
+        g_win_e_hook = SetWindowsHookExW(WH_KEYBOARD_LL, &win_e_low_level_proc, GetModuleHandleW(nullptr), 0);
+    } else if (!want_win_e && g_win_e_hook) {
+        UnhookWindowsHookEx(g_win_e_hook);
+        g_win_e_hook = nullptr;
+    }
 }
 
 bool MainWindow::ensure_device_resources() {
@@ -199,7 +297,6 @@ bool MainWindow::ensure_device_resources() {
         static_cast<UINT32>(std::max<LONG>(1, rc.right - rc.left)),
         static_cast<UINT32>(std::max<LONG>(1, rc.bottom - rc.top)));
     D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties();
-    // Force 96-DPI logical coordinates matching mouse client pixels cleanly
     props.dpiX = 96.0f;
     props.dpiY = 96.0f;
     return SUCCEEDED(d2d_factory_->CreateHwndRenderTarget(
@@ -217,7 +314,9 @@ void MainWindow::discard_device_resources() {
 
 void MainWindow::rebuild_text_formats() {
     const auto& th = vm_.env().active_theme();
-    const std::string key = th.font_family + "|" + th.mono_font + "|" + std::to_string(static_cast<int>(th.metrics.font_size * 10));
+    const float scale = std::clamp(vm_.env().settings().ui_scale_percent, 75, 200) / 100.0f;
+    const float fsz   = th.metrics.font_size * scale;
+    const std::string key = th.font_family + "|" + th.mono_font + "|" + std::to_string(static_cast<int>(fsz * 10));
     if (key == cached_font_key_ && fmt_body_) return;
     cached_font_key_ = key;
 
@@ -240,16 +339,182 @@ void MainWindow::rebuild_text_formats() {
         }
     };
 
-    make_fmt(wfont, th.metrics.font_size, DWRITE_FONT_WEIGHT_NORMAL, &fmt_body_);
-    make_fmt(wfont, th.metrics.font_size, DWRITE_FONT_WEIGHT_SEMI_BOLD, &fmt_bold_);
-    make_fmt(wfont, th.metrics.font_size - 1.5f, DWRITE_FONT_WEIGHT_NORMAL, &fmt_small_);
-    make_fmt(wfont, th.metrics.font_size + 5.0f, DWRITE_FONT_WEIGHT_BOLD, &fmt_title_);
-    make_fmt(wmono, th.metrics.mono_font_size, DWRITE_FONT_WEIGHT_NORMAL, &fmt_mono_, true);
+    make_fmt(wfont, fsz, DWRITE_FONT_WEIGHT_NORMAL, &fmt_body_);
+    make_fmt(wfont, fsz, DWRITE_FONT_WEIGHT_SEMI_BOLD, &fmt_bold_);
+    make_fmt(wfont, std::max(9.5f, fsz - 1.5f), DWRITE_FONT_WEIGHT_NORMAL, &fmt_small_);
+    make_fmt(wfont, fsz + 5.0f, DWRITE_FONT_WEIGHT_BOLD, &fmt_title_);
+    make_fmt(wmono, th.metrics.mono_font_size * scale, DWRITE_FONT_WEIGHT_NORMAL, &fmt_mono_, true);
     apply_dwm_frame_theme();
+}
+
+void MainWindow::draw_bgra_bitmap(const shell::RgbaIconBitmap& bmp, const D2D1_RECT_F& dst_rect, float opacity) {
+    if (!rt_ || bmp.width <= 0 || bmp.height <= 0 || bmp.bgra_pixels.size() < static_cast<size_t>(bmp.width * bmp.height * 4)) {
+        return;
+    }
+    D2D1_BITMAP_PROPERTIES bprops = D2D1::BitmapProperties(
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+    ID2D1Bitmap* d2d_bmp = nullptr;
+    if (SUCCEEDED(rt_->CreateBitmap(
+            D2D1::SizeU(static_cast<UINT32>(bmp.width), static_cast<UINT32>(bmp.height)),
+            bmp.bgra_pixels.data(),
+            static_cast<UINT32>(bmp.width * 4),
+            &bprops,
+            &d2d_bmp)) && d2d_bmp) {
+        rt_->DrawBitmap(d2d_bmp, dst_rect, opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        d2d_bmp->Release();
+    }
+}
+
+void MainWindow::draw_vector_icon(
+    ID2D1SolidColorBrush* br,
+    std::string_view icon_id,
+    float x,
+    float y,
+    float sz,
+    const core::RgbaColor& col) {
+    // §2.4 Visual Mandate: ZERO emoji as primary icons — crisp geometric vector strokes!
+    br->SetColor(to_d2d(col));
+    const float sw = 1.4f;
+    if (icon_id == "folder" || icon_id == "folder-plus") {
+        rt_->DrawRectangle({x + 1, y + 4, x + sz - 1, y + sz - 2}, br, sw);
+        rt_->DrawLine({x + 1, y + 4}, {x + 6, y + 4}, br, sw);
+        rt_->DrawLine({x + 1, y + 2}, {x + 5, y + 2}, br, sw);
+    } else if (icon_id == "drive") {
+        rt_->DrawRoundedRectangle({{x + 1, y + 4, x + sz - 1, y + sz - 3}, 2.0f, 2.0f}, br, sw);
+        rt_->FillEllipse(D2D1::Ellipse({x + sz - 4.0f, y + sz - 6.0f}, 1.3f, 1.3f), br);
+    } else if (icon_id == "pin") {
+        rt_->DrawLine({x + sz * 0.5f, y + 2}, {x + sz * 0.5f, y + sz - 2}, br, sw);
+        rt_->DrawLine({x + 3, y + 5}, {x + sz - 3, y + 5}, br, sw);
+    } else if (icon_id == "home") {
+        rt_->DrawLine({x + 2, y + 7}, {x + sz * 0.5f, y + 2}, br, sw);
+        rt_->DrawLine({x + sz * 0.5f, y + 2}, {x + sz - 2, y + 7}, br, sw);
+        rt_->DrawRectangle({x + 3.5f, y + 7, x + sz - 3.5f, y + sz - 2}, br, sw);
+    } else if (icon_id == "cloud") {
+        rt_->DrawRoundedRectangle({{x + 1.5f, y + 5.0f, x + sz - 1.5f, y + sz - 2.5f}, 3.5f, 3.5f}, br, sw);
+    } else if (icon_id == "network") {
+        rt_->DrawEllipse(D2D1::Ellipse({x + sz * 0.5f, y + sz * 0.5f}, sz * 0.38f, sz * 0.38f), br, sw);
+        rt_->DrawLine({x + 2, y + sz * 0.5f}, {x + sz - 2, y + sz * 0.5f}, br, 1.0f);
+    } else if (icon_id == "trash") {
+        rt_->DrawRectangle({x + 3.5f, y + 4.5f, x + sz - 3.5f, y + sz - 2}, br, sw);
+        rt_->DrawLine({x + 2, y + 4.5f}, {x + sz - 2, y + 4.5f}, br, sw);
+    } else {
+        // Crisp file page with folded corner
+        rt_->DrawRectangle({x + 2.5f, y + 1.5f, x + sz - 2.5f, y + sz - 1.5f}, br, sw);
+        rt_->DrawLine({x + sz - 6.0f, y + 1.5f}, {x + sz - 2.5f, y + 5.0f}, br, 1.1f);
+    }
+}
+
+LRESULT MainWindow::hit_test_custom_chrome(POINT screen_pt) const {
+    RECT win_rc{};
+    GetWindowRect(hwnd_, &win_rc);
+    const bool maximized = IsZoomed(hwnd_) != FALSE;
+    const int border = maximized ? 0 : 6;
+
+    // 1. 8-edge resize borders (Aero Snap + multi-monitor resize)
+    if (!maximized) {
+        const bool left   = screen_pt.x < win_rc.left + border;
+        const bool right  = screen_pt.x >= win_rc.right - border;
+        const bool top    = screen_pt.y < win_rc.top + border;
+        const bool bottom = screen_pt.y >= win_rc.bottom - border;
+        if (top && left)     return HTTOPLEFT;
+        if (top && right)    return HTTOPRIGHT;
+        if (bottom && left)  return HTBOTTOMLEFT;
+        if (bottom && right) return HTBOTTOMRIGHT;
+        if (left)            return HTLEFT;
+        if (right)           return HTRIGHT;
+        if (top)             return HTTOP;
+        if (bottom)          return HTBOTTOM;
+    }
+
+    POINT cpt = screen_pt;
+    ScreenToClient(hwnd_, &cpt);
+    const float px = static_cast<float>(cpt.x);
+    const float py = static_cast<float>(cpt.y);
+
+    if (py >= 0.0f && py < cap_bar_h_) {
+        const auto& th = vm_.env().active_theme();
+        if (!th.effects.traffic_lights) {
+            // Windows-style right-aligned caption buttons: returning HTMAXBUTTON triggers real Win11 Snap Layouts!
+            if (px >= cap_close_x_ && px < cap_close_x_ + cap_btn_w_) return HTCLOSE;
+            if (px >= cap_max_x_   && px < cap_max_x_   + cap_btn_w_) return HTMAXBUTTON;
+            if (px >= cap_min_x_   && px < cap_min_x_   + cap_btn_w_) return HTMINBUTTON;
+            if (px < 34.0f) return HTSYSMENU;
+        }
+        // Check if cursor is over an interactive tab or '+' button; if so return HTCLIENT, else HTCAPTION for native drag/dblclick!
+        for (const auto& hz : hit_zones_) {
+            if ((hz.kind == HitZone::Kind::TabSelect ||
+                 hz.kind == HitZone::Kind::TabClose ||
+                 hz.kind == HitZone::Kind::NewTabBtn ||
+                 hz.kind == HitZone::Kind::ChromeClose ||
+                 hz.kind == HitZone::Kind::ChromeMinimize ||
+                 hz.kind == HitZone::Kind::ChromeMaximize) &&
+                hz.contains(px, py)) {
+                return HTCLIENT;
+            }
+        }
+        return HTCAPTION;
+    }
+    return HTCLIENT;
 }
 
 LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+        case WM_NCCALCSIZE: {
+            if (wp == TRUE && vm_.env().settings().custom_window_chrome) {
+                auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lp);
+                if (IsZoomed(hwnd_)) {
+                    // Compensate maximized overhang so tabs/buttons aren't clipped off-screen!
+                    HMONITOR mon = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+                    MONITORINFO mi{};
+                    mi.cbSize = sizeof(mi);
+                    if (GetMonitorInfoW(mon, &mi)) {
+                        params->rgrc[0] = mi.rcWork;
+                    }
+                }
+                return 0;
+            }
+            break;
+        }
+        case WM_NCHITTEST: {
+            if (vm_.env().settings().custom_window_chrome) {
+                POINT spt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+                return hit_test_custom_chrome(spt);
+            }
+            break;
+        }
+        case WM_NCLBUTTONDOWN: {
+            if (vm_.env().settings().custom_window_chrome) {
+                if (wp == HTMINBUTTON) { ShowWindow(hwnd_, SW_MINIMIZE); return 0; }
+                if (wp == HTMAXBUTTON) { ShowWindow(hwnd_, IsZoomed(hwnd_) ? SW_RESTORE : SW_MAXIMIZE); return 0; }
+                if (wp == HTCLOSE)     { PostMessageW(hwnd_, WM_CLOSE, 0, 0); return 0; }
+            }
+            break;
+        }
+        case WM_NCMOUSEMOVE: {
+            POINT cpt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            ScreenToClient(hwnd_, &cpt);
+            mouse_x_ = static_cast<float>(cpt.x);
+            mouse_y_ = static_cast<float>(cpt.y);
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        }
+        case WM_NCACTIVATE: {
+            window_active_ = (wp != FALSE);
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            if (vm_.env().settings().custom_window_chrome) return TRUE;
+            break;
+        }
+        case WM_ACTIVATE: {
+            window_active_ = (LOWORD(wp) != WA_INACTIVE);
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        }
+        case WM_GETMINMAXINFO: {
+            auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
+            mmi->ptMinTrackSize.x = 680;
+            mmi->ptMinTrackSize.y = 440;
+            return 0;
+        }
         case WM_SIZE: {
             if (rt_) {
                 rt_->Resize(D2D1::SizeU(LOWORD(lp), HIWORD(lp)));
@@ -269,11 +534,72 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
         case WM_MOUSEMOVE: {
             mouse_x_ = static_cast<float>(GET_X_LPARAM(lp));
             mouse_y_ = static_cast<float>(GET_Y_LPARAM(lp));
+            if (dragging_quick_view_ && vm_.quick_view().open) {
+                vm_.quick_view().pos_x = std::max(8.0f, mouse_x_ - qv_drag_off_x_);
+                vm_.quick_view().pos_y = std::max(40.0f, mouse_y_ - qv_drag_off_y_);
+            }
+            // Submenu ~150 ms hover intent detection (§2.6)
+            if (vm_.is_context_menu_open()) {
+                for (auto it = hit_zones_.rbegin(); it != hit_zones_.rend(); ++it) {
+                    if (it->kind == HitZone::Kind::ContextMenuItem && it->contains(mouse_x_, mouse_y_)) {
+                        if (pending_hover_depth_ != it->menu_depth || pending_hover_idx_ != it->index) {
+                            pending_hover_depth_ = it->menu_depth;
+                            pending_hover_idx_   = it->index;
+                            hover_enter_time_    = std::chrono::steady_clock::now();
+                            SetTimer(hwnd_, TIMER_SUBMENU_HOVER, 150, nullptr);
+                        }
+                        break;
+                    }
+                }
+            }
             InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        }
+        case WM_TIMER: {
+            if (wp == TIMER_SUBMENU_HOVER) {
+                KillTimer(hwnd_, TIMER_SUBMENU_HOVER);
+                if (vm_.is_context_menu_open() && pending_hover_depth_ >= 0) {
+                    const size_t d = static_cast<size_t>(pending_hover_depth_);
+                    if (open_submenu_path_.size() > d) open_submenu_path_.resize(d);
+                    // Check if hovered item at depth `d` has children
+                    const auto* list_ptr = &vm_.open_context_menu_model().items;
+                    if (d > 0) {
+                        const auto* par = resolve_submenu_parent(*list_ptr, open_submenu_path_, d - 1);
+                        list_ptr = par ? &par->children : nullptr;
+                    }
+                    if (list_ptr && pending_hover_idx_ < list_ptr->size() &&
+                        !(*list_ptr)[pending_hover_idx_].children.empty()) {
+                        open_submenu_path_.push_back(pending_hover_idx_);
+                    }
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+            }
+            return 0;
+        }
+        case WM_LBUTTONUP: {
+            dragging_quick_view_ = false;
             return 0;
         }
         case WM_MOUSEWHEEL: {
             const short delta = GET_WHEEL_DELTA_WPARAM(wp);
+            if (vm_.quick_view().open) {
+                auto& qv = vm_.quick_view();
+                if (mouse_x_ >= qv.pos_x && mouse_x_ <= qv.pos_x + qv.width &&
+                    mouse_y_ >= qv.pos_y && mouse_y_ <= qv.pos_y + qv.height) {
+                    if (qv.data.type == core::PreviewType::Image) {
+                        qv.image_zoom = std::clamp(qv.image_zoom + (delta > 0 ? 0.15f : -0.15f), 0.25f, 5.0f);
+                    } else {
+                        qv.text_scroll_line = std::max(0, qv.text_scroll_line + (delta > 0 ? -3 : 3));
+                    }
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                    return 0;
+                }
+            }
+            if (vm_.active_overlay() == vm::ActiveOverlay::SettingsWindow) {
+                vm_.settings_ui().scroll_y = std::max(0.0f, vm_.settings_ui().scroll_y - static_cast<float>(delta) * 0.5f);
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
             auto& pane = vm_.focused_pane();
             pane.scroll_y = std::max(0.0f, pane.scroll_y - static_cast<float>(delta) * 0.6f);
             InvalidateRect(hwnd_, nullptr, FALSE);
@@ -297,6 +623,12 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
                 true,
                 (GetKeyState(VK_CONTROL) & 0x8000) != 0,
                 (GetKeyState(VK_SHIFT) & 0x8000) != 0);
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        }
+        case WM_MBUTTONUP: {
+            // Middle-click on tab closes tab; Middle-click on file opens movable Quick View!
+            on_middle_click(static_cast<float>(GET_X_LPARAM(lp)), static_cast<float>(GET_Y_LPARAM(lp)));
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
         }
@@ -345,14 +677,32 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
         }
-        case WM_HOTKEY: {
-            if (wp == HOTKEY_GLOBAL_SUMMON) {
+        case WM_EXPSTRAP_TRAY_EVENT: {
+            if (lp == WM_LBUTTONUP || lp == WM_LBUTTONDBLCLK) {
                 ShowWindow(hwnd_, SW_RESTORE);
                 SetForegroundWindow(hwnd_);
             }
             return 0;
         }
+        case WM_HOTKEY: {
+            if (wp == HOTKEY_GLOBAL_SUMMON) {
+                ShowWindow(hwnd_, SW_RESTORE);
+                SetForegroundWindow(hwnd_);
+                vm_.new_tab("shell:Home");
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case WM_CLOSE: {
+            if (vm_.env().settings().intercept_win_e_hotkey && vm_.env().settings().background_tray_mode) {
+                ShowWindow(hwnd_, SW_HIDE);
+                return 0;
+            }
+            DestroyWindow(hwnd_);
+            return 0;
+        }
         case WM_DESTROY: {
+            KillTimer(hwnd_, TIMER_SUBMENU_HOVER);
             UnregisterHotKey(hwnd_, HOTKEY_GLOBAL_SUMMON);
             vm_.persist_session();
             PostQuitMessage(0);
@@ -372,14 +722,14 @@ void MainWindow::render_frame() {
     rt_->BeginDraw();
     rt_->Clear(to_d2d(th.colors.background));
 
-    constexpr float kTabBarH    = 36.0f;
+    cap_bar_h_ = th.metrics.titlebar_height;
     constexpr float kToolbarH   = 44.0f;
     constexpr float kStatusBarH = 26.0f;
 
-    render_tab_bar(sz.width, 0.0f, kTabBarH);
-    render_nav_toolbar(sz.width, kTabBarH, kToolbarH);
+    render_tab_bar(sz.width, 0.0f, cap_bar_h_);
+    render_nav_toolbar(sz.width, cap_bar_h_, kToolbarH);
 
-    const float body_y = kTabBarH + kToolbarH;
+    const float body_y = cap_bar_h_ + kToolbarH;
     const float body_h = std::max(0.0f, sz.height - body_y - kStatusBarH);
 
     float content_x = 0.0f;
@@ -417,23 +767,39 @@ void MainWindow::render_frame() {
 
     render_status_bar(sz.width, sz.height - kStatusBarH, kStatusBarH);
 
-    // Optional CRT / Cyberpunk scanline post-effect
+    // Subtle paper grain / scanline option (off by default on Terminal per §2.4!)
     if (th.effects.scanlines) {
-        ID2D1SolidColorBrush* br = nullptr;
-        rt_->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.16f), &br);
-        if (br) {
+        ID2D1SolidColorBrush* sbr = nullptr;
+        rt_->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.14f), &sbr);
+        if (sbr) {
             for (float sy = 0.0f; sy < sz.height; sy += 3.0f) {
-                rt_->DrawLine({0.0f, sy}, {sz.width, sy}, br, 1.0f);
+                rt_->DrawLine({0.0f, sy}, {sz.width, sy}, sbr, 1.0f);
             }
-            br->Release();
+            sbr->Release();
         }
     }
 
+    if (vm_.quick_view().open) {
+        render_quick_view_popup(sz.width, sz.height);
+    }
     if (vm_.is_context_menu_open()) {
         render_context_menu(sz.width, sz.height);
     }
+    if (vm_.is_customize_mode()) {
+        render_customize_overlay(sz.width, sz.height);
+    }
     if (vm_.active_overlay() != vm::ActiveOverlay::None) {
         render_active_overlay(sz.width, sz.height);
+    }
+
+    // Outer 1px border in borderless custom chrome mode
+    if (vm_.env().settings().custom_window_chrome && !IsZoomed(hwnd_)) {
+        ID2D1SolidColorBrush* fbr = nullptr;
+        rt_->CreateSolidColorBrush(to_d2d(window_active_ ? th.colors.border : th.colors.surface_alt), &fbr);
+        if (fbr) {
+            rt_->DrawRectangle({0.5f, 0.5f, sz.width - 0.5f, sz.height - 0.5f}, fbr, 1.0f);
+            fbr->Release();
+        }
     }
 
     if (rt_->EndDraw() == D2DERR_RECREATE_TARGET) {
@@ -441,30 +807,101 @@ void MainWindow::render_frame() {
     }
 }
 
+void MainWindow::render_caption_buttons(ID2D1SolidColorBrush* br, float width, float y, float h) {
+    const auto& th = vm_.env().active_theme();
+    if (!vm_.env().settings().custom_window_chrome) return;
+
+    if (th.effects.traffic_lights) {
+        // Authentic macOS Classic / Aqua traffic lights on left side (Close, Minimize, Zoom)
+        const float cy = y + h * 0.5f;
+        const float xs[3] = {18.0f, 38.0f, 58.0f};
+        const core::RgbaColor cols[3] = {{255, 95, 86, 255}, {255, 189, 46, 255}, {39, 201, 63, 255}};
+        const HitZone::Kind kinds[3] = {HitZone::Kind::ChromeClose, HitZone::Kind::ChromeMinimize, HitZone::Kind::ChromeMaximize};
+        for (int i = 0; i < 3; ++i) {
+            const core::RgbaColor fill = window_active_ ? cols[i] : th.colors.text_muted;
+            br->SetColor(to_d2d(fill));
+            rt_->FillEllipse(D2D1::Ellipse({xs[i], cy}, 6.0f, 6.0f), br);
+            hit_zones_.push_back({kinds[i], xs[i] - 7.0f, cy - 7.0f, 14.0f, 14.0f, 0, {}, false, 0});
+        }
+        cap_min_x_ = cap_max_x_ = cap_close_x_ = -200.0f;
+        return;
+    }
+
+    cap_btn_w_ = th.effects.classic_bevels ? 26.0f : 46.0f;
+    const float pad_r = th.effects.classic_bevels ? 6.0f : 0.0f;
+    cap_close_x_ = width - pad_r - cap_btn_w_;
+    cap_max_x_   = cap_close_x_ - (th.effects.classic_bevels ? 28.0f : cap_btn_w_);
+    cap_min_x_   = cap_max_x_   - (th.effects.classic_bevels ? 28.0f : cap_btn_w_);
+
+    auto draw_cap_btn = [&](float bx, bool is_close, int sym_kind) {
+        const float top = th.effects.classic_bevels ? (y + 6.0f) : y;
+        const float bot = th.effects.classic_bevels ? (y + h - 6.0f) : (y + h);
+        const D2D1_RECT_F r{bx, top, bx + cap_btn_w_, bot};
+        const bool hov = (mouse_x_ >= r.left && mouse_x_ < r.right && mouse_y_ >= r.top && mouse_y_ < r.bottom);
+
+        if (th.id == "windows-xp") {
+            // Authentic Windows XP Luna caption buttons (orange-red close pill, blue min/max pills!)
+            const core::RgbaColor fill = is_close
+                ? (hov ? core::RgbaColor{238, 92, 66, 255} : core::RgbaColor{221, 72, 43, 255})
+                : (hov ? core::RgbaColor{78, 142, 247, 255} : core::RgbaColor{45, 108, 223, 255});
+            const core::RgbaColor white{255, 255, 255, 230};
+            draw_rect_themed(rt_, br, th, {bx + 3, y + 6, bx + cap_btn_w_ - 3, y + h - 6}, 3.0f, fill, &white);
+        } else if (th.effects.classic_bevels) {
+            // Authentic Windows 98 raised 3D gray caption buttons
+            draw_rect_themed(rt_, br, th, r, 0.0f, th.colors.surface);
+        } else if (hov) {
+            const core::RgbaColor close_red{232, 17, 35, 255};
+            draw_rect_themed(rt_, br, th, r, 0.0f, is_close ? close_red : th.colors.hover_bg);
+        }
+
+        const core::RgbaColor fg = (th.id == "windows-xp" || (hov && is_close))
+            ? core::RgbaColor{255, 255, 255, 255}
+            : (window_active_ ? th.colors.chrome_text : th.colors.text_muted);
+        br->SetColor(to_d2d(fg));
+        const float cx = (r.left + r.right) * 0.5f;
+        const float cy = (r.top + r.bottom) * 0.5f;
+        if (sym_kind == 0) { // Minimize line
+            rt_->DrawLine({cx - 5.0f, cy}, {cx + 5.0f, cy}, br, 1.3f);
+        } else if (sym_kind == 1) { // Maximize / Restore square
+            rt_->DrawRectangle({cx - 4.5f, cy - 4.5f, cx + 4.5f, cy + 4.5f}, br, 1.2f);
+        } else { // Crisp vector X close glyph
+            rt_->DrawLine({cx - 4.5f, cy - 4.5f}, {cx + 4.5f, cy + 4.5f}, br, 1.4f);
+            rt_->DrawLine({cx + 4.5f, cy - 4.5f}, {cx - 4.5f, cy + 4.5f}, br, 1.4f);
+        }
+    };
+
+    draw_cap_btn(cap_min_x_, false, 0);
+    draw_cap_btn(cap_max_x_, false, 1);
+    draw_cap_btn(cap_close_x_, true, 2);
+}
+
 void MainWindow::render_tab_bar(float width, float y, float h) {
     const auto& th = vm_.env().active_theme();
     ID2D1SolidColorBrush* br = nullptr;
-    rt_->CreateSolidColorBrush(to_d2d(th.colors.tab_inactive), &br);
+    const core::RgbaColor bar_col = window_active_ ? th.colors.chrome_bg : th.colors.tab_inactive;
+    rt_->CreateSolidColorBrush(to_d2d(bar_col), &br);
     if (!br) return;
 
     rt_->FillRectangle({0, y, width, y + h}, br);
-
-    float tx = 10.0f;
-    if (th.effects.traffic_lights) {
-        // macOS-like decorative traffic light dots
-        const core::RgbaColor dots[3] = {{255, 95, 86, 255}, {255, 189, 46, 255}, {39, 201, 63, 255}};
-        for (int i = 0; i < 3; ++i) {
-            br->SetColor(to_d2d(dots[i]));
-            rt_->FillEllipse(D2D1::Ellipse({tx + 8.0f + i * 18.0f, y + h * 0.5f}, 5.5f, 5.5f), br);
-        }
-        tx += 62.0f;
+    if (th.effects.title_gradient && window_active_) {
+        // Subtle historic titlebar top highlight band for XP Luna / Win98 / Aero
+        br->SetColor(to_d2d(th.colors.chrome_bg_end));
+        rt_->FillRectangle({0, y, width, y + 3.0f}, br);
     }
 
+    float tx = th.effects.traffic_lights ? 76.0f : 34.0f;
+    if (!th.effects.traffic_lights) {
+        // App emblem on far-left system-menu slot
+        draw_vector_icon(br, "folder", 10.0f, y + (h - 16.0f) * 0.5f, 16.0f, th.colors.accent);
+    }
+
+    const float right_reserve = (!vm_.env().settings().custom_window_chrome || th.effects.traffic_lights) ? 44.0f : 156.0f;
     const auto& tabs = vm_.tabs();
     for (size_t i = 0; i < tabs.size(); ++i) {
-        const float tw = 178.0f;
+        const float tw = 172.0f;
+        if (tx + tw > width - right_reserve) break;
         const bool is_act = (i == vm_.active_tab_index());
-        const D2D1_RECT_F trect{tx, y + 4.0f, tx + tw, y + h};
+        const D2D1_RECT_F trect{tx, y + 5.0f, tx + tw, y + h};
         draw_rect_themed(
             rt_, br, th, trect, th.metrics.corner_radius,
             is_act ? th.colors.tab_active : th.colors.tab_inactive,
@@ -472,28 +909,31 @@ void MainWindow::render_tab_bar(float width, float y, float h) {
 
         if (is_act) {
             br->SetColor(to_d2d(th.colors.accent));
-            rt_->FillRectangle({tx + 8.0f, y + 4.0f, tx + tw - 8.0f, y + 6.5f}, br);
+            rt_->FillRectangle({tx + 8.0f, y + 5.0f, tx + tw - 8.0f, y + 7.2f}, br);
         }
 
         draw_utf8_text(rt_, is_act ? fmt_bold_ : fmt_body_, br,
-                       is_act ? th.colors.text_primary : th.colors.text_secondary,
-                       tabs[i].title, {tx + 12.0f, y + 4.0f, tx + tw - 28.0f, y + h});
+                       is_act ? th.colors.text_primary : th.colors.chrome_text,
+                       tabs[i].title, {tx + 12.0f, y + 5.0f, tx + tw - 28.0f, y + h});
 
-        // Close button '×'
-        const D2D1_RECT_F crect{tx + tw - 24.0f, y + 8.0f, tx + tw - 6.0f, y + h - 4.0f};
-        draw_utf8_text(rt_, fmt_body_, br, th.colors.text_muted, "×", crect);
+        // Vector 'x' close button on tab
+        const float cx = tx + tw - 15.0f, cy = y + 5.0f + (h - 5.0f) * 0.5f;
+        br->SetColor(to_d2d(th.colors.text_muted));
+        rt_->DrawLine({cx - 3.5f, cy - 3.5f}, {cx + 3.5f, cy + 3.5f}, br, 1.2f);
+        rt_->DrawLine({cx + 3.5f, cy - 3.5f}, {cx - 3.5f, cy + 3.5f}, br, 1.2f);
 
-        hit_zones_.push_back({HitZone::Kind::TabClose, crect.left, crect.top, 18.0f, h - 12.0f, i, {}, false});
-        hit_zones_.push_back({HitZone::Kind::TabSelect, trect.left, trect.top, tw - 26.0f, h - 4.0f, i, {}, false});
+        hit_zones_.push_back({HitZone::Kind::TabClose, tx + tw - 24.0f, y + 8.0f, 18.0f, h - 12.0f, i, {}, false, 0});
+        hit_zones_.push_back({HitZone::Kind::TabSelect, trect.left, trect.top, tw - 26.0f, h - 5.0f, i, {}, false, 0});
         tx += tw + 4.0f;
     }
 
     // '+' New Tab button
-    const D2D1_RECT_F plus_r{tx + 2.0f, y + 6.0f, tx + 30.0f, y + h - 4.0f};
+    const D2D1_RECT_F plus_r{tx + 2.0f, y + 7.0f, tx + 30.0f, y + h - 4.0f};
     draw_rect_themed(rt_, br, th, plus_r, th.metrics.button_radius, th.colors.surface, &th.colors.border);
     draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, " +", plus_r);
-    hit_zones_.push_back({HitZone::Kind::NewTabBtn, plus_r.left, plus_r.top, 28.0f, h - 10.0f, 0, {}, false});
+    hit_zones_.push_back({HitZone::Kind::NewTabBtn, plus_r.left, plus_r.top, 28.0f, h - 11.0f, 0, {}, false, 0});
 
+    render_caption_buttons(br, width, y, h);
     br->Release();
 }
 
@@ -509,30 +949,29 @@ void MainWindow::render_nav_toolbar(float width, float y, float h) {
 
     struct BtnSpec { const char* glyph; HitZone::Kind kind; };
     const BtnSpec nav_btns[] = {
-        {"←", HitZone::Kind::NavBack},
-        {"→", HitZone::Kind::NavForward},
-        {"↑", HitZone::Kind::NavUp},
-        {"↻", HitZone::Kind::NavRefresh},
-        {"⌂", HitZone::Kind::NavHome},
+        {"<",  HitZone::Kind::NavBack},
+        {">",  HitZone::Kind::NavForward},
+        {"^",  HitZone::Kind::NavUp},
+        {"R",  HitZone::Kind::NavRefresh},
+        {"H",  HitZone::Kind::NavHome},
     };
 
     float x = 8.0f;
     for (const auto& nb : nav_btns) {
-        const D2D1_RECT_F r{x, y + 6.0f, x + 32.0f, y + h - 6.0f};
+        const D2D1_RECT_F r{x, y + 6.0f, x + 30.0f, y + h - 6.0f};
         const bool hov = (mouse_x_ >= r.left && mouse_x_ <= r.right && mouse_y_ >= r.top && mouse_y_ <= r.bottom);
         draw_rect_themed(rt_, br, th, r, th.metrics.button_radius,
                          hov ? th.colors.surface_alt : th.colors.surface, &th.colors.border);
         draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, nb.glyph, {r.left + 9.0f, r.top, r.right, r.bottom});
-        hit_zones_.push_back({nb.kind, r.left, r.top, 32.0f, h - 12.0f, 0, {}, false});
-        x += 36.0f;
+        hit_zones_.push_back({nb.kind, r.left, r.top, 30.0f, h - 12.0f, 0, {}, false, 0});
+        x += 34.0f;
     }
 
-    // Right-side utility buttons: View, Dual-Pane, Theme, Search
-    const float search_w = 210.0f;
-    const float right_btns_w = 230.0f;
+    //Right-side utility buttons: View, Dual, Themes, Settings (Ctrl+,), Search
+    const float search_w = 196.0f;
+    const float right_btns_w = 278.0f;
     const float addr_w = std::max(140.0f, width - x - search_w - right_btns_w - 20.0f);
 
-    // Hybrid Breadcrumb / Editable Address Bar
     const D2D1_RECT_F addr_r{x + 4.0f, y + 6.0f, x + 4.0f + addr_w, y + h - 6.0f};
     draw_rect_themed(rt_, br, th, addr_r, th.metrics.button_radius, th.colors.background,
                      vm_.address_edit_mode() ? &th.colors.accent : &th.colors.border);
@@ -545,49 +984,47 @@ void MainWindow::render_nav_toolbar(float width, float y, float h) {
         const auto crumbs = core::PathUtils::split_breadcrumbs(vm_.focused_pane().current_path);
         float cx = addr_r.left + 8.0f;
         for (size_t i = 0; i < crumbs.size(); ++i) {
-            const float seg_w = std::min(160.0f, static_cast<float>(crumbs[i].label.size()) * 7.8f + 16.0f);
+            const float seg_w = std::min(155.0f, static_cast<float>(crumbs[i].label.size()) * 7.8f + 16.0f);
             if (cx + seg_w > addr_r.right - 12.0f) break;
             const D2D1_RECT_F cr{cx, addr_r.top + 3.0f, cx + seg_w, addr_r.bottom - 3.0f};
             const bool chov = (mouse_x_ >= cr.left && mouse_x_ <= cr.right && mouse_y_ >= cr.top && mouse_y_ <= cr.bottom);
             if (chov) draw_rect_themed(rt_, br, th, cr, 4.0f, th.colors.hover_bg);
             draw_utf8_text(rt_, fmt_body_, br, th.colors.text_primary, crumbs[i].label,
                            {cr.left + 6.0f, cr.top, cr.right, cr.bottom});
-            hit_zones_.push_back({HitZone::Kind::BreadcrumbSegment, cr.left, cr.top, seg_w, cr.bottom - cr.top, i, crumbs[i].full_path, false});
+            hit_zones_.push_back({HitZone::Kind::BreadcrumbSegment, cr.left, cr.top, seg_w, cr.bottom - cr.top, i, crumbs[i].full_path, false, 0});
             cx += seg_w;
             if (i + 1 < crumbs.size()) {
-                draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, "›", {cx, addr_r.top, cx + 12.0f, addr_r.bottom});
+                draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, "/", {cx, addr_r.top, cx + 12.0f, addr_r.bottom});
                 cx += 12.0f;
             }
         }
-        // Clicking empty tail of address bar switches to editable mode (same as F4 / Ctrl+L)
-        hit_zones_.push_back({HitZone::Kind::AddressBarField, cx, addr_r.top, std::max(12.0f, addr_r.right - cx), addr_r.bottom - addr_r.top, 0, {}, false});
+        hit_zones_.push_back({HitZone::Kind::AddressBarField, cx, addr_r.top, std::max(12.0f, addr_r.right - cx), addr_r.bottom - addr_r.top, 0, {}, false, 0});
     }
 
-    // Search input box
     const float sx = addr_r.right + 8.0f;
     const D2D1_RECT_F sr{sx, y + 6.0f, sx + search_w, y + h - 6.0f};
     draw_rect_themed(rt_, br, th, sr, th.metrics.button_radius, th.colors.background,
                      search_focused_ ? &th.colors.accent : &th.colors.border);
     const std::string disp_search = search_focused_
-        ? ("⌕ " + search_input_ + "|")
-        : (search_input_.empty() ? "⌕ Search (*.png size:>1mb)" : ("⌕ " + search_input_));
+        ? ("? " + search_input_ + "|")
+        : (search_input_.empty() ? "Search (*.png size:>1mb)" : search_input_);
     draw_utf8_text(rt_, fmt_small_, br,
                    search_input_.empty() && !search_focused_ ? th.colors.text_muted : th.colors.text_primary,
                    disp_search, {sr.left + 8.0f, sr.top, sr.right - 6.0f, sr.bottom});
-    hit_zones_.push_back({HitZone::Kind::SearchField, sr.left, sr.top, search_w, sr.bottom - sr.top, 0, {}, false});
+    hit_zones_.push_back({HitZone::Kind::SearchField, sr.left, sr.top, search_w, sr.bottom - sr.top, 0, {}, false, 0});
 
-    // View mode, Dual-Pane (F3), and Theme buttons
     float ux = sr.right + 8.0f;
     auto draw_pill = [&](const char* txt, float w, HitZone::Kind kind) {
         const D2D1_RECT_F r{ux, y + 6.0f, ux + w, y + h - 6.0f};
         draw_rect_themed(rt_, br, th, r, th.metrics.button_radius, th.colors.surface, &th.colors.border);
         draw_utf8_text(rt_, fmt_small_, br, th.colors.text_primary, txt, {r.left + 8.0f, r.top, r.right - 4.0f, r.bottom});
-        hit_zones_.push_back({kind, r.left, r.top, w, r.bottom - r.top, 0, {}, false});
-        ux += w + 6.0f;
+        hit_zones_.push_back({kind, r.left, r.top, w, r.bottom - r.top, 0, {}, false, 0});
+        ux += w + 5.0f;
     };
-    draw_pill("View", 54.0f, HitZone::Kind::ViewModeCycle);
-    draw_pill(vm_.is_dual_pane() ? "Dual ✓" : "Dual", 64.0f, HitZone::Kind::DualPaneButton);
-    draw_pill("Themes", 72.0f, HitZone::Kind::ThemeButton);
+    draw_pill("View", 50.0f, HitZone::Kind::ViewModeCycle);
+    draw_pill(vm_.is_dual_pane() ? "Dual*" : "Dual", 56.0f, HitZone::Kind::DualPaneButton);
+    draw_pill("Themes", 68.0f, HitZone::Kind::ThemeButton);
+    draw_pill("Settings", 72.0f, HitZone::Kind::SettingsButton);
 
     br->Release();
 }
@@ -603,14 +1040,14 @@ void MainWindow::render_sidebar(float x, float y, float w, float h) {
     rt_->DrawLine({x + w - 1, y}, {x + w - 1, y + h}, br, 1.0f);
 
     float cy = y + 10.0f;
-    const auto& groups = vm_.sidebar_groups();
+    auto& groups = const_cast<std::vector<vm::SidebarGroup>&>(vm_.sidebar_groups());
     for (size_t gi = 0; gi < groups.size(); ++gi) {
         const auto& grp = groups[gi];
         if (cy + 24.0f > y + h) break;
 
-        const std::string hdr = (grp.collapsed ? "▸ " : "▾ ") + grp.title;
+        const std::string hdr = (grp.collapsed ? "> " : "v ") + grp.title;
         draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_muted, hdr, {x + 12.0f, cy, x + w - 8.0f, cy + 22.0f});
-        hit_zones_.push_back({HitZone::Kind::SidebarGroupToggle, x, cy, w, 22.0f, gi, {}, false});
+        hit_zones_.push_back({HitZone::Kind::SidebarGroupToggle, x, cy, w, 22.0f, gi, {}, false, 0});
         cy += 24.0f;
 
         if (grp.collapsed) continue;
@@ -626,19 +1063,20 @@ void MainWindow::render_sidebar(float x, float y, float w, float h) {
                 draw_rect_themed(rt_, br, th, nr, th.metrics.button_radius, th.colors.hover_bg);
             }
 
+            draw_vector_icon(br, node.icon, nr.left + 8.0f, nr.top + 6.0f, 14.0f,
+                             active ? th.colors.accent : th.colors.text_secondary);
             draw_utf8_text(rt_, active ? fmt_bold_ : fmt_body_, br, th.colors.text_primary,
-                           node.label, {nr.left + 10.0f, nr.top + 2.0f, nr.right - 8.0f, nr.top + 24.0f});
+                           node.label, {nr.left + 28.0f, nr.top + 2.0f, nr.right - 8.0f, nr.top + 24.0f});
 
             if (node.used_ratio >= 0.0) {
-                // Drive free-space bar
-                const D2D1_RECT_F track{nr.left + 10.0f, nr.top + 26.0f, nr.right - 10.0f, nr.top + 32.0f};
-                draw_rect_themed(rt_, br, th, track, 3.0f, th.colors.surface_alt);
+                const D2D1_RECT_F track{nr.left + 28.0f, nr.top + 27.0f, nr.right - 10.0f, nr.top + 32.5f};
+                draw_rect_themed(rt_, br, th, track, 2.5f, th.colors.surface_alt);
                 const float fill_w = (track.right - track.left) * static_cast<float>(std::clamp(node.used_ratio, 0.0, 1.0));
                 const core::RgbaColor bar_col = (node.used_ratio > 0.9) ? th.colors.danger : th.colors.accent;
-                draw_rect_themed(rt_, br, th, {track.left, track.top, track.left + fill_w, track.bottom}, 3.0f, bar_col);
+                draw_rect_themed(rt_, br, th, {track.left, track.top, track.left + fill_w, track.bottom}, 2.5f, bar_col);
             }
 
-            hit_zones_.push_back({HitZone::Kind::SidebarNode, nr.left, nr.top, nr.right - nr.left, row_h, 0, node.target_path, false});
+            hit_zones_.push_back({HitZone::Kind::SidebarNode, nr.left, nr.top, nr.right - nr.left, row_h, 0, node.target_path, false, 0});
             cy += row_h;
         }
         cy += 8.0f;
@@ -658,61 +1096,66 @@ void MainWindow::render_home_view(float x, float y, float w, float h) {
     float cy = y + 20.0f;
     draw_utf8_text(rt_, fmt_title_, br, th.colors.text_primary, "Home", {x + 24.0f, cy, x + 360.0f, cy + 32.0f});
 
-    // "Open Folder..." action button
     const D2D1_RECT_F open_btn{x + w - 164.0f, cy + 2.0f, x + w - 24.0f, cy + 32.0f};
     draw_rect_themed(rt_, br, th, open_btn, th.metrics.button_radius, th.colors.accent);
     draw_utf8_text(rt_, fmt_bold_, br, {255, 255, 255, 255}, "Open Folder...", {open_btn.left + 18.0f, open_btn.top, open_btn.right, open_btn.bottom});
-    hit_zones_.push_back({HitZone::Kind::HomeOpenFolderBtn, open_btn.left, open_btn.top, 140.0f, 30.0f, 0, {}, false});
+    hit_zones_.push_back({HitZone::Kind::HomeOpenFolderBtn, open_btn.left, open_btn.top, 140.0f, 30.0f, 0, {}, false, 0});
     cy += 44.0f;
 
-    // Quick Access Grid
     draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_secondary, "Quick Access", {x + 24.0f, cy, x + w, cy + 24.0f});
     cy += 28.0f;
 
     float cx = x + 24.0f;
     for (const auto& q : vm_.quick_links()) {
         if (q.target_path == "shell:Home") continue;
-        const float cw = 152.0f, ch = 54.0f;
+        const float cw = 158.0f, ch = 54.0f;
         if (cx + cw > x + w - 20.0f) {
             cx = x + 24.0f;
             cy += ch + 10.0f;
         }
         const D2D1_RECT_F card{cx, cy, cx + cw, cy + ch};
         draw_rect_themed(rt_, br, th, card, th.metrics.corner_radius, th.colors.surface, &th.colors.border);
-        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, q.label, {card.left + 14.0f, card.top + 8.0f, card.right - 8.0f, card.top + 30.0f});
-        draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, "Quick Link", {card.left + 14.0f, card.top + 28.0f, card.right - 8.0f, card.bottom - 4.0f});
-        hit_zones_.push_back({HitZone::Kind::HomeCard, card.left, card.top, cw, ch, 0, q.target_path, false});
+        draw_vector_icon(br, q.icon, card.left + 12.0f, card.top + 11.0f, 15.0f, th.colors.accent);
+        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, q.label, {card.left + 33.0f, card.top + 6.0f, card.right - 8.0f, card.top + 30.0f});
+        draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, q.is_cloud ? "Cloud Folder" : "Known Folder",
+                       {card.left + 33.0f, card.top + 28.0f, card.right - 8.0f, card.bottom - 4.0f});
+        hit_zones_.push_back({HitZone::Kind::HomeCard, card.left, card.top, cw, ch, 0, q.target_path, false, 0});
         cx += cw + 12.0f;
     }
     cy += 72.0f;
 
-    // Drives & Storage section
     draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_secondary, "Devices and Drives", {x + 24.0f, cy, x + w, cy + 24.0f});
     cy += 28.0f;
     cx = x + 24.0f;
     for (const auto& d : vm_.drives()) {
-        const float cw = 235.0f, ch = 68.0f;
+        const float cw = 248.0f, ch = 72.0f;
         if (cx + cw > x + w - 20.0f) {
             cx = x + 24.0f;
             cy += ch + 10.0f;
         }
         const D2D1_RECT_F card{cx, cy, cx + cw, cy + ch};
         draw_rect_themed(rt_, br, th, card, th.metrics.corner_radius, th.colors.surface, &th.colors.border);
-        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, d.label, {card.left + 14.0f, card.top + 6.0f, card.right - 10.0f, card.top + 26.0f});
 
-        const D2D1_RECT_F bar{card.left + 14.0f, card.top + 32.0f, card.right - 14.0f, card.top + 40.0f};
-        draw_rect_themed(rt_, br, th, bar, 4.0f, th.colors.surface_alt);
+        // §2.5 Drive usage ring + progress bar
+        const float rcx = card.left + 24.0f, rcy = card.top + 36.0f;
+        br->SetColor(to_d2d(th.colors.surface_alt));
+        rt_->DrawEllipse(D2D1::Ellipse({rcx, rcy}, 13.0f, 13.0f), br, 3.0f);
+        br->SetColor(to_d2d(d.used_ratio() > 0.9 ? th.colors.danger : th.colors.accent));
+        rt_->DrawEllipse(D2D1::Ellipse({rcx, rcy}, 9.0f, 9.0f), br, 2.0f);
+
+        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, d.label, {card.left + 46.0f, card.top + 7.0f, card.right - 10.0f, card.top + 27.0f});
+        const D2D1_RECT_F bar{card.left + 46.0f, card.top + 33.0f, card.right - 14.0f, card.top + 40.0f};
+        draw_rect_themed(rt_, br, th, bar, 3.5f, th.colors.surface_alt);
         const float fw = (bar.right - bar.left) * static_cast<float>(std::clamp(d.used_ratio(), 0.0, 1.0));
-        draw_rect_themed(rt_, br, th, {bar.left, bar.top, bar.left + fw, bar.bottom}, 4.0f, th.colors.accent);
+        draw_rect_themed(rt_, br, th, {bar.left, bar.top, bar.left + fw, bar.bottom}, 3.5f, th.colors.accent);
 
         const std::string sub = core::FileEntry::format_bytes(d.free_bytes) + " free of " + core::FileEntry::format_bytes(d.total_bytes);
-        draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary, sub, {card.left + 14.0f, card.top + 43.0f, card.right - 10.0f, card.bottom - 4.0f});
-        hit_zones_.push_back({HitZone::Kind::HomeCard, card.left, card.top, cw, ch, 0, d.root_path, false});
+        draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary, sub, {card.left + 46.0f, card.top + 44.0f, card.right - 10.0f, card.bottom - 4.0f});
+        hit_zones_.push_back({HitZone::Kind::HomeCard, card.left, card.top, cw, ch, 0, d.root_path, false, 0});
         cx += cw + 12.0f;
     }
-    cy += 84.0f;
+    cy += 88.0f;
 
-    // Recent Folders
     if (!vm_.env().settings().recent_folders.empty()) {
         draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_secondary, "Recent Folders", {x + 24.0f, cy, x + w, cy + 24.0f});
         cy += 26.0f;
@@ -721,8 +1164,9 @@ void MainWindow::render_home_view(float x, float y, float w, float h) {
             const auto& rf = vm_.env().settings().recent_folders[i];
             const D2D1_RECT_F rr{x + 24.0f, cy, x + w - 24.0f, cy + 26.0f};
             draw_rect_themed(rt_, br, th, rr, 4.0f, th.colors.surface);
-            draw_utf8_text(rt_, fmt_body_, br, th.colors.text_primary, rf, {rr.left + 12.0f, rr.top, rr.right - 12.0f, rr.bottom});
-            hit_zones_.push_back({HitZone::Kind::HomeCard, rr.left, rr.top, rr.right - rr.left, 26.0f, i, rf, false});
+            draw_vector_icon(br, "folder", rr.left + 10.0f, rr.top + 5.0f, 15.0f, th.colors.accent);
+            draw_utf8_text(rt_, fmt_body_, br, th.colors.text_primary, rf, {rr.left + 32.0f, rr.top, rr.right - 12.0f, rr.bottom});
+            hit_zones_.push_back({HitZone::Kind::HomeCard, rr.left, rr.top, rr.right - rr.left, 26.0f, i, rf, false, 0});
             cy += 30.0f;
         }
     }
@@ -742,7 +1186,6 @@ void MainWindow::render_pane(vm::TabState& pane, bool is_right_pane, float x, fl
     float list_y = y;
     float list_h = h;
 
-    // Column Header in Details mode
     if (pane.view_mode == core::ViewMode::Details) {
         const float hdr_h = 28.0f;
         draw_rect_themed(rt_, br, th, {x, y, x + w, y + hdr_h}, 0.0f, th.colors.surface, &th.colors.border);
@@ -752,22 +1195,21 @@ void MainWindow::render_pane(vm::TabState& pane, bool is_right_pane, float x, fl
             if (!col.visible) continue;
             std::string title = col.title;
             if (pane.sort_spec.column_id == col.id) {
-                title += pane.sort_spec.ascending ? " ▲" : " ▼";
+                title += pane.sort_spec.ascending ? " ^" : " v";
             }
             draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_secondary, title,
                            {col_x, y, col_x + col.width - 6.0f, y + hdr_h});
-            hit_zones_.push_back({HitZone::Kind::ColumnHeader, col_x, y, static_cast<float>(col.width), hdr_h, ci, col.id, is_right_pane});
+            hit_zones_.push_back({HitZone::Kind::ColumnHeader, col_x, y, static_cast<float>(col.width), hdr_h, ci, col.id, is_right_pane, 0});
             col_x += col.width;
         }
         list_y += hdr_h;
         list_h = std::max(0.0f, list_h - hdr_h);
     }
 
-    // Virtualized File Slice (handles 10,000+ items in <1 ms paint time)
     const bool is_grid = (pane.view_mode == core::ViewMode::Grid || pane.view_mode == core::ViewMode::Tiles);
-    const float cell_w = (pane.view_mode == core::ViewMode::Grid) ? 132.0f : 230.0f;
+    const float cell_w = (pane.view_mode == core::ViewMode::Grid) ? 140.0f : 230.0f;
     const size_t cols_per_row = is_grid ? std::max<size_t>(1, static_cast<size_t>(std::floor((w - 16.0f) / cell_w))) : 1;
-    const float row_h = is_grid ? 96.0f : th.metrics.row_height;
+    const float row_h = is_grid ? 114.0f : th.metrics.row_height;
 
     const auto slice = core::FileListEngine::compute_virtual_slice(
         pane.items.size(), pane.scroll_y, list_h, row_h, cols_per_row);
@@ -792,23 +1234,52 @@ void MainWindow::render_pane(vm::TabState& pane, bool is_right_pane, float x, fl
             draw_rect_themed(rt_, br, th, rrect, th.metrics.button_radius, th.colors.hover_bg);
         }
 
-        const std::string icon_prefix = entry.is_directory ? "📁 " : "📄 ";
         if (is_grid) {
+            // §2.5: Real image/video thumbnails + 2x2 folder media composites in Grid view!
+            shell::RgbaIconBitmap thumb_bmp;
+            bool got_bmp = false;
+            if (entry.is_directory && vm_.env().settings().folder_composite_thumbnails && entry.full_path.find("://") == std::string::npos) {
+                got_bmp = vm_.thumbnails().load_folder_composite_thumbnail(entry.full_path, 64, thumb_bmp);
+            } else if (!entry.is_directory && entry.full_path.find("://") == std::string::npos) {
+                got_bmp = vm_.thumbnails().load_image_thumbnail(entry.full_path, 72, thumb_bmp);
+            }
+
+            if (got_bmp) {
+                draw_bgra_bitmap(thumb_bmp, {rrect.left + (rw - 56.0f) * 0.5f, rrect.top + 6.0f, rrect.left + (rw + 56.0f) * 0.5f, rrect.top + 62.0f});
+            } else {
+                draw_vector_icon(br, entry.is_directory ? "folder" : "file",
+                                 rrect.left + (rw - 30.0f) * 0.5f, rrect.top + 16.0f, 30.0f,
+                                 entry.is_directory ? th.colors.accent : th.colors.text_secondary);
+            }
+
             draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary,
-                           icon_prefix + entry.name,
-                           {rrect.left + 8.0f, rrect.top + 8.0f, rrect.right - 8.0f, rrect.top + 42.0f});
+                           entry.name,
+                           {rrect.left + 6.0f, rrect.top + 66.0f, rrect.right - 6.0f, rrect.top + 88.0f});
             draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted,
                            entry.is_directory ? "Folder" : entry.formatted_size(),
-                           {rrect.left + 8.0f, rrect.top + 46.0f, rrect.right - 8.0f, rrect.bottom - 6.0f});
+                           {rrect.left + 6.0f, rrect.top + 88.0f, rrect.right - 6.0f, rrect.bottom - 4.0f});
         } else {
+            // Details / List view: real cached BGRA shell icon + overlays (`SHGFI_ADDOVERLAYS`) — zero emoji!
+            shell::RgbaIconBitmap ico;
+            if (vm_.thumbnails().load_shell_icon(entry.full_path, entry.is_directory, ico) && ico.width > 0) {
+                const float iy = rrect.top + (row_h - 16.0f) * 0.5f;
+                draw_bgra_bitmap(ico, {x + 12.0f, iy, x + 28.0f, iy + 16.0f});
+            } else {
+                draw_vector_icon(br, entry.is_directory ? "folder" : "file",
+                                 x + 12.0f, rrect.top + (row_h - 15.0f) * 0.5f, 15.0f,
+                                 entry.is_directory ? th.colors.accent : th.colors.text_secondary);
+            }
+
             float col_x = x + 12.0f;
             for (const auto& col : pane.columns) {
                 if (!col.visible) continue;
                 std::string cell;
+                float text_pad = 0.0f;
                 if (col.id == "name") {
+                    text_pad = 22.0f;
                     cell = (pane.is_renaming && pane.rename_index == idx)
-                        ? ("✎ " + pane.rename_buffer + "|")
-                        : (icon_prefix + entry.name);
+                        ? (pane.rename_buffer + "|")
+                        : entry.name;
                 } else if (col.id == "size") cell = entry.formatted_size();
                 else if (col.id == "type") cell = entry.type_label;
                 else if (col.id == "modified") cell = entry.formatted_modified();
@@ -823,16 +1294,15 @@ void MainWindow::render_pane(vm::TabState& pane, bool is_right_pane, float x, fl
                 draw_utf8_text(
                     rt_, (col.id == "name") ? fmt_body_ : fmt_small_, br,
                     (col.id == "name") ? th.colors.text_primary : th.colors.text_secondary,
-                    cell, {col_x, rrect.top, col_x + col.width - 8.0f, rrect.bottom});
+                    cell, {col_x + text_pad, rrect.top, col_x + col.width - 8.0f, rrect.bottom});
                 col_x += col.width;
-                if (pane.view_mode == core::ViewMode::List) break; // List view renders Name column only
+                if (pane.view_mode == core::ViewMode::List) break;
             }
         }
 
-        hit_zones_.push_back({HitZone::Kind::FileRow, rrect.left, rrect.top, rw, row_h, idx, {}, is_right_pane});
+        hit_zones_.push_back({HitZone::Kind::FileRow, rrect.left, rrect.top, rw, row_h, idx, {}, is_right_pane, 0});
     }
 
-    // Proportional scrollbar thumb
     if (slice.total_content_height_px > list_h && list_h > 20.0f) {
         const float ratio = list_h / slice.total_content_height_px;
         const float thumb_h = std::max(24.0f, list_h * ratio);
@@ -857,8 +1327,8 @@ void MainWindow::render_preview_pane(float x, float y, float w, float h) {
 
     const auto& pv = vm_.current_preview();
     if (pv.type == core::PreviewType::None) {
-        draw_utf8_text(rt_, fmt_body_, br, th.colors.text_muted, "Select a file to preview",
-                       {x + 20.0f, y + 24.0f, x + w - 16.0f, y + 56.0f});
+        draw_utf8_text(rt_, fmt_body_, br, th.colors.text_muted, "Select or Middle-Click a file to Quick View",
+                       {x + 16.0f, y + 24.0f, x + w - 16.0f, y + 56.0f});
         br->Release();
         return;
     }
@@ -869,27 +1339,30 @@ void MainWindow::render_preview_pane(float x, float y, float w, float h) {
     draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, pv.subtitle, {x + 14.0f, cy, x + w - 14.0f, cy + 20.0f});
     cy += 26.0f;
 
-    if (pv.type == core::PreviewType::Image && !pv.image_path.empty()) {
+    if ((pv.type == core::PreviewType::Image || pv.type == core::PreviewType::AudioVideo) && !pv.image_path.empty()) {
         shell::RgbaIconBitmap bmp;
         if (vm_.thumbnails().load_image_thumbnail(pv.image_path, 256, bmp) && bmp.width > 0 && bmp.height > 0) {
-            D2D1_BITMAP_PROPERTIES bprops = D2D1::BitmapProperties(
-                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-            ID2D1Bitmap* d2d_bmp = nullptr;
-            if (SUCCEEDED(rt_->CreateBitmap(
-                    D2D1::SizeU(static_cast<UINT32>(bmp.width), static_cast<UINT32>(bmp.height)),
-                    bmp.bgra_pixels.data(),
-                    static_cast<UINT32>(bmp.width * 4),
-                    &bprops,
-                    &d2d_bmp)) && d2d_bmp) {
-                const float max_w = w - 28.0f;
-                const float scale = std::min(1.0f, max_w / static_cast<float>(bmp.width));
-                const float dw = bmp.width * scale;
-                const float dh = bmp.height * scale;
-                rt_->DrawBitmap(d2d_bmp, {x + 14.0f, cy, x + 14.0f + dw, cy + dh});
-                cy += dh + 12.0f;
-                d2d_bmp->Release();
-            }
+            const float max_w = w - 28.0f;
+            const float scale = std::min(1.0f, max_w / static_cast<float>(bmp.width));
+            const float dw = bmp.width * scale;
+            const float dh = bmp.height * scale;
+            draw_bgra_bitmap(bmp, {x + 14.0f, cy, x + 14.0f + dw, cy + dh});
+            cy += dh + 12.0f;
         }
+    }
+
+    // Audio waveform visualizer (§2.5)
+    if (pv.type == core::PreviewType::AudioVideo && !pv.audio_waveform.empty()) {
+        const float wx = x + 14.0f, ww = w - 28.0f, wh = 56.0f;
+        draw_rect_themed(rt_, br, th, {wx, cy, wx + ww, cy + wh}, 4.0f, th.colors.background, &th.colors.border);
+        br->SetColor(to_d2d(th.colors.accent));
+        const float step = ww / static_cast<float>(pv.audio_waveform.size());
+        for (size_t i = 0; i < pv.audio_waveform.size(); ++i) {
+            const float amp = std::max(2.0f, pv.audio_waveform[i] * (wh * 0.44f));
+            const float bx  = wx + static_cast<float>(i) * step + 1.0f;
+            rt_->DrawLine({bx, cy + wh * 0.5f - amp}, {bx, cy + wh * 0.5f + amp}, br, std::max(1.2f, step - 1.5f));
+        }
+        cy += wh + 10.0f;
     }
 
     for (const auto& [k, v] : pv.metadata_kv) {
@@ -898,12 +1371,152 @@ void MainWindow::render_preview_pane(float x, float y, float w, float h) {
         cy += 20.0f;
     }
 
-    if (!pv.text_body.empty() && cy + 40.0f < y + h) {
+    if (pv.type == core::PreviewType::LyricsLrc && !pv.lrc_lines.empty() && cy + 40.0f < y + h) {
+        const D2D1_RECT_F box{x + 12.0f, cy + 6.0f, x + w - 12.0f, y + h - 12.0f};
+        draw_rect_themed(rt_, br, th, box, 4.0f, th.colors.background, &th.colors.border);
+        float ly = box.top + 8.0f;
+        for (size_t i = 0; i < pv.lrc_lines.size() && ly + 18.0f < box.bottom - 6.0f; ++i) {
+            const int sec = static_cast<int>(pv.lrc_lines[i].time_ms / 1000);
+            char ts[24];
+            std::snprintf(ts, sizeof(ts), "[%02d:%02d] ", sec / 60, sec % 60);
+            draw_utf8_text(rt_, fmt_small_, br, th.colors.accent, ts, {box.left + 8.0f, ly, box.left + 64.0f, ly + 18.0f});
+            draw_utf8_text(rt_, fmt_small_, br, th.colors.text_primary, pv.lrc_lines[i].lyric_text, {box.left + 64.0f, ly, box.right - 8.0f, ly + 18.0f});
+            ly += 19.0f;
+        }
+    } else if (!pv.text_body.empty() && cy + 40.0f < y + h) {
         const D2D1_RECT_F box{x + 12.0f, cy + 6.0f, x + w - 12.0f, y + h - 12.0f};
         draw_rect_themed(rt_, br, th, box, 4.0f, th.colors.background, &th.colors.border);
         draw_utf8_text(rt_, fmt_mono_, br, th.colors.text_primary,
-                       pv.text_body.substr(0, 2400),
+                       pv.text_body.substr(0, 2800),
                        {box.left + 8.0f, box.top + 6.0f, box.right - 8.0f, box.bottom - 6.0f});
+    }
+
+    br->Release();
+}
+
+void MainWindow::render_quick_view_popup(float win_w, float win_h) {
+    // User-requested Middle-Click "Quick View" movable interactive preview window (video, image, audio, .lrc, text)
+    auto& qv = vm_.quick_view();
+    const auto& th = vm_.env().active_theme();
+    ID2D1SolidColorBrush* br = nullptr;
+    rt_->CreateSolidColorBrush(to_d2d(th.colors.surface), &br);
+    if (!br) return;
+
+    qv.pos_x = std::clamp(qv.pos_x, 8.0f, std::max(8.0f, win_w - qv.width - 8.0f));
+    qv.pos_y = std::clamp(qv.pos_y, 38.0f, std::max(38.0f, win_h - qv.height - 28.0f));
+    const D2D1_RECT_F box{qv.pos_x, qv.pos_y, qv.pos_x + qv.width, qv.pos_y + qv.height};
+
+    // Subtle elevation shadow + crisp themed card
+    br->SetColor(D2D1::ColorF(0, 0, 0, 0.35f));
+    rt_->FillRoundedRectangle({{box.left + 4, box.top + 6, box.right + 4, box.bottom + 6}, th.metrics.corner_radius, th.metrics.corner_radius}, br);
+    draw_rect_themed(rt_, br, th, box, th.metrics.corner_radius, th.colors.surface, &th.colors.accent);
+
+    // Draggable header bar
+    const D2D1_RECT_F hdr{box.left, box.top, box.right, box.top + 34.0f};
+    draw_rect_themed(rt_, br, th, hdr, th.metrics.corner_radius, th.colors.surface_alt);
+    draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary,
+                   "Quick View  \u2014  " + qv.data.title,
+                   {hdr.left + 12.0f, hdr.top, hdr.right - 140.0f, hdr.bottom});
+
+    const D2D1_RECT_F ext_btn{hdr.right - 114.0f, hdr.top + 5.0f, hdr.right - 38.0f, hdr.bottom - 5.0f};
+    draw_rect_themed(rt_, br, th, ext_btn, 4.0f, th.colors.surface, &th.colors.border);
+    draw_utf8_text(rt_, fmt_small_, br, th.colors.text_primary, "Open App", {ext_btn.left + 10.0f, ext_btn.top, ext_btn.right, ext_btn.bottom});
+    hit_zones_.push_back({HitZone::Kind::QuickViewOpenExternal, ext_btn.left, ext_btn.top, 76.0f, 24.0f, 0, qv.target_path, false, 0});
+
+    const D2D1_RECT_F cls_btn{hdr.right - 32.0f, hdr.top + 5.0f, hdr.right - 6.0f, hdr.bottom - 5.0f};
+    draw_rect_themed(rt_, br, th, cls_btn, 4.0f, th.colors.surface, &th.colors.border);
+    draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, " X", cls_btn);
+    hit_zones_.push_back({HitZone::Kind::QuickViewClose, cls_btn.left, cls_btn.top, 26.0f, 24.0f, 0, {}, false, 0});
+    hit_zones_.push_back({HitZone::Kind::QuickViewDragHeader, hdr.left, hdr.top, hdr.right - hdr.left - 120.0f, 34.0f, 0, {}, false, 0});
+
+    float cy = hdr.bottom + 8.0f;
+    draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, qv.data.subtitle, {box.left + 14.0f, cy, box.right - 14.0f, cy + 18.0f});
+    cy += 22.0f;
+
+    const D2D1_RECT_F stage{box.left + 12.0f, cy, box.right - 12.0f, box.bottom - 42.0f};
+    draw_rect_themed(rt_, br, th, stage, 4.0f, th.colors.background, &th.colors.border);
+    rt_->PushAxisAlignedClip(stage, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+    if (qv.data.type == core::PreviewType::Image) {
+        shell::RgbaIconBitmap bmp;
+        if (vm_.thumbnails().load_image_thumbnail(qv.target_path, 512, bmp) && bmp.width > 0 && bmp.height > 0) {
+            const float fit = std::min((stage.right - stage.left - 16.0f) / bmp.width, (stage.bottom - stage.top - 16.0f) / bmp.height);
+            const float dw = bmp.width * fit * qv.image_zoom;
+            const float dh = bmp.height * fit * qv.image_zoom;
+            const float ix = (stage.left + stage.right - dw) * 0.5f + qv.image_pan_x;
+            const float iy = (stage.top + stage.bottom - dh) * 0.5f + qv.image_pan_y;
+            draw_bgra_bitmap(bmp, {ix, iy, ix + dw, iy + dh});
+        }
+    } else if (qv.data.type == core::PreviewType::AudioVideo && qv.data.audio_waveform.empty()) {
+        shell::RgbaIconBitmap bmp;
+        if (vm_.thumbnails().load_image_thumbnail(qv.target_path, 384, bmp) && bmp.width > 0 && bmp.height > 0) {
+            const float fit = std::min((stage.right - stage.left - 16.0f) / bmp.width, (stage.bottom - stage.top - 64.0f) / bmp.height);
+            const float dw = bmp.width * fit, dh = bmp.height * fit;
+            const float ix = (stage.left + stage.right - dw) * 0.5f;
+            draw_bgra_bitmap(bmp, {ix, stage.top + 8.0f, ix + dw, stage.top + 8.0f + dh});
+        } else {
+            draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary,
+                           "Video Stream Inspector (" + (qv.data.media_codec.empty() ? "ISO-BMFF" : qv.data.media_codec) + ")",
+                           {stage.left + 16.0f, stage.top + 20.0f, stage.right - 16.0f, stage.top + 48.0f});
+        }
+        float my = stage.bottom - 74.0f;
+        for (const auto& [k, v] : qv.data.metadata_kv) {
+            if (my + 16.0f > stage.bottom - 4.0f) break;
+            draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary, k + ": " + v, {stage.left + 14.0f, my, stage.right - 14.0f, my + 16.0f});
+            my += 17.0f;
+        }
+    } else if (qv.data.type == core::PreviewType::AudioVideo && !qv.data.audio_waveform.empty()) {
+        const float ww = stage.right - stage.left - 28.0f;
+        const float wy = (stage.top + stage.bottom) * 0.5f;
+        br->SetColor(to_d2d(th.colors.accent));
+        const float step = ww / static_cast<float>(qv.data.audio_waveform.size());
+        for (size_t i = 0; i < qv.data.audio_waveform.size(); ++i) {
+            const float amp = std::max(3.0f, qv.data.audio_waveform[i] * 80.0f);
+            const float bx  = stage.left + 14.0f + i * step;
+            rt_->DrawLine({bx, wy - amp}, {bx, wy + amp}, br, std::max(1.5f, step - 1.5f));
+        }
+    } else if (qv.data.type == core::PreviewType::LyricsLrc && !qv.data.lrc_lines.empty()) {
+        float ly = stage.top + 10.0f;
+        for (size_t i = static_cast<size_t>(qv.text_scroll_line); i < qv.data.lrc_lines.size() && ly + 20.0f < stage.bottom - 6.0f; ++i) {
+            const int sec = static_cast<int>(qv.data.lrc_lines[i].time_ms / 1000);
+            char ts[24];
+            std::snprintf(ts, sizeof(ts), "[%02d:%02d]", sec / 60, sec % 60);
+            draw_utf8_text(rt_, fmt_small_, br, th.colors.accent, ts, {stage.left + 12.0f, ly, stage.left + 72.0f, ly + 20.0f});
+            draw_utf8_text(rt_, fmt_body_, br, th.colors.text_primary, qv.data.lrc_lines[i].lyric_text, {stage.left + 76.0f, ly, stage.right - 10.0f, ly + 20.0f});
+            ly += 21.0f;
+        }
+    } else {
+        draw_utf8_text(rt_, fmt_mono_, br, th.colors.text_primary,
+                       qv.data.text_body.empty() ? "No inline text preview available for this binary file." : qv.data.text_body.substr(0, 4000),
+                       {stage.left + 10.0f, stage.top + 8.0f, stage.right - 10.0f, stage.bottom - 8.0f});
+    }
+
+    rt_->PopAxisAlignedClip();
+
+    // Interactive footer controls (Zoom +/- for images, Scrub bar for video/audio, Wheel scroll hint for text)
+    const float fy = box.bottom - 34.0f;
+    if (qv.data.type == core::PreviewType::Image) {
+        char zlbl[48];
+        std::snprintf(zlbl, sizeof(zlbl), "Zoom: %d%% (Mouse Wheel)", static_cast<int>(qv.image_zoom * 100.0f));
+        draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary, zlbl, {box.left + 14.0f, fy, box.left + 220.0f, box.bottom - 6.0f});
+        const D2D1_RECT_F zm_out{box.right - 92.0f, fy + 2.0f, box.right - 54.0f, box.bottom - 6.0f};
+        const D2D1_RECT_F zm_in {box.right - 48.0f, fy + 2.0f, box.right - 12.0f, box.bottom - 6.0f};
+        draw_rect_themed(rt_, br, th, zm_out, 4.0f, th.colors.surface_alt, &th.colors.border);
+        draw_rect_themed(rt_, br, th, zm_in,  4.0f, th.colors.surface_alt, &th.colors.border);
+        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, "  -", zm_out);
+        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, "  +", zm_in);
+        hit_zones_.push_back({HitZone::Kind::QuickViewZoomOut, zm_out.left, zm_out.top, 38.0f, 26.0f, 0, {}, false, 0});
+        hit_zones_.push_back({HitZone::Kind::QuickViewZoomIn,  zm_in.left,  zm_in.top,  36.0f, 26.0f, 0, {}, false, 0});
+    } else if (qv.data.type == core::PreviewType::AudioVideo) {
+        const D2D1_RECT_F scrub{box.left + 14.0f, fy + 10.0f, box.right - 14.0f, fy + 18.0f};
+        draw_rect_themed(rt_, br, th, scrub, 4.0f, th.colors.surface_alt, &th.colors.border);
+        const float fill = (scrub.right - scrub.left) * std::clamp(qv.video_scrub_ratio, 0.05f, 1.0f);
+        draw_rect_themed(rt_, br, th, {scrub.left, scrub.top, scrub.left + fill, scrub.bottom}, 4.0f, th.colors.accent);
+        hit_zones_.push_back({HitZone::Kind::QuickViewScrubBar, scrub.left, fy + 4.0f, scrub.right - scrub.left, 20.0f, 0, {}, false, 0});
+    } else {
+        draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted,
+                       "Drag titlebar to move  |  Mouse wheel to scroll  |  Esc to close",
+                       {box.left + 14.0f, fy, box.right - 14.0f, box.bottom - 6.0f});
     }
 
     br->Release();
@@ -922,14 +1535,14 @@ void MainWindow::render_status_bar(float width, float y, float h) {
     const auto& pane = vm_.focused_pane();
     std::string left = std::to_string(pane.items.size()) + " items";
     if (!pane.selected_indices.empty()) {
-        left += "  •  " + std::to_string(pane.selected_indices.size()) + " selected (" +
+        left += "  |  " + std::to_string(pane.selected_indices.size()) + " selected (" +
                 core::FileEntry::format_bytes(vm_.selected_total_bytes()) + ")";
     }
-    left += "  •  " + vm_.status_message();
-    draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary, left, {12.0f, y, width - 240.0f, y + h});
+    left += "  |  " + vm_.status_message();
+    draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary, left, {12.0f, y, width - 260.0f, y + h});
 
     const std::string right = "Free: " + core::FileEntry::format_bytes(vm_.current_drive_free_bytes()) +
-                              "  •  " + th.name;
+                              "  |  " + th.name;
     draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, right, {width - 260.0f, y, width - 10.0f, y + h});
 
     br->Release();
@@ -944,87 +1557,372 @@ void MainWindow::render_context_menu(float win_w, float win_h) {
     rt_->CreateSolidColorBrush(to_d2d(th.colors.menu_bg), &br);
     if (!br) return;
 
-    const float mw = 276.0f;
-    float mh = 12.0f;
-    for (const auto& it : menu.items) {
-        mh += (it.origin == shell::MenuEntryOrigin::Separator) ? 9.0f : 27.0f;
-    }
-    mh = std::min(mh, win_h - 16.0f);
-
-    const float mx = std::clamp(static_cast<float>(vm_.context_menu_x()), 6.0f, std::max(6.0f, win_w - mw - 6.0f));
-    const float my = std::clamp(static_cast<float>(vm_.context_menu_y()), 6.0f, std::max(6.0f, win_h - mh - 6.0f));
-
-    draw_rect_themed(rt_, br, th, {mx, my, mx + mw, my + mh}, th.metrics.menu_radius, th.colors.menu_bg, &th.colors.border);
-
-    float iy = my + 6.0f;
-    for (size_t i = 0; i < menu.items.size(); ++i) {
-        const auto& it = menu.items[i];
-        if (iy + 24.0f > my + mh) break;
-
-        if (it.origin == shell::MenuEntryOrigin::Separator) {
-            br->SetColor(to_d2d(th.colors.border));
-            rt_->DrawLine({mx + 10.0f, iy + 4.0f}, {mx + mw - 10.0f, iy + 4.0f}, br, 1.0f);
-            iy += 9.0f;
-            continue;
+    // §2.6: Render root menu + cascading open submenus up to arbitrary depth!
+    auto render_menu_column = [&](const std::vector<shell::UnifiedMenuItem>& items, float base_x, float base_y, int depth, float& out_right_x, std::vector<float>& row_ys_out) {
+        const float mw = 276.0f;
+        float mh = 12.0f;
+        for (const auto& it : items) {
+            mh += (it.origin == shell::MenuEntryOrigin::Separator) ? 9.0f : 27.0f;
         }
+        mh = std::min(mh, win_h - 16.0f);
 
-        const D2D1_RECT_F ir{mx + 5.0f, iy, mx + mw - 5.0f, iy + 26.0f};
-        const bool hov = (mouse_x_ >= ir.left && mouse_x_ <= ir.right && mouse_y_ >= ir.top && mouse_y_ <= ir.bottom);
-        if (hov && !it.disabled) {
-            draw_rect_themed(rt_, br, th, ir, th.metrics.button_radius, th.colors.menu_hover);
+        const float mx = std::clamp(base_x, 6.0f, std::max(6.0f, win_w - mw - 6.0f));
+        const float my = std::clamp(base_y, 6.0f, std::max(6.0f, win_h - mh - 6.0f));
+        out_right_x = mx + mw;
+
+        draw_rect_themed(rt_, br, th, {mx, my, mx + mw, my + mh}, th.metrics.menu_radius, th.colors.menu_bg, &th.colors.border);
+
+        float iy = my + 6.0f;
+        row_ys_out.assign(items.size(), iy);
+        for (size_t i = 0; i < items.size(); ++i) {
+            row_ys_out[i] = iy;
+            const auto& it = items[i];
+            if (iy + 24.0f > my + mh) break;
+
+            if (it.origin == shell::MenuEntryOrigin::Separator) {
+                br->SetColor(to_d2d(th.colors.border));
+                rt_->DrawLine({mx + 10.0f, iy + 4.0f}, {mx + mw - 10.0f, iy + 4.0f}, br, 1.0f);
+                iy += 9.0f;
+                continue;
+            }
+
+            const D2D1_RECT_F ir{mx + 5.0f, iy, mx + mw - 5.0f, iy + 26.0f};
+            const bool is_open_branch = (static_cast<size_t>(depth) < open_submenu_path_.size() && open_submenu_path_[depth] == i);
+            const bool hov = (mouse_x_ >= ir.left && mouse_x_ <= ir.right && mouse_y_ >= ir.top && mouse_y_ <= ir.bottom);
+            if ((hov || is_open_branch) && !it.disabled) {
+                draw_rect_themed(rt_, br, th, ir, th.metrics.button_radius, th.colors.menu_hover);
+            }
+
+            if (it.icon_bitmap.width > 0 && it.icon_bitmap.height > 0) {
+                draw_bgra_bitmap(it.icon_bitmap, {ir.left + 6.0f, ir.top + 5.0f, ir.left + 22.0f, ir.top + 21.0f});
+            }
+
+            draw_utf8_text(rt_, it.is_default ? fmt_bold_ : fmt_body_, br,
+                           it.disabled ? th.colors.text_muted : th.colors.text_primary,
+                           it.label, {ir.left + 28.0f, ir.top, ir.right - 78.0f, ir.bottom});
+
+            if (!it.children.empty()) {
+                // Submenu chevron '>'
+                draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_secondary, ">",
+                               {ir.right - 20.0f, ir.top, ir.right - 6.0f, ir.bottom});
+            } else if (!it.shortcut_hint.empty()) {
+                draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, it.shortcut_hint,
+                               {ir.right - 84.0f, ir.top, ir.right - 8.0f, ir.bottom});
+            }
+
+            hit_zones_.push_back({HitZone::Kind::ContextMenuItem, ir.left, ir.top, ir.right - ir.left, 26.0f, i, {}, false, depth});
+            iy += 27.0f;
         }
+    };
 
-        draw_utf8_text(rt_, it.is_default ? fmt_bold_ : fmt_body_, br,
-                       it.disabled ? th.colors.text_muted : th.colors.text_primary,
-                       it.label, {ir.left + 12.0f, ir.top, ir.right - 74.0f, ir.bottom});
+    float next_x = static_cast<float>(vm_.context_menu_x());
+    float next_y = static_cast<float>(vm_.context_menu_y());
+    const std::vector<shell::UnifiedMenuItem>* cur_list = &menu.items;
+    std::vector<float> row_ys;
 
-        if (!it.shortcut_hint.empty()) {
-            draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, it.shortcut_hint,
-                           {ir.right - 72.0f, ir.top, ir.right - 8.0f, ir.bottom});
-        }
-
-        hit_zones_.push_back({HitZone::Kind::ContextMenuItem, ir.left, ir.top, ir.right - ir.left, 26.0f, i, {}, false});
-        iy += 27.0f;
+    for (size_t depth = 0; depth <= open_submenu_path_.size() && depth <= 8; ++depth) {
+        float col_right = 0.0f;
+        render_menu_column(*cur_list, next_x, next_y, static_cast<int>(depth), col_right, row_ys);
+        if (depth >= open_submenu_path_.size()) break;
+        const size_t branch_idx = open_submenu_path_[depth];
+        if (branch_idx >= cur_list->size() || (*cur_list)[branch_idx].children.empty()) break;
+        next_x   = col_right - 2.0f;
+        next_y   = (branch_idx < row_ys.size()) ? (row_ys[branch_idx] - 4.0f) : next_y;
+        cur_list = &(*cur_list)[branch_idx].children;
     }
 
     br->Release();
 }
 
+void MainWindow::render_customize_overlay(float win_w, float win_h) {
+    // §3.4: "Customize Mode" clickable zone overlay — outlines every customizable region with its live editor shortcut!
+    const auto& th = vm_.env().active_theme();
+    ID2D1SolidColorBrush* br = nullptr;
+    rt_->CreateSolidColorBrush(D2D1::ColorF(th.colors.accent.rf(), th.colors.accent.gf(), th.colors.accent.bf(), 0.22f), &br);
+    if (!br) return;
+
+    struct ZoneDef { float x, y, w, h; const char* label; const char* action; };
+    const ZoneDef zones[] = {
+        {8.0f, 4.0f, win_w - 16.0f, cap_bar_h_ - 6.0f, "Window Chrome & Tab Bar  ->  Appearance Settings", "settings:appearance"},
+        {8.0f, cap_bar_h_ + 4.0f, win_w - 16.0f, 36.0f, "Navigation Toolbar & Search  ->  Toolbar Settings", "settings:general"},
+        {8.0f, cap_bar_h_ + 48.0f, th.metrics.sidebar_width - 12.0f, win_h - cap_bar_h_ - 82.0f, "Sidebar & Known Folders  ->  Pinned / Quick Access", "settings:behavior"},
+        {th.metrics.sidebar_width + 8.0f, cap_bar_h_ + 48.0f, win_w - th.metrics.sidebar_width - 20.0f, win_h - cap_bar_h_ - 82.0f, "File View, Context Menu & Folder Templates  ->  Click to Edit Menu", "edit:context_menu"},
+    };
+
+    for (const auto& z : zones) {
+        const D2D1_RECT_F zr{z.x, z.y, z.x + z.w, z.y + z.h};
+        br->SetColor(D2D1::ColorF(th.colors.accent.rf(), th.colors.accent.gf(), th.colors.accent.bf(), 0.14f));
+        rt_->FillRoundedRectangle({zr, 6.0f, 6.0f}, br);
+        br->SetColor(to_d2d(th.colors.accent));
+        rt_->DrawRoundedRectangle({zr, 6.0f, 6.0f}, br, 1.8f);
+
+        const D2D1_RECT_F badge{zr.left + 12.0f, zr.top + 8.0f, std::min(zr.right - 12.0f, zr.left + 440.0f), zr.top + 32.0f};
+        draw_rect_themed(rt_, br, th, badge, 4.0f, th.colors.surface, &th.colors.accent);
+        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, z.label, {badge.left + 10.0f, badge.top, badge.right - 6.0f, badge.bottom});
+        hit_zones_.push_back({HitZone::Kind::CustomizeZoneTarget, zr.left, zr.top, z.w, z.h, 0, z.action, false, 0});
+    }
+
+    br->Release();
+}
+
+void MainWindow::render_settings_window(ID2D1SolidColorBrush* br, float win_w, float win_h) {
+    // §2.2 & §2.8: Full 12-Section Searchable Settings Window (`Ctrl+,`) with 72 settings & per-setting Reset!
+    const auto& th = vm_.env().active_theme();
+    auto& sui = vm_.settings_ui();
+    auto& st  = vm_.env().settings();
+
+    const float pw = std::min(960.0f, win_w - 36.0f);
+    const float ph = std::min(650.0f, win_h - 36.0f);
+    const float px = (win_w - pw) * 0.5f;
+    const float py = (win_h - ph) * 0.5f;
+
+    draw_rect_themed(rt_, br, th, {px, py, px + pw, py + ph}, th.metrics.corner_radius + 2.0f, th.colors.surface, &th.colors.border);
+
+    // Header + live search filter + Close button
+    draw_utf8_text(rt_, fmt_title_, br, th.colors.text_primary, "Settings", {px + 20.0f, py + 12.0f, px + 220.0f, py + 44.0f});
+
+    const D2D1_RECT_F sbox{px + 220.0f, py + 12.0f, px + pw - 120.0f, py + 42.0f};
+    draw_rect_themed(rt_, br, th, sbox, 4.0f, th.colors.background, sui.search_focused ? &th.colors.accent : &th.colors.border);
+    const std::string stxt = sui.search_focused
+        ? (sui.search_query + "|")
+        : (sui.search_query.empty() ? "Filter 72 settings across 12 sections..." : sui.search_query);
+    draw_utf8_text(rt_, fmt_body_, br, sui.search_query.empty() && !sui.search_focused ? th.colors.text_muted : th.colors.text_primary,
+                   stxt, {sbox.left + 10.0f, sbox.top, sbox.right - 10.0f, sbox.bottom});
+    hit_zones_.push_back({HitZone::Kind::SettingsSearchField, sbox.left, sbox.top, sbox.right - sbox.left, 30.0f, 0, {}, false, 0});
+
+    const D2D1_RECT_F cls{px + pw - 104.0f, py + 12.0f, px + pw - 18.0f, py + 42.0f};
+    draw_rect_themed(rt_, br, th, cls, 4.0f, th.colors.surface_alt, &th.colors.border);
+    draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, "Close", {cls.left + 22.0f, cls.top, cls.right, cls.bottom});
+    hit_zones_.push_back({HitZone::Kind::OverlayCloseBtn, cls.left, cls.top, 86.0f, 30.0f, 0, {}, false, 0});
+
+    br->SetColor(to_d2d(th.colors.border));
+    rt_->DrawLine({px, py + 52.0f}, {px + pw, py + 52.0f}, br, 1.0f);
+
+    // Left navigation rail (12 sections)
+    const auto all_sections = core::SettingsCatalog::sections();
+    const size_t active_idx = std::min(sui.section_index, all_sections.empty() ? size_t(0) : all_sections.size() - 1);
+    const std::string active_sec_name = all_sections.empty() ? "General" : all_sections[active_idx];
+
+    const float rail_w = 196.0f;
+    rt_->DrawLine({px + rail_w, py + 52.0f}, {px + rail_w, py + ph}, br, 1.0f);
+    float sy = py + 62.0f;
+    for (size_t s = 0; s < all_sections.size(); ++s) {
+        const bool act = sui.search_query.empty() && (s == active_idx);
+        const D2D1_RECT_F sr{px + 10.0f, sy, px + rail_w - 10.0f, sy + 32.0f};
+        if (act) draw_rect_themed(rt_, br, th, sr, 4.0f, th.colors.selection_bg, &th.colors.accent);
+        draw_utf8_text(rt_, act ? fmt_bold_ : fmt_body_, br, th.colors.text_primary,
+                       all_sections[s], {sr.left + 12.0f, sr.top, sr.right - 6.0f, sr.bottom});
+        hit_zones_.push_back({HitZone::Kind::SettingsSectionTab, sr.left, sr.top, sr.right - sr.left, 32.0f, s, {}, false, 0});
+        sy += 36.0f;
+    }
+
+    // Right scrollable pane
+    const D2D1_RECT_F body{px + rail_w + 14.0f, py + 58.0f, px + pw - 14.0f, py + ph - 12.0f};
+    rt_->PushAxisAlignedClip(body, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    float cy = body.top + 4.0f - sui.scroll_y;
+
+    // Special rich cards for Appearance (Theme Gallery), Integration (Status + Restore Windows Defaults), and About!
+    if (sui.search_query.empty() && active_sec_name == "Appearance") {
+        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, "Hand-Crafted Theme Gallery (14 Built-in Themes)", {body.left, cy, body.right, cy + 24.0f});
+        cy += 28.0f;
+        float gx = body.left;
+        for (const auto& t : vm_.env().themes()) {
+            const float cw = 166.0f, ch = 44.0f;
+            if (gx + cw > body.right) { gx = body.left; cy += ch + 8.0f; }
+            const D2D1_RECT_F tc{gx, cy, gx + cw, cy + ch};
+            const bool is_sel = (t.id == th.id);
+            draw_rect_themed(rt_, br, th, tc, 4.0f, t.colors.surface, is_sel ? &th.colors.accent : &t.colors.border);
+            br->SetColor(to_d2d(t.colors.accent));
+            rt_->FillRectangle({tc.left + 8.0f, tc.top + 10.0f, tc.left + 16.0f, tc.bottom - 10.0f}, br);
+            draw_utf8_text(rt_, is_sel ? fmt_bold_ : fmt_small_, br, t.colors.text_primary, t.name,
+                           {tc.left + 22.0f, tc.top + 4.0f, tc.right - 6.0f, tc.bottom - 4.0f});
+            hit_zones_.push_back({HitZone::Kind::SetupThemeChip, tc.left, tc.top, cw, ch, 0, t.id, false, 0});
+            gx += cw + 8.0f;
+        }
+        cy += 58.0f;
+    } else if (sui.search_query.empty() && active_sec_name == "Integration") {
+        const D2D1_RECT_F icard{body.left, cy, body.right - 8.0f, cy + 122.0f};
+        draw_rect_themed(rt_, br, th, icard, 5.0f, th.colors.surface_alt, &th.colors.border);
+        const bool is_active = sui.integration_status.folder_double_click_active || sui.integration_status.folder_context_open_active;
+        const std::string stat_txt = "Status: " + sui.integration_status.state_label();
+        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, stat_txt, {icard.left + 14.0f, icard.top + 10.0f, icard.right - 14.0f, icard.top + 34.0f});
+        draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary,
+                       "Safe opt-in integration writes ONLY under HKCU\\Software\\Classes\\Directory\\shell. No admin required. Undo anytime in one click:",
+                       {icard.left + 14.0f, icard.top + 36.0f, icard.right - 14.0f, icard.top + 64.0f});
+
+        const D2D1_RECT_F en_btn{icard.left + 14.0f, icard.top + 74.0f, icard.left + 240.0f, icard.top + 108.0f};
+        draw_rect_themed(rt_, br, th, en_btn, 4.0f, th.colors.accent);
+        draw_utf8_text(rt_, fmt_bold_, br, {255,255,255,255},
+                       is_active ? "Disable HKCU Handler" : "Enable HKCU Folder Handler",
+                       {en_btn.left + 14.0f, en_btn.top, en_btn.right, en_btn.bottom});
+        hit_zones_.push_back({HitZone::Kind::SettingsActionBtn, en_btn.left, en_btn.top, 226.0f, 34.0f, 0, "toggle_hkcu", false, 0});
+
+        const D2D1_RECT_F rst_btn{icard.left + 252.0f, icard.top + 74.0f, icard.left + 492.0f, icard.top + 108.0f};
+        draw_rect_themed(rt_, br, th, rst_btn, 4.0f, th.colors.surface, &th.colors.danger);
+        draw_utf8_text(rt_, fmt_bold_, br, th.colors.danger, "Restore Windows Defaults",
+                       {rst_btn.left + 18.0f, rst_btn.top, rst_btn.right, rst_btn.bottom});
+        hit_zones_.push_back({HitZone::Kind::SettingsActionBtn, rst_btn.left, rst_btn.top, 240.0f, 34.0f, 0, "restore_win_defaults", false, 0});
+        cy += 134.0f;
+    } else if (sui.search_query.empty() && active_sec_name == "About") {
+        draw_utf8_text(rt_, fmt_title_, br, th.colors.text_primary, "expstrap 0.0.2-alpha", {body.left, cy, body.right, cy + 30.0f});
+        cy += 34.0f;
+        draw_utf8_text(rt_, fmt_body_, br, th.colors.text_secondary,
+                       "Portable native C++20 / Direct2D Windows file explorer  |  Zero telemetry  |  Out-of-process shell sandbox",
+                       {body.left, cy, body.right, cy + 24.0f});
+        cy += 32.0f;
+        const D2D1_RECT_F data_btn{body.left, cy, body.left + 210.0f, cy + 32.0f};
+        draw_rect_themed(rt_, br, th, data_btn, 4.0f, th.colors.accent);
+        draw_utf8_text(rt_, fmt_bold_, br, {255,255,255,255}, "Open Portable Data Folder", {data_btn.left + 14.0f, data_btn.top, data_btn.right, data_btn.bottom});
+        hit_zones_.push_back({HitZone::Kind::SettingsActionBtn, data_btn.left, data_btn.top, 210.0f, 32.0f, 0, "open_data_dir", false, 0});
+        cy += 44.0f;
+    }
+
+    const core::AppSettings factory_defaults;
+    const auto descriptors = sui.search_query.empty()
+        ? core::SettingsCatalog::filter_descriptors(active_sec_name, "")
+        : core::SettingsCatalog::filter_descriptors("", sui.search_query);
+
+    for (const auto& d : descriptors) {
+        const float rh = 52.0f;
+        if (cy + rh >= body.top - 20.0f && cy <= body.bottom + 20.0f) {
+            const D2D1_RECT_F row{body.left, cy, body.right - 8.0f, cy + rh - 4.0f};
+            draw_rect_themed(rt_, br, th, row, 4.0f, th.colors.background, &th.colors.border);
+
+            draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, d.label,
+                           {row.left + 12.0f, row.top + 5.0f, row.right - 220.0f, row.top + 25.0f});
+            draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, d.description,
+                           {row.left + 12.0f, row.top + 25.0f, row.right - 220.0f, row.bottom - 4.0f});
+
+            const std::string val_str = core::SettingsCatalog::format_value(st, d.id);
+            const std::string def_str = core::SettingsCatalog::format_value(factory_defaults, d.id);
+            const D2D1_RECT_F ctrl{row.right - 196.0f, row.top + 10.0f, row.right - 68.0f, row.bottom - 10.0f};
+            const bool is_on = (d.kind == core::SettingControlKind::Toggle && (val_str == "On" || val_str == "true"));
+            draw_rect_themed(rt_, br, th, ctrl, 4.0f, is_on ? th.colors.selection_bg : th.colors.surface_alt,
+                             is_on ? &th.colors.accent : &th.colors.border);
+            draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, val_str,
+                           {ctrl.left + 10.0f, ctrl.top, ctrl.right - 6.0f, ctrl.bottom});
+            hit_zones_.push_back({
+                d.kind == core::SettingControlKind::Toggle ? HitZone::Kind::SettingsToggleControl : HitZone::Kind::SettingsCycleControl,
+                ctrl.left, ctrl.top, ctrl.right - ctrl.left, ctrl.bottom - ctrl.top, 0, d.id, false, 0});
+
+            if (val_str != def_str) {
+                const D2D1_RECT_F rbtn{row.right - 62.0f, row.top + 10.0f, row.right - 10.0f, row.bottom - 10.0f};
+                draw_rect_themed(rt_, br, th, rbtn, 4.0f, th.colors.surface_alt, &th.colors.border);
+                draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary, "Reset", {rbtn.left + 9.0f, rbtn.top, rbtn.right, rbtn.bottom});
+                hit_zones_.push_back({HitZone::Kind::SettingsResetControl, rbtn.left, rbtn.top, 52.0f, ctrl.bottom - ctrl.top, 0, d.id, false, 0});
+            }
+        }
+        cy += rh;
+    }
+
+    rt_->PopAxisAlignedClip();
+}
+
+void MainWindow::render_multi_rename_dialog(ID2D1SolidColorBrush* br, float win_w, float win_h) {
+    // §3.1: Power-Tool Regex + Token + Counter + Case Multi-Rename (`Ctrl+Shift+R`) with live preview & Undo!
+    const auto& th = vm_.env().active_theme();
+    auto& mr = vm_.multi_rename();
+
+    const float pw = std::min(820.0f, win_w - 40.0f);
+    const float ph = std::min(540.0f, win_h - 40.0f);
+    const float px = (win_w - pw) * 0.5f;
+    const float py = (win_h - ph) * 0.5f;
+
+    draw_rect_themed(rt_, br, th, {px, py, px + pw, py + ph}, th.metrics.corner_radius + 2.0f, th.colors.surface, &th.colors.accent);
+    draw_utf8_text(rt_, fmt_title_, br, th.colors.text_primary, "Multi-Rename Tool", {px + 20.0f, py + 12.0f, px + 420.0f, py + 42.0f});
+
+    // Find & Replace fields
+    const D2D1_RECT_F f_find{px + 20.0f, py + 52.0f, px + pw * 0.5f - 8.0f, py + 84.0f};
+    const D2D1_RECT_F f_repl{px + pw * 0.5f + 8.0f, py + 52.0f, px + pw - 20.0f, py + 84.0f};
+    draw_rect_themed(rt_, br, th, f_find, 4.0f, th.colors.background, mr.active_field == 0 ? &th.colors.accent : &th.colors.border);
+    draw_rect_themed(rt_, br, th, f_repl, 4.0f, th.colors.background, mr.active_field == 1 ? &th.colors.accent : &th.colors.border);
+
+    draw_utf8_text(rt_, fmt_body_, br, th.colors.text_primary,
+                   "Find: " + mr.spec.find_pattern + (mr.active_field == 0 ? "|" : ""),
+                   {f_find.left + 10.0f, f_find.top, f_find.right - 8.0f, f_find.bottom});
+    draw_utf8_text(rt_, fmt_body_, br, th.colors.text_primary,
+                   "Template: " + mr.spec.replace_template + (mr.active_field == 1 ? "|" : ""),
+                   {f_repl.left + 10.0f, f_repl.top, f_repl.right - 8.0f, f_repl.bottom});
+    hit_zones_.push_back({HitZone::Kind::MultiRenameField, f_find.left, f_find.top, f_find.right - f_find.left, 32.0f, 0, {}, false, 0});
+    hit_zones_.push_back({HitZone::Kind::MultiRenameField, f_repl.left, f_repl.top, f_repl.right - f_repl.left, 32.0f, 1, {}, false, 0});
+
+    // Option pills: Regex, Counter, Case transform
+    float ox = px + 20.0f, oy = py + 92.0f;
+    auto opt_btn = [&](const std::string& lbl, const char* id, float bw) {
+        const D2D1_RECT_F r{ox, oy, ox + bw, oy + 26.0f};
+        draw_rect_themed(rt_, br, th, r, 4.0f, th.colors.surface_alt, &th.colors.border);
+        draw_utf8_text(rt_, fmt_small_, br, th.colors.text_primary, lbl, {r.left + 8.0f, r.top, r.right, r.bottom});
+        hit_zones_.push_back({HitZone::Kind::MultiRenameToggle, r.left, r.top, bw, 26.0f, 0, id, false, 0});
+        ox += bw + 8.0f;
+    };
+    opt_btn(mr.spec.use_regex ? "[x] Regex" : "[ ] Regex", "regex", 88.0f);
+    opt_btn("Insert {counter:03}", "ins_counter", 142.0f);
+    opt_btn("Insert {date:YYYY-MM-DD}", "ins_date", 176.0f);
+    opt_btn("Cycle Case", "cycle_case", 96.0f);
+
+    if (!mr.regex_error.empty()) {
+        draw_utf8_text(rt_, fmt_small_, br, th.colors.danger, mr.regex_error, {px + 20.0f, py + 122.0f, px + pw - 20.0f, py + 140.0f});
+    }
+
+    // Before -> After preview table
+    const D2D1_RECT_F tbl{px + 20.0f, py + 144.0f, px + pw - 20.0f, py + ph - 58.0f};
+    draw_rect_themed(rt_, br, th, tbl, 4.0f, th.colors.background, &th.colors.border);
+    float ry = tbl.top + 8.0f;
+    for (size_t i = 0; i < mr.plan.size() && ry + 22.0f < tbl.bottom - 6.0f; ++i) {
+        const auto& c = mr.plan[i];
+        const core::RgbaColor col = c.has_conflict ? th.colors.danger : (!c.changed ? th.colors.text_muted : th.colors.accent);
+        draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary, c.original_name, {tbl.left + 10.0f, ry, tbl.left + (pw - 60.0f) * 0.45f, ry + 20.0f});
+        draw_utf8_text(rt_, fmt_bold_, br, col,
+                       "->  " + c.proposed_name + (c.has_conflict ? ("  [" + c.conflict_reason + "]") : ""),
+                       {tbl.left + (pw - 60.0f) * 0.46f, ry, tbl.right - 10.0f, ry + 20.0f});
+        ry += 22.0f;
+    }
+
+    const D2D1_RECT_F ap_btn{px + pw - 240.0f, py + ph - 46.0f, px + pw - 118.0f, py + ph - 14.0f};
+    draw_rect_themed(rt_, br, th, ap_btn, 4.0f, th.colors.accent);
+    draw_utf8_text(rt_, fmt_bold_, br, {255,255,255,255}, "Rename All", {ap_btn.left + 20.0f, ap_btn.top, ap_btn.right, ap_btn.bottom});
+    hit_zones_.push_back({HitZone::Kind::MultiRenameApply, ap_btn.left, ap_btn.top, 122.0f, 32.0f, 0, {}, false, 0});
+
+    const D2D1_RECT_F cl_btn{px + pw - 110.0f, py + ph - 46.0f, px + pw - 20.0f, py + ph - 14.0f};
+    draw_rect_themed(rt_, br, th, cl_btn, 4.0f, th.colors.surface_alt, &th.colors.border);
+    draw_utf8_text(rt_, fmt_body_, br, th.colors.text_primary, "Cancel", {cl_btn.left + 22.0f, cl_btn.top, cl_btn.right, cl_btn.bottom});
+    hit_zones_.push_back({HitZone::Kind::OverlayCloseBtn, cl_btn.left, cl_btn.top, 90.0f, 32.0f, 0, {}, false, 0});
+}
+
 void MainWindow::render_active_overlay(float win_w, float win_h) {
     const auto& th = vm_.env().active_theme();
     ID2D1SolidColorBrush* br = nullptr;
-    rt_->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 0.35f), &br);
+    rt_->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 0.38f), &br);
     if (!br) return;
 
     const auto ov = vm_.active_overlay();
 
-    // First-run mini-setup overlay on Home page (non-blocking floating card on bottom-right)
     if (ov == vm::ActiveOverlay::FirstRunSetup) {
-        const float cw = 460.0f, ch = 310.0f;
+        const float cw = 468.0f, ch = 310.0f;
         const D2D1_RECT_F card{win_w - cw - 24.0f, win_h - ch - 42.0f, win_w - 24.0f, win_h - 42.0f};
         draw_rect_themed(rt_, br, th, card, th.metrics.corner_radius + 2.0f, th.colors.surface, &th.colors.accent);
 
         float cy = card.top + 14.0f;
-        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, "Welcome to expstrap — Quick Setup",
+        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, "Welcome to expstrap \u2014 Quick Setup",
                        {card.left + 16.0f, cy, card.right - 16.0f, cy + 24.0f});
         cy += 28.0f;
-        draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary, "1. Pick Theme (live preview):",
+        draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary, "1. Pick a Hand-Crafted Theme:",
                        {card.left + 16.0f, cy, card.right - 16.0f, cy + 20.0f});
         cy += 22.0f;
 
         const char* quick_themes[][2] = {
-            {"default", "Default"}, {"amoled", "AMOLED"}, {"expstrap-original-1", "Ember"},
-            {"windows-xp", "Win XP"}, {"crt-terminal", "CRT"}
+            {"ember", "Ember"}, {"deep-sea", "Deep Sea"}, {"paper", "Paper"},
+            {"windows-xp", "Win XP"}, {"nord", "Nord"}
         };
         float cx = card.left + 16.0f;
         for (const auto& qt : quick_themes) {
-            const D2D1_RECT_F chip{cx, cy, cx + 80.0f, cy + 26.0f};
+            const D2D1_RECT_F chip{cx, cy, cx + 82.0f, cy + 26.0f};
             const bool sel = (vm_.env().active_theme().id == qt[0]);
             draw_rect_themed(rt_, br, th, chip, 4.0f, sel ? th.colors.accent : th.colors.surface_alt, &th.colors.border);
             draw_utf8_text(rt_, fmt_small_, br, sel ? core::RgbaColor{255,255,255,255} : th.colors.text_primary,
-                           qt[1], {chip.left + 8.0f, chip.top, chip.right, chip.bottom});
-            hit_zones_.push_back({HitZone::Kind::SetupThemeChip, chip.left, chip.top, 80.0f, 26.0f, 0, qt[0], false});
-            cx += 85.0f;
+                           qt[1], {chip.left + 10.0f, chip.top, chip.right, chip.bottom});
+            hit_zones_.push_back({HitZone::Kind::SetupThemeChip, chip.left, chip.top, 82.0f, 26.0f, 0, qt[0], false, 0});
+            cx += 87.0f;
         }
         cy += 36.0f;
 
@@ -1034,13 +1932,13 @@ void MainWindow::render_active_overlay(float win_w, float win_h) {
         const char* starts[][2] = {{"shell:Home", "Home Page"}, {"shell:Downloads", "Downloads"}, {"C:\\", "Local Disk C:"}};
         cx = card.left + 16.0f;
         for (const auto& st : starts) {
-            const D2D1_RECT_F chip{cx, cy, cx + 130.0f, cy + 26.0f};
+            const D2D1_RECT_F chip{cx, cy, cx + 132.0f, cy + 26.0f};
             const bool sel = (vm_.env().settings().default_start_folder == st[0]);
             draw_rect_themed(rt_, br, th, chip, 4.0f, sel ? th.colors.accent : th.colors.surface_alt, &th.colors.border);
             draw_utf8_text(rt_, fmt_small_, br, sel ? core::RgbaColor{255,255,255,255} : th.colors.text_primary,
                            st[1], {chip.left + 10.0f, chip.top, chip.right, chip.bottom});
-            hit_zones_.push_back({HitZone::Kind::SetupStartFolderChip, chip.left, chip.top, 130.0f, 26.0f, 0, st[0], false});
-            cx += 138.0f;
+            hit_zones_.push_back({HitZone::Kind::SetupStartFolderChip, chip.left, chip.top, 132.0f, 26.0f, 0, st[0], false, 0});
+            cx += 140.0f;
         }
         cy += 38.0f;
 
@@ -1048,22 +1946,32 @@ void MainWindow::render_active_overlay(float win_w, float win_h) {
         const D2D1_RECT_F tog{card.left + 16.0f, cy, card.right - 16.0f, cy + 28.0f};
         draw_rect_themed(rt_, br, th, tog, 4.0f, th.colors.surface_alt, &th.colors.border);
         draw_utf8_text(rt_, fmt_small_, br, th.colors.text_primary,
-                       std::string(nat_on ? "[✓] " : "[ ] ") + "Enable Native Windows Shell Extensions in Context Menu  •  Language: English",
+                       std::string(nat_on ? "[x] " : "[ ] ") + "Enable Native Windows Shell Extensions  |  Middle-Click = Quick View",
                        {tog.left + 10.0f, tog.top, tog.right - 8.0f, tog.bottom});
-        hit_zones_.push_back({HitZone::Kind::SetupShellToggle, tog.left, tog.top, tog.right - tog.left, 28.0f, 0, {}, false});
+        hit_zones_.push_back({HitZone::Kind::SetupShellToggle, tog.left, tog.top, tog.right - tog.left, 28.0f, 0, {}, false, 0});
         cy += 40.0f;
 
-        const D2D1_RECT_F done{card.right - 130.0f, cy, card.right - 16.0f, cy + 32.0f};
+        const D2D1_RECT_F done{card.right - 134.0f, cy, card.right - 16.0f, cy + 32.0f};
         draw_rect_themed(rt_, br, th, done, th.metrics.button_radius, th.colors.accent);
         draw_utf8_text(rt_, fmt_bold_, br, {255, 255, 255, 255}, "Start Exploring",
                        {done.left + 10.0f, done.top, done.right, done.bottom});
-        hit_zones_.push_back({HitZone::Kind::SetupFinishBtn, done.left, done.top, 114.0f, 32.0f, 0, {}, false});
+        hit_zones_.push_back({HitZone::Kind::SetupFinishBtn, done.left, done.top, 118.0f, 32.0f, 0, {}, false, 0});
         br->Release();
         return;
     }
 
-    // Dim backdrop for centered overlays (Command Palette, Theme Editor, Context Menu Editor, Properties)
     rt_->FillRectangle({0, 0, win_w, win_h}, br);
+
+    if (ov == vm::ActiveOverlay::SettingsWindow) {
+        render_settings_window(br, win_w, win_h);
+        br->Release();
+        return;
+    }
+    if (ov == vm::ActiveOverlay::MultiRenameDialog) {
+        render_multi_rename_dialog(br, win_w, win_h);
+        br->Release();
+        return;
+    }
 
     if (ov == vm::ActiveOverlay::CommandPalette) {
         const float pw = std::min(620.0f, win_w - 40.0f);
@@ -1088,40 +1996,41 @@ void MainWindow::render_active_overlay(float win_w, float win_h) {
                            {rr.left + 10.0f, rr.top, rr.right - 90.0f, rr.bottom});
             draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, results[i].item.shortcut,
                            {rr.right - 88.0f, rr.top, rr.right - 8.0f, rr.bottom});
-            hit_zones_.push_back({HitZone::Kind::PaletteRow, rr.left, rr.top, rr.right - rr.left, 28.0f, i, results[i].item.id, false});
+            hit_zones_.push_back({HitZone::Kind::PaletteRow, rr.left, rr.top, rr.right - rr.left, 28.0f, i, results[i].item.id, false, 0});
             ry += 29.0f;
         }
     } else if (ov == vm::ActiveOverlay::ThemeEditor) {
-        const float pw = 620.0f, ph = 450.0f;
+        const float pw = 660.0f, ph = 490.0f;
         const float px = (win_w - pw) * 0.5f, py = (win_h - ph) * 0.5f;
         draw_rect_themed(rt_, br, th, {px, py, px + pw, py + ph}, th.metrics.corner_radius + 2.0f, th.colors.surface, &th.colors.border);
-        draw_utf8_text(rt_, fmt_title_, br, th.colors.text_primary, "Theme Switcher & Editor",
-                       {px + 20.0f, py + 14.0f, px + 420.0f, py + 44.0f});
+        draw_utf8_text(rt_, fmt_title_, br, th.colors.text_primary, "Live Theme Gallery & Editor",
+                       {px + 20.0f, py + 14.0f, px + 460.0f, py + 44.0f});
 
         float cx = px + 20.0f, cy = py + 54.0f;
         for (const auto& t : vm_.env().themes()) {
-            const D2D1_RECT_F chip{cx, cy, cx + 182.0f, cy + 36.0f};
+            const D2D1_RECT_F chip{cx, cy, cx + 196.0f, cy + 38.0f};
             const bool act = (t.id == th.id);
-            draw_rect_themed(rt_, br, th, chip, 5.0f, act ? th.colors.selection_bg : th.colors.surface_alt,
-                             act ? &th.colors.accent : &th.colors.border);
-            draw_utf8_text(rt_, act ? fmt_bold_ : fmt_body_, br, th.colors.text_primary, t.name,
-                           {chip.left + 10.0f, chip.top, chip.right - 6.0f, chip.bottom});
-            hit_zones_.push_back({HitZone::Kind::SetupThemeChip, chip.left, chip.top, 182.0f, 36.0f, 0, t.id, false});
-            cx += 192.0f;
-            if (cx + 182.0f > px + pw) { cx = px + 20.0f; cy += 44.0f; }
+            draw_rect_themed(rt_, br, th, chip, 4.0f, t.colors.surface, act ? &th.colors.accent : &t.colors.border);
+            br->SetColor(to_d2d(t.colors.accent));
+            rt_->FillRectangle({chip.left + 6.0f, chip.top + 8.0f, chip.left + 12.0f, chip.bottom - 8.0f}, br);
+            draw_utf8_text(rt_, act ? fmt_bold_ : fmt_body_, br, t.colors.text_primary, t.name,
+                           {chip.left + 18.0f, chip.top, chip.right - 6.0f, chip.bottom});
+            hit_zones_.push_back({HitZone::Kind::SetupThemeChip, chip.left, chip.top, 196.0f, 38.0f, 0, t.id, false, 0});
+            cx += 206.0f;
+            if (cx + 196.0f > px + pw) { cx = px + 20.0f; cy += 46.0f; }
         }
 
         const D2D1_RECT_F open_dir_btn{px + 20.0f, py + ph - 48.0f, px + 210.0f, py + ph - 16.0f};
         draw_rect_themed(rt_, br, th, open_dir_btn, 5.0f, th.colors.accent);
         draw_utf8_text(rt_, fmt_bold_, br, {255,255,255,255}, "Open Themes Folder",
                        {open_dir_btn.left + 16.0f, open_dir_btn.top, open_dir_btn.right, open_dir_btn.bottom});
-        hit_zones_.push_back({HitZone::Kind::EditorActionBtn, open_dir_btn.left, open_dir_btn.top, 190.0f, 32.0f, 0, "open_themes_dir", false});
+        hit_zones_.push_back({HitZone::Kind::EditorActionBtn, open_dir_btn.left, open_dir_btn.top, 190.0f, 32.0f, 0, "open_themes_dir", false, 0});
 
         const D2D1_RECT_F close_btn{px + pw - 110.0f, py + ph - 48.0f, px + pw - 20.0f, py + ph - 16.0f};
         draw_rect_themed(rt_, br, th, close_btn, 5.0f, th.colors.surface_alt, &th.colors.border);
         draw_utf8_text(rt_, fmt_body_, br, th.colors.text_primary, "Close",
                        {close_btn.left + 24.0f, close_btn.top, close_btn.right, close_btn.bottom});
-        hit_zones_.push_back({HitZone::Kind::OverlayCloseBtn, close_btn.left, close_btn.top, 90.0f, 32.0f, 0, {}, false});
+        hit_zones_.push_back({HitZone::Kind::OverlayCloseBtn, close_btn.left, close_btn.top, 90.0f, 32.0f, 0, {}, false, 0});
     } else if (ov == vm::ActiveOverlay::ContextMenuEditor) {
         const float pw = 660.0f, ph = 440.0f;
         const float px = (win_w - pw) * 0.5f, py = (win_h - ph) * 0.5f;
@@ -1134,11 +2043,11 @@ void MainWindow::render_active_overlay(float win_w, float win_h) {
             const auto& ci = vm_.env().context_menu().items[i];
             const D2D1_RECT_F r{px + 20.0f, cy, px + pw - 20.0f, cy + 26.0f};
             draw_rect_themed(rt_, br, th, r, 4.0f, th.colors.surface_alt, &th.colors.border);
-            const std::string row_txt = std::string(ci.enabled ? "[✓] " : "[ ] ") + ci.label +
-                                        "   →   " + ci.command + " " + ci.args + "  (" + ci.match + ")";
+            const std::string sub_note = !ci.items.empty() ? ("  [" + std::to_string(ci.items.size()) + " submenu items]") : ("   ->   " + ci.command);
+            const std::string row_txt = std::string(ci.enabled ? "[x] " : "[ ] ") + ci.label + sub_note + "  (" + ci.match + ")";
             draw_utf8_text(rt_, fmt_small_, br, th.colors.text_primary, row_txt,
                            {r.left + 10.0f, r.top, r.right - 10.0f, r.bottom});
-            hit_zones_.push_back({HitZone::Kind::EditorActionBtn, r.left, r.top, r.right - r.left, 26.0f, i, "toggle_menu_item", false});
+            hit_zones_.push_back({HitZone::Kind::EditorActionBtn, r.left, r.top, r.right - r.left, 26.0f, i, "toggle_menu_item", false, 0});
             cy += 30.0f;
         }
 
@@ -1146,19 +2055,19 @@ void MainWindow::render_active_overlay(float win_w, float win_h) {
         draw_rect_themed(rt_, br, th, add_btn, 5.0f, th.colors.accent);
         draw_utf8_text(rt_, fmt_bold_, br, {255,255,255,255}, "+ Add PowerShell Item",
                        {add_btn.left + 12.0f, add_btn.top, add_btn.right, add_btn.bottom});
-        hit_zones_.push_back({HitZone::Kind::EditorActionBtn, add_btn.left, add_btn.top, 190.0f, 32.0f, 0, "add_ps_item", false});
+        hit_zones_.push_back({HitZone::Kind::EditorActionBtn, add_btn.left, add_btn.top, 190.0f, 32.0f, 0, "add_ps_item", false, 0});
 
         const D2D1_RECT_F json_btn{px + 220.0f, py + ph - 48.0f, px + 410.0f, py + ph - 16.0f};
         draw_rect_themed(rt_, br, th, json_btn, 5.0f, th.colors.surface_alt, &th.colors.border);
         draw_utf8_text(rt_, fmt_body_, br, th.colors.text_primary, "Edit contextmenu.json",
                        {json_btn.left + 14.0f, json_btn.top, json_btn.right, json_btn.bottom});
-        hit_zones_.push_back({HitZone::Kind::EditorActionBtn, json_btn.left, json_btn.top, 190.0f, 32.0f, 0, "open_menu_json", false});
+        hit_zones_.push_back({HitZone::Kind::EditorActionBtn, json_btn.left, json_btn.top, 190.0f, 32.0f, 0, "open_menu_json", false, 0});
 
         const D2D1_RECT_F close_btn{px + pw - 110.0f, py + ph - 48.0f, px + pw - 20.0f, py + ph - 16.0f};
         draw_rect_themed(rt_, br, th, close_btn, 5.0f, th.colors.surface_alt, &th.colors.border);
         draw_utf8_text(rt_, fmt_body_, br, th.colors.text_primary, "Close",
                        {close_btn.left + 24.0f, close_btn.top, close_btn.right, close_btn.bottom});
-        hit_zones_.push_back({HitZone::Kind::OverlayCloseBtn, close_btn.left, close_btn.top, 90.0f, 32.0f, 0, {}, false});
+        hit_zones_.push_back({HitZone::Kind::OverlayCloseBtn, close_btn.left, close_btn.top, 90.0f, 32.0f, 0, {}, false, 0});
     } else if (ov == vm::ActiveOverlay::PropertiesDialog) {
         const float pw = 480.0f, ph = 320.0f;
         const float px = (win_w - pw) * 0.5f, py = (win_h - ph) * 0.5f;
@@ -1179,36 +2088,150 @@ void MainWindow::render_active_overlay(float win_w, float win_h) {
         draw_rect_themed(rt_, br, th, sys_btn, 5.0f, th.colors.accent);
         draw_utf8_text(rt_, fmt_bold_, br, {255,255,255,255}, "Open System Properties...",
                        {sys_btn.left + 14.0f, sys_btn.top, sys_btn.right, sys_btn.bottom});
-        hit_zones_.push_back({HitZone::Kind::EditorActionBtn, sys_btn.left, sys_btn.top, 220.0f, 32.0f, 0, "sys_props:" + target, false});
+        hit_zones_.push_back({HitZone::Kind::EditorActionBtn, sys_btn.left, sys_btn.top, 220.0f, 32.0f, 0, "sys_props:" + target, false, 0});
 
         const D2D1_RECT_F close_btn{px + pw - 110.0f, py + ph - 48.0f, px + pw - 20.0f, py + ph - 16.0f};
         draw_rect_themed(rt_, br, th, close_btn, 5.0f, th.colors.surface_alt, &th.colors.border);
         draw_utf8_text(rt_, fmt_body_, br, th.colors.text_primary, "Close",
                        {close_btn.left + 24.0f, close_btn.top, close_btn.right, close_btn.bottom});
-        hit_zones_.push_back({HitZone::Kind::OverlayCloseBtn, close_btn.left, close_btn.top, 90.0f, 32.0f, 0, {}, false});
+        hit_zones_.push_back({HitZone::Kind::OverlayCloseBtn, close_btn.left, close_btn.top, 90.0f, 32.0f, 0, {}, false, 0});
     }
 
     br->Release();
 }
 
+void MainWindow::on_middle_click(float px, float py) {
+    for (auto it = hit_zones_.rbegin(); it != hit_zones_.rend(); ++it) {
+        if (!it->contains(px, py)) continue;
+        if (it->kind == HitZone::Kind::TabSelect) {
+            vm_.close_tab(it->index);
+            return;
+        }
+        if (it->kind == HitZone::Kind::FileRow) {
+            vm_.set_right_pane_focused(it->right_pane);
+            vm_.select_single(it->index, false, false);
+            vm_.open_quick_view_for_index(it->index, static_cast<int>(px), static_cast<int>(py));
+            return;
+        }
+    }
+}
+
 void MainWindow::on_left_click(float px, float py, bool double_click, bool ctrl, bool shift) {
     search_focused_ = false;
+    vm_.settings_ui().search_focused = false;
 
-    // Iterate reverse so topmost overlays / context menu capture clicks first
     for (auto it = hit_zones_.rbegin(); it != hit_zones_.rend(); ++it) {
         if (!it->contains(px, py)) continue;
 
         switch (it->kind) {
+            case HitZone::Kind::ChromeMinimize: ShowWindow(hwnd_, SW_MINIMIZE); return;
+            case HitZone::Kind::ChromeMaximize: ShowWindow(hwnd_, IsZoomed(hwnd_) ? SW_RESTORE : SW_MAXIMIZE); return;
+            case HitZone::Kind::ChromeClose:    PostMessageW(hwnd_, WM_CLOSE, 0, 0); return;
             case HitZone::Kind::ContextMenuItem: {
-                const auto& items = vm_.open_context_menu_model().items;
-                if (it->index < items.size()) {
+                const size_t d = static_cast<size_t>(it->menu_depth);
+                const auto* list_ptr = &vm_.open_context_menu_model().items;
+                if (d > 0) {
+                    const auto* par = resolve_submenu_parent(*list_ptr, open_submenu_path_, d - 1);
+                    list_ptr = par ? &par->children : nullptr;
+                }
+                if (list_ptr && it->index < list_ptr->size()) {
+                    const auto& target_item = (*list_ptr)[it->index];
+                    if (!target_item.children.empty()) {
+                        // Click opens submenu immediately (§2.6)
+                        open_submenu_path_.resize(d);
+                        open_submenu_path_.push_back(it->index);
+                        return;
+                    }
                     POINT spt{static_cast<LONG>(px), static_cast<LONG>(py)};
                     ClientToScreen(hwnd_, &spt);
-                    const auto copy_item = items[it->index];
+                    const auto copy_item = target_item;
+                    open_submenu_path_.clear();
                     vm_.invoke_context_menu_entry(copy_item, spt.x, spt.y);
                 }
                 return;
             }
+            case HitZone::Kind::QuickViewDragHeader:
+                dragging_quick_view_ = true;
+                qv_drag_off_x_ = px - vm_.quick_view().pos_x;
+                qv_drag_off_y_ = py - vm_.quick_view().pos_y;
+                return;
+            case HitZone::Kind::QuickViewClose:
+                vm_.close_quick_view();
+                return;
+            case HitZone::Kind::QuickViewZoomIn:
+                vm_.quick_view().image_zoom = std::clamp(vm_.quick_view().image_zoom + 0.25f, 0.25f, 5.0f);
+                return;
+            case HitZone::Kind::QuickViewZoomOut:
+                vm_.quick_view().image_zoom = std::clamp(vm_.quick_view().image_zoom - 0.25f, 0.25f, 5.0f);
+                return;
+            case HitZone::Kind::QuickViewScrubBar:
+                vm_.quick_view().video_scrub_ratio = std::clamp((px - it->x) / std::max(1.0f, it->w), 0.0f, 1.0f);
+                return;
+            case HitZone::Kind::QuickViewOpenExternal:
+                shell::ShellContextMenuExtractor::execute_shell_command(hwnd_, it->payload, "", "", false);
+                return;
+            case HitZone::Kind::CustomizeZoneTarget:
+                vm_.toggle_customize_mode();
+                if (it->payload == "settings:appearance") vm_.open_settings(1);
+                else if (it->payload == "settings:general") vm_.open_settings(0);
+                else if (it->payload == "settings:behavior") vm_.open_settings(2);
+                else if (it->payload == "edit:context_menu") vm_.set_overlay(vm::ActiveOverlay::ContextMenuEditor);
+                return;
+            case HitZone::Kind::SettingsSectionTab:
+                vm_.settings_ui().search_query.clear();
+                vm_.settings_ui().scroll_y = 0.0f;
+                vm_.settings_ui().section_index = it->index;
+                return;
+            case HitZone::Kind::SettingsSearchField:
+                vm_.settings_ui().search_focused = true;
+                return;
+            case HitZone::Kind::SettingsToggleControl:
+            case HitZone::Kind::SettingsCycleControl:
+                core::SettingsCatalog::cycle_or_toggle(vm_.env().settings(), it->payload);
+                vm_.thumbnails().set_out_of_proc_enabled(vm_.env().settings().run_shell_extensions_out_of_proc);
+                vm_.env().set_active_theme(vm_.env().settings().theme_id);
+                vm_.env().save_settings();
+                rebuild_text_formats();
+                update_tray_and_win_e_hook();
+                return;
+            case HitZone::Kind::SettingsResetControl:
+                core::SettingsCatalog::reset_single_to_default(vm_.env().settings(), it->payload);
+                vm_.thumbnails().set_out_of_proc_enabled(vm_.env().settings().run_shell_extensions_out_of_proc);
+                vm_.env().set_active_theme(vm_.env().settings().theme_id);
+                vm_.env().save_settings();
+                rebuild_text_formats();
+                update_tray_and_win_e_hook();
+                return;
+            case HitZone::Kind::SettingsActionBtn:
+                if (it->payload == "toggle_hkcu") {
+                    const bool cur_active = vm_.settings_ui().integration_status.folder_double_click_active ||
+                                            vm_.settings_ui().integration_status.folder_context_open_active;
+                    vm_.toggle_explorer_integration(!cur_active);
+                } else if (it->payload == "restore_win_defaults") {
+                    vm_.restore_windows_explorer_defaults();
+                    update_tray_and_win_e_hook();
+                } else if (it->payload == "open_data_dir") {
+                    vm_.set_overlay(vm::ActiveOverlay::None);
+                    vm_.navigate_to(vm_.env().data_dir().string(), true);
+                }
+                return;
+            case HitZone::Kind::MultiRenameField:
+                vm_.multi_rename().active_field = static_cast<int>(it->index);
+                return;
+            case HitZone::Kind::MultiRenameToggle: {
+                auto& mr = vm_.multi_rename();
+                if (it->payload == "regex") mr.spec.use_regex = !mr.spec.use_regex;
+                else if (it->payload == "ins_counter") mr.spec.replace_template += "_{counter:03}";
+                else if (it->payload == "ins_date")    mr.spec.replace_template += "_{date:YYYY-MM-DD}";
+                else if (it->payload == "cycle_case") {
+                    mr.spec.case_mode = static_cast<core::rename::CaseTransform>((static_cast<int>(mr.spec.case_mode) + 1) % 6);
+                }
+                vm_.rebuild_multi_rename_plan();
+                return;
+            }
+            case HitZone::Kind::MultiRenameApply:
+                vm_.apply_multi_rename();
+                return;
             case HitZone::Kind::TabSelect:
                 vm_.close_context_menu();
                 vm_.select_tab(it->index);
@@ -1250,6 +2273,14 @@ void MainWindow::on_left_click(float px, float py, bool double_click, bool ctrl,
             case HitZone::Kind::ThemeButton:
                 vm_.set_overlay(vm::ActiveOverlay::ThemeEditor);
                 return;
+            case HitZone::Kind::SettingsButton:
+                vm_.open_settings(0);
+                return;
+            case HitZone::Kind::SidebarGroupToggle: {
+                auto& groups = const_cast<std::vector<vm::SidebarGroup>&>(vm_.sidebar_groups());
+                if (it->index < groups.size()) groups[it->index].collapsed = !groups[it->index].collapsed;
+                return;
+            }
             case HitZone::Kind::SidebarNode:
             case HitZone::Kind::HomeCard:
                 vm_.close_context_menu();
@@ -1283,7 +2314,7 @@ void MainWindow::on_left_click(float px, float py, bool double_click, bool ctrl,
             case HitZone::Kind::FileRow:
                 vm_.close_context_menu();
                 vm_.set_right_pane_focused(it->right_pane);
-                if (double_click) {
+                if (double_click || vm_.env().settings().single_click_to_open) {
                     vm_.activate_item(it->index, ctrl);
                 } else {
                     vm_.select_single(it->index, shift, ctrl);
@@ -1345,12 +2376,14 @@ void MainWindow::on_left_click(float px, float py, bool double_click, bool ctrl,
         }
     }
 
+    open_submenu_path_.clear();
     vm_.close_context_menu();
     vm_.set_address_edit_mode(false);
     vm_.clear_selection();
 }
 
 void MainWindow::on_right_click(float px, float py) {
+    open_submenu_path_.clear();
     bool hit_row = false;
     for (auto it = hit_zones_.rbegin(); it != hit_zones_.rend(); ++it) {
         if (it->kind == HitZone::Kind::FileRow && it->contains(px, py)) {
@@ -1367,7 +2400,13 @@ void MainWindow::on_right_click(float px, float py) {
 
 void MainWindow::on_key_down(WPARAM vk, bool ctrl, bool shift, bool alt) {
     if (vk == VK_ESCAPE) {
-        if (vm_.is_context_menu_open()) { vm_.close_context_menu(); return; }
+        if (vm_.is_context_menu_open()) {
+            if (!open_submenu_path_.empty()) { open_submenu_path_.pop_back(); return; }
+            vm_.close_context_menu();
+            return;
+        }
+        if (vm_.is_customize_mode()) { vm_.toggle_customize_mode(); return; }
+        if (vm_.quick_view().open) { vm_.close_quick_view(); return; }
         if (vm_.active_overlay() != vm::ActiveOverlay::None) { vm_.set_overlay(vm::ActiveOverlay::None); return; }
         if (vm_.address_edit_mode()) { vm_.set_address_edit_mode(false); return; }
         if (vm_.focused_pane().is_renaming) { vm_.cancel_inline_rename(); return; }
@@ -1376,31 +2415,60 @@ void MainWindow::on_key_down(WPARAM vk, bool ctrl, bool shift, bool alt) {
         return;
     }
 
-    // Command Palette shortcuts: Ctrl+K or Ctrl+Shift+P
+    // Submenu Left/Right arrow navigation (§2.6)
+    if (vm_.is_context_menu_open()) {
+        if (vk == VK_LEFT && !open_submenu_path_.empty()) {
+            open_submenu_path_.pop_back();
+            return;
+        }
+        if (vk == VK_RIGHT && pending_hover_depth_ >= 0) {
+            open_submenu_path_.resize(static_cast<size_t>(pending_hover_depth_));
+            open_submenu_path_.push_back(pending_hover_idx_);
+            return;
+        }
+    }
+
+    // Settings Window (`Ctrl+,`), Multi-Rename (`Ctrl+Shift+R`), Customize Mode (`Ctrl+Shift+M`)
+    if (ctrl && vk == VK_OEM_COMMA)   { vm_.open_settings(0); return; }
+    if (ctrl && shift && vk == 'R')   { vm_.open_multi_rename(); return; }
+    if (ctrl && shift && vk == 'M')   { vm_.toggle_customize_mode(); return; }
+
     if ((ctrl && vk == 'K') || (ctrl && shift && vk == 'P')) {
         vm_.set_overlay(vm::ActiveOverlay::CommandPalette);
         return;
     }
 
+    if (vm_.active_overlay() == vm::ActiveOverlay::SettingsWindow && vm_.settings_ui().search_focused) {
+        if (vk == VK_BACK && !vm_.settings_ui().search_query.empty()) {
+            vm_.settings_ui().search_query.pop_back();
+        }
+        return;
+    }
+
+    if (vm_.active_overlay() == vm::ActiveOverlay::MultiRenameDialog) {
+        auto& mr = vm_.multi_rename();
+        if (vk == VK_TAB) { mr.active_field = 1 - mr.active_field; return; }
+        if (vk == VK_RETURN) { vm_.apply_multi_rename(); return; }
+        if (vk == VK_BACK) {
+            std::string& fld = (mr.active_field == 0) ? mr.spec.find_pattern : mr.spec.replace_template;
+            if (!fld.empty()) { fld.pop_back(); vm_.rebuild_multi_rename_plan(); }
+            return;
+        }
+        return;
+    }
+
     if (vm_.active_overlay() == vm::ActiveOverlay::CommandPalette) {
-        if (vk == VK_DOWN) {
-            if (!vm_.palette_results().empty()) {
-                vm_.set_palette_selected((vm_.palette_selected() + 1) % vm_.palette_results().size());
-            }
+        if (vk == VK_DOWN && !vm_.palette_results().empty()) {
+            vm_.set_palette_selected((vm_.palette_selected() + 1) % vm_.palette_results().size());
             return;
         }
-        if (vk == VK_UP) {
-            if (!vm_.palette_results().empty()) {
-                const size_t n = vm_.palette_results().size();
-                vm_.set_palette_selected((vm_.palette_selected() + n - 1) % n);
-            }
+        if (vk == VK_UP && !vm_.palette_results().empty()) {
+            const size_t n = vm_.palette_results().size();
+            vm_.set_palette_selected((vm_.palette_selected() + n - 1) % n);
             return;
         }
-        if (vk == VK_RETURN) {
-            if (vm_.palette_selected() < vm_.palette_results().size()) {
-                const std::string cid = vm_.palette_results()[vm_.palette_selected()].item.id;
-                vm_.execute_command_by_id(cid);
-            }
+        if (vk == VK_RETURN && vm_.palette_selected() < vm_.palette_results().size()) {
+            vm_.execute_command_by_id(vm_.palette_results()[vm_.palette_selected()].item.id);
             return;
         }
         if (vk == VK_BACK && !vm_.palette_query().empty()) {
@@ -1412,10 +2480,8 @@ void MainWindow::on_key_down(WPARAM vk, bool ctrl, bool shift, bool alt) {
     }
 
     if (vm_.address_edit_mode()) {
-        if (vk == VK_RETURN) {
-            const std::string target = vm_.address_buffer();
-            vm_.navigate_to(target, true);
-        } else if (vk == VK_BACK && !vm_.address_buffer().empty()) {
+        if (vk == VK_RETURN) vm_.navigate_to(vm_.address_buffer(), true);
+        else if (vk == VK_BACK && !vm_.address_buffer().empty()) {
             vm_.address_buffer().pop_back();
             vm_.update_autocomplete();
         } else if (vk == VK_TAB && !vm_.autocomplete_items().empty()) {
@@ -1425,12 +2491,8 @@ void MainWindow::on_key_down(WPARAM vk, bool ctrl, bool shift, bool alt) {
     }
 
     if (search_focused_) {
-        if (vk == VK_RETURN) {
-            vm_.run_search(search_input_);
-            search_focused_ = false;
-        } else if (vk == VK_BACK && !search_input_.empty()) {
-            search_input_.pop_back();
-        }
+        if (vk == VK_RETURN) { vm_.run_search(search_input_); search_focused_ = false; }
+        else if (vk == VK_BACK && !search_input_.empty()) search_input_.pop_back();
         return;
     }
 
@@ -1442,7 +2504,13 @@ void MainWindow::on_key_down(WPARAM vk, bool ctrl, bool shift, bool alt) {
         return;
     }
 
-    // Global Explorer shortcuts
+    // Spacebar toggles Quick View on selected file!
+    if (vk == VK_SPACE && !ctrl && !alt && !vm_.focused_pane().selected_indices.empty()) {
+        if (vm_.quick_view().open) vm_.close_quick_view();
+        else vm_.open_quick_view_for_index(*vm_.focused_pane().selected_indices.begin());
+        return;
+    }
+
     if (ctrl && vk == 'T' && !shift) { vm_.new_tab("shell:Home"); return; }
     if (ctrl && vk == 'W')           { vm_.close_tab(vm_.active_tab_index()); return; }
     if (ctrl && vk == VK_TAB)        { vm_.cycle_tab(!shift); return; }
@@ -1486,10 +2554,17 @@ void MainWindow::on_key_down(WPARAM vk, bool ctrl, bool shift, bool alt) {
 }
 
 void MainWindow::on_char_input(wchar_t ch) {
-    if (ch < 32) return; // control chars handled in WM_KEYDOWN
+    if (ch < 32) return;
     const std::string utf8 = win::wide_to_utf8(std::wstring_view(&ch, 1));
 
-    if (vm_.active_overlay() == vm::ActiveOverlay::CommandPalette) {
+    if (vm_.active_overlay() == vm::ActiveOverlay::SettingsWindow && vm_.settings_ui().search_focused) {
+        vm_.settings_ui().search_query += utf8;
+    } else if (vm_.active_overlay() == vm::ActiveOverlay::MultiRenameDialog) {
+        auto& mr = vm_.multi_rename();
+        if (mr.active_field == 0) mr.spec.find_pattern += utf8;
+        else                      mr.spec.replace_template += utf8;
+        vm_.rebuild_multi_rename_plan();
+    } else if (vm_.active_overlay() == vm::ActiveOverlay::CommandPalette) {
         vm_.palette_query() += utf8;
         vm_.update_palette_results();
     } else if (vm_.address_edit_mode()) {

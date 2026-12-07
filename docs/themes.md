@@ -1,99 +1,24 @@
-# Theme Engine & JSON Schema (`docs/themes.md`)
+# expstrap Theme Gallery & JSON Schema (`v0.0.2-alpha`)
 
-`expstrap` features a live, zero-restart JSON theme engine that styles the entire application — including tabs, navigation toolbar, breadcrumbs, sidebar tree, virtualized file list, preview pane, dialogs, and the custom two-layer context menu.
+`expstrap` ships with **14 hand-crafted built-in JSON themes** in `expstrap/data/themes/`.
+Switch themes live via `Settings -> Appearance` (`Ctrl+,`) or the Command Palette (`Ctrl+K` -> `theme:`).
 
----
+| ID | Name | Mode | Accent | Background | Mood | Doc |
+|---|---|---|---|---|---|---|
+| `amoled` | **AMOLED Pitch** | Dark | `#3B82F6` | `#000000` | amoled: zero-nit OLED subpixels off, minimal hairline geometry | [`docs/themes/amoled.md`](themes/amoled.md) |
+| `catppuccin-mocha` | **Catppuccin Mocha** | Dark | `#74C7EC` | `#1E1E2E` | catppuccin-mocha: soothing espresso surfaces with calm sapphire focus | [`docs/themes/catppuccin-mocha.md`](themes/catppuccin-mocha.md) |
+| `deep-sea` | **Deep Sea** | Dark | `#5FB3B3` | `#1A2E33` | deep-sea: instrument panels aboard a quiet research vessel at night | [`docs/themes/deep-sea.md`](themes/deep-sea.md) |
+| `ember` | **Ember** | Dark | `#D97706` | `#1C1714` | ember: a desk at dusk, lit by a single warm lamp | [`docs/themes/ember.md`](themes/ember.md) |
+| `gruvbox-dark` | **Gruvbox Dark** | Dark | `#FE8019` | `#282828` | gruvbox-dark: warm retro-groove earth tones for long midnight sessions | [`docs/themes/gruvbox-dark.md`](themes/gruvbox-dark.md) |
+| `macos-classic` | **macOS Classic** | Dark | `#0A84FF` | `#1E1E1E` | macos-classic: understated brushed graphite, 28px tab strip, and quiet Finder clarity | [`docs/themes/macos-classic.md`](themes/macos-classic.md) |
+| `nord` | **Nord** | Dark | `#88C0D0` | `#2E3440` | nord: arctic polar night slate with a single glacier-frost accent | [`docs/themes/nord.md`](themes/nord.md) |
+| `paper` | **Paper** | Light | `#B7410E` | `#FAF7F0` | paper: archival rag stock, fountain-pen ink, and a rust cloth spine | [`docs/themes/paper.md`](themes/paper.md) |
+| `solarized-dark` | **Solarized Dark** | Dark | `#268BD2` | `#002B36` | solarized-dark: precision CIELAB lightness relationships for zero eye fatigue | [`docs/themes/solarized-dark.md`](themes/solarized-dark.md) |
+| `terminal` | **Terminal** | Dark | `#00FF7F` | `#000000` | terminal: a crisp VT220 monochrome phosphor screen in a dark server room | [`docs/themes/terminal.md`](themes/terminal.md) |
+| `tokyonight` | **Tokyo Night** | Dark | `#7AA2F7` | `#1A1B26` | tokyonight: rain-washed Shibuya asphalt after midnight under quiet indigo lamps | [`docs/themes/tokyonight.md`](themes/tokyonight.md) |
+| `windows-7-aero` | **Windows 7 Aero** | Light | `#1E88E5` | `#FFFFFF` | windows-7-aero: frosted sky-blue DWM glass with crisp inner highlights | [`docs/themes/windows-7-aero.md`](themes/windows-7-aero.md) |
+| `windows-98` | **Windows 98 Classic** | Light | `#000080` | `#FFFFFF` | windows-98: chiseled Win32 3D grey steel and navy active captions | [`docs/themes/windows-98.md`](themes/windows-98.md) |
+| `windows-xp` | **Windows XP (Luna Blue)** | Light | `#0054E3` | `#FFFFFF` | windows-xp: summer 2002 Bliss hills, Tahoma pixel clarity, and tactile Luna chrome | [`docs/themes/windows-xp.md`](themes/windows-xp.md) |
 
-## Installing or Creating a Theme
-
-Drop any `.json` file into:
-
-```text
-expstrap/data/themes/<your-theme-id>.json
-```
-
-Switch themes instantly via:
-- The **Themes** toolbar button (opens the live **Theme Switcher & Editor** with an **Open Themes Folder** button)
-- **Command Palette** (`Ctrl+K` / `Ctrl+Shift+P` -> type `theme`)
-- **First-Run Quick Setup** overlay on the Home page
-
----
-
-## Built-in Shipped Themes (13)
-
-| Theme ID | Display Name | Style Highlights |
-|---|---|---|
-| `default` | Default Dark | Clean slate charcoal with crisp blue accents |
-| `amoled` | AMOLED Black | Pure `#000000` background for OLED displays |
-| `windows-xp` | Windows XP (Luna Blue) | Classic `#ECE9D8` surfaces, Luna blue accents, 3D bevels, `Tahoma` font |
-| `windows-98` | Windows 98 Classic | `#C0C0C0` silver surfaces, navy `#000080` selection, sharp 3D bevels, `0px` radii |
-| `windows-7-aero` | Windows 7 Aero | Translucent sky-blue glass accents and crisp light surfaces |
-| `macos-like` | macOS Finder Dark | Traffic-light window dots, `10px` rounded corners, `#0A84FF` accent |
-| `cyberpunk` | Cyberpunk 2099 | Deep violet `#0B0716`, neon cyan `#00F0FF` & magenta `#FF007F`, scanlines |
-| `crt-terminal` | CRT Phosphor Terminal | `#33FF66` phosphor green on black, `Consolas` monospace, CRT scanlines |
-| `paper` | Warm Paper | Editorial cream `#FAF6EE`, terracotta `#B85D3B` accent, `Georgia` serif |
-| `nord` | Nord Frost | Arctic `#2E3440` palette with `#88C0D0` frost accents |
-| `gruvbox` | Gruvbox Dark | Retro warm `#282828` dark with `#FE8019` / `#FABD2F` accents |
-| `expstrap-original-1` | Ember (expstrap Original) | Warm ember orange `#FF6B2B` accents on deep `#161517` charcoal |
-| `expstrap-original-2` | Deep Sea (expstrap Original) | Low-contrast abyssal teal `#2DD4BF` on `#0D1B22` |
-
----
-
-## Theme JSON Reference
-
-Colors accept `#RRGGBB` or `#RRGGBBAA` hex strings:
-
-```json
-{
-  "id": "expstrap-original-1",
-  "name": "Ember (expstrap Original)",
-  "author": "expstrap",
-  "isDark": true,
-  "fontFamily": "Segoe UI",
-  "monoFont": "Consolas",
-  "iconSet": "fluent",
-  "colors": {
-    "background": "#161517",
-    "surface": "#201E22",
-    "surfaceAlt": "#2A272D",
-    "sidebar": "#131214",
-    "toolbar": "#1B191D",
-    "tabActive": "#2B2629",
-    "tabInactive": "#161517",
-    "menuBg": "#211E22F8",
-    "menuHover": "#FF6B2B42",
-    "accent": "#FF6B2B",
-    "accentHover": "#FF8C54",
-    "selectionBg": "#FF6B2B3A",
-    "hoverBg": "#FF8C5418",
-    "textPrimary": "#F6F1EE",
-    "textSecondary": "#C2B5AD",
-    "textMuted": "#857973",
-    "border": "#383135",
-    "bevelLight": "#FFFFFF00",
-    "bevelShadow": "#00000000",
-    "danger": "#EB5757",
-    "success": "#44CC88"
-  },
-  "metrics": {
-    "cornerRadius": 6,
-    "menuRadius": 8,
-    "buttonRadius": 5,
-    "rowHeight": 28,
-    "sidebarWidth": 225,
-    "previewWidth": 290,
-    "padding": 8,
-    "borderWidth": 1,
-    "fontSize": 13,
-    "monoFontSize": 12
-  },
-  "effects": {
-    "classicBevels": false,
-    "scanlines": false,
-    "glassBlur": false,
-    "trafficLights": false,
-    "wallpaperOpacity": 0,
-    "wallpaperPath": ""
-  }
-}
-```
+## Creating a Custom Theme
+Copy any `.json` file inside `expstrap/data/themes/`, give it a unique `"id"` and `"name"`, and select it in `Settings -> Appearance` or the Command Palette (`Ctrl+K`).

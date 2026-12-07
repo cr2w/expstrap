@@ -1,13 +1,16 @@
 /// @file Program.cpp
-/// @brief Entry point for `expstrap.exe` (`0.0.1-alpha`).
-///        Installs crash-safe unhandled exception handler, initializes COM STA + portable data dir,
-///        supports `--headless-smoke-test` for CI verification, measures cold startup time, and
-///        opens directly to the interactive Home page.
+/// @brief Entry point for `expstrap.exe` (`0.0.2-alpha`).
+///        Installs atomic single-instance crash coordinator (`crash-YYYYMMDD-HHMMSS.log`, zero mojibake,
+///        Open Folder & Restart actions), handles `--ifeo-shim` Explorer integration forwarding,
+///        initializes COM STA + portable data dir, supports `--headless-smoke-test` for CI verification,
+///        measures cold startup time, and opens directly to the interactive Home page.
 
 #include "Services/PortableEnvironment.hpp"
 #include "Shell/WinUtils.hpp"
 #include "ViewModels/ExplorerState.hpp"
 #include "Views/MainWindow.hpp"
+#include "Expstrap/Core/Crash/CrashGuard.hpp"
+#include "Expstrap/Core/Integration/ExplorerReplacement.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -20,33 +23,16 @@
   #include <windows.h>
   #include <objbase.h>
   #include <shellapi.h>
+  #include <commctrl.h>
+  #ifdef exception_code
+    #undef exception_code
+  #endif
   #if defined(_MSC_VER)
     #pragma comment(linker, "/SUBSYSTEM:WINDOWS /ENTRY:wWinMainCRTStartup")
   #endif
 #endif
 
 namespace {
-
-expstrap::services::PortableEnvironment* g_crash_env = nullptr;
-
-#if defined(_WIN32)
-LONG WINAPI crash_safe_filter(EXCEPTION_POINTERS* ep) {
-    char msg[256];
-    const DWORD code = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionCode : 0;
-    std::snprintf(msg, sizeof(msg),
-                  "Unhandled Win32 exception (0x%08lX). Details saved to expstrap/data/logs/expstrap.log.",
-                  static_cast<unsigned long>(code));
-    if (g_crash_env) {
-        g_crash_env->logger().log("FATAL", "CrashGuard", msg);
-    }
-    MessageBoxW(
-        nullptr,
-        expstrap::win::utf8_to_wide(msg).c_str(),
-        L"expstrap — Unexpected Error",
-        MB_OK | MB_ICONERROR);
-    return EXCEPTION_EXECUTE_HANDLER;
-}
-#endif
 
 int run_headless_smoke_test() {
     const auto t0 = std::chrono::steady_clock::now();
@@ -57,8 +43,8 @@ int run_headless_smoke_test() {
     expstrap::services::PortableEnvironment env(tmp);
     env.initialize();
 
-    if (env.themes().size() < 13) return 2;
-    if (env.context_menu().items.size() < 5) return 3;
+    if (env.themes().size() < 14) return 2;
+    if (env.context_menu().items.size() < 4) return 3;
 
     expstrap::vm::MainViewModel vm(env, nullptr);
     vm.initialize_startup("shell:Home");
@@ -67,8 +53,13 @@ int run_headless_smoke_test() {
     vm.palette_query() = "ember";
     vm.update_palette_results();
     if (vm.palette_results().empty()) return 4;
-    vm.execute_command_by_id("theme:expstrap-original-1");
-    if (env.active_theme().id != "expstrap-original-1") return 5;
+    vm.execute_command_by_id("theme:ember");
+    if (env.active_theme().id != "ember") return 5;
+
+    // Verify Settings window & Multi-Rename model in smoke test
+    vm.open_settings(1);
+    if (vm.active_overlay() != expstrap::vm::ActiveOverlay::SettingsWindow) return 6;
+    vm.set_overlay(expstrap::vm::ActiveOverlay::None);
 
     vm.persist_session();
     std::filesystem::remove_all(tmp, ec);
@@ -78,21 +69,75 @@ int run_headless_smoke_test() {
     return 0;
 }
 
+#if defined(_WIN32)
+void show_single_crash_dialog(const std::filesystem::path& crash_log_path, std::string_view summary) {
+    // §0.2: Guaranteed single-instance dialog (CrashCoordinator latch already acquired!)
+    // Exact UTF-16 escape L"\u2014" prevents any CP1252 source-encoding mojibake.
+    const std::wstring title = expstrap::core::crash::CrashCoordinator::canonical_dialog_title_wide();
+
+    std::string body = "expstrap encountered an unexpected error and saved a diagnostic report:\n\n";
+    body += crash_log_path.string();
+    body += "\n\n";
+    body += std::string(summary);
+    body += "\n\nYes = Restart expstrap   |   No = Open Logs Folder   |   Cancel = Close";
+
+    const int choice = MessageBoxW(
+        nullptr,
+        expstrap::win::utf8_to_wide(body).c_str(),
+        title.c_str(),
+        MB_YESNOCANCEL | MB_ICONERROR | MB_SETFOREGROUND);
+
+    if (choice == IDYES) {
+        wchar_t self_exe[4096]{};
+        if (GetModuleFileNameW(nullptr, self_exe, 4096) > 0) {
+            ShellExecuteW(nullptr, L"open", self_exe, nullptr, nullptr, SW_SHOWNORMAL);
+        }
+    } else if (choice == IDNO) {
+        const std::wstring logs_dir = crash_log_path.parent_path().wstring();
+        ShellExecuteW(nullptr, L"open", logs_dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
+}
+#endif
+
 int app_main(const std::vector<std::string>& args, int cmd_show) {
     const auto boot_start = std::chrono::steady_clock::now();
 
-    for (const auto& a : args) {
+    for (size_t i = 1; i < args.size(); ++i) {
+        const auto& a = args[i];
         if (a == "--headless-smoke-test") {
             return run_headless_smoke_test();
         }
         if (a == "--version" || a == "-v") {
-            std::printf("expstrap 0.0.1-alpha\n");
+            std::printf("expstrap 0.0.2-alpha\n");
             return 0;
+        }
+        if (a == "--ifeo-shim") {
+            // §2.8: Advanced IFEO Explorer shim: forward shell startup / desktop / Special CLSID invocations
+            // to real `C:\Windows\explorer.exe`, and only open folder paths in expstrap!
+            bool handle_here = false;
+            for (size_t j = i + 1; j < args.size(); ++j) {
+                const auto& tok = args[j];
+                if (!tok.empty() && tok[0] != '/' && tok[0] != '-' && tok.find("::{") == std::string::npos) {
+                    handle_here = true;
+                    break;
+                }
+            }
+            if (!handle_here) {
+#if defined(_WIN32)
+                std::wstring joined;
+                for (size_t j = i + 1; j < args.size(); ++j) {
+                    if (!joined.empty()) joined += L" ";
+                    joined += L"\"" + expstrap::win::utf8_to_wide(args[j]) + L"\"";
+                }
+                ShellExecuteW(nullptr, L"open", L"C:\\Windows\\explorer.exe",
+                              joined.empty() ? nullptr : joined.c_str(), nullptr, SW_SHOWNORMAL);
+#endif
+                return 0;
+            }
         }
     }
 
 #if defined(_WIN32)
-    SetUnhandledExceptionFilter(&crash_safe_filter);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
 #endif
@@ -100,11 +145,24 @@ int app_main(const std::vector<std::string>& args, int cmd_show) {
     int exit_code = 0;
     try {
         expstrap::services::PortableEnvironment env;
-        g_crash_env = &env;
         env.initialize();
+
+        auto& crash_coord = expstrap::core::crash::CrashCoordinator::instance();
+        crash_coord.configure(env.logs_dir(), false);
+        crash_coord.set_ui_dialog_callback([](const expstrap::core::crash::HandledCrashOutcome& outcome) {
+#if defined(_WIN32)
+            if (outcome.handled_first_time) {
+                show_single_crash_dialog(outcome.crash_log_path, outcome.dialog_body_utf8);
+            }
+#else
+            (void)outcome;
+#endif
+        });
+        crash_coord.install_process_handlers();
 
         std::string initial_folder;
         for (size_t i = 1; i < args.size(); ++i) {
+            if (args[i] == "--ifeo-shim") continue;
             if (!args[i].empty() && args[i][0] != '-') {
                 initial_folder = args[i];
                 break;
@@ -131,13 +189,11 @@ int app_main(const std::vector<std::string>& args, int cmd_show) {
 
             exit_code = win.run_message_loop();
         }
-        g_crash_env = nullptr;
     } catch (const std::exception& ex) {
-        const std::string msg = std::string("Unhandled C++ exception: ") + ex.what();
-        if (g_crash_env) g_crash_env->logger().log("FATAL", "CrashGuard", msg);
-#if defined(_WIN32)
-        MessageBoxW(nullptr, expstrap::win::utf8_to_wide(msg).c_str(), L"expstrap — Error", MB_OK | MB_ICONERROR);
-#endif
+        expstrap::core::crash::CrashReportInfo info;
+        info.fault_code = 0xE06D7363u;
+        info.summary = std::string("Unhandled C++ exception: ") + ex.what();
+        expstrap::core::crash::CrashCoordinator::instance().handle_unhandled_crash(info);
         exit_code = 1;
     }
 

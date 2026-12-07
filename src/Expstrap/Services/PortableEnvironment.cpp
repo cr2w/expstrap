@@ -36,8 +36,12 @@ PortableEnvironment::PortableEnvironment(std::filesystem::path base_exe_dir)
       plugins_dir_(data_dir_ / "plugins"),
       logs_dir_(data_dir_ / "logs"),
       cache_dir_(data_dir_ / "cache"),
+      icons_dir_(data_dir_ / "icons"),
       settings_path_(data_dir_ / "settings.json"),
       context_menu_path_(data_dir_ / "contextmenu.json"),
+      keybindings_path_(data_dir_ / "keybindings.json"),
+      folder_templates_path_(data_dir_ / "folder-templates.json"),
+      sftp_profiles_path_(data_dir_ / "sftp-profiles.json"),
       session_path_(data_dir_ / "session.json"),
       logger_(logs_dir_ / "expstrap.log", 2 * 1024 * 1024, 3, true) {}
 
@@ -46,7 +50,9 @@ void PortableEnvironment::initialize() {
     std::filesystem::create_directories(themes_dir_, ec);
     std::filesystem::create_directories(plugins_dir_, ec);
     std::filesystem::create_directories(logs_dir_, ec);
-    std::filesystem::create_directories(cache_dir_, ec);
+    std::filesystem::create_directories(cache_dir_ / "thumbs", ec);
+    std::filesystem::create_directories(cache_dir_ / "archive", ec);
+    std::filesystem::create_directories(icons_dir_, ec);
 
     // Load or seed settings.json
     if (std::filesystem::exists(settings_path_, ec)) {
@@ -76,6 +82,69 @@ void PortableEnvironment::initialize() {
     } else {
         reload_context_menu();
     }
+
+    // Seed or load keybindings.json (§2.7)
+    if (!std::filesystem::exists(keybindings_path_, ec)) {
+        keybindings_ = core::KeybindingSpec::default_keybindings();
+        save_keybindings();
+    } else {
+        core::JsonValue kb_root;
+        if (core::JsonValue::parse(read_file_utf8(keybindings_path_), kb_root) && kb_root.is_array()) {
+            keybindings_.clear();
+            for (const auto& el : kb_root.as_array()) {
+                core::KeybindingSpec ks;
+                ks.command_id    = el.get_string("commandId");
+                ks.label         = el.get_string("label");
+                ks.chord         = el.get_string("chord");
+                ks.default_chord = el.get_string("defaultChord", ks.chord);
+                if (!ks.command_id.empty()) keybindings_.push_back(std::move(ks));
+            }
+        } else {
+            keybindings_ = core::KeybindingSpec::default_keybindings();
+        }
+    }
+
+    // Seed or load folder-templates.json (§3.5)
+    if (!std::filesystem::exists(folder_templates_path_, ec)) {
+        save_folder_templates();
+    } else {
+        folder_templates_.from_json_string(read_file_utf8(folder_templates_path_));
+    }
+
+    // Sync optional sftp-profiles.json (§3.3)
+    sftp_profiles_ = settings_.sftp_profiles;
+    if (std::filesystem::exists(sftp_profiles_path_, ec)) {
+        core::JsonValue sp_root;
+        if (core::JsonValue::parse(read_file_utf8(sftp_profiles_path_), sp_root) && sp_root.is_array()) {
+            sftp_profiles_.clear();
+            for (const auto& el : sp_root.as_array()) {
+                sftp_profiles_.push_back(core::remote::SftpProfile::from_json(el));
+            }
+        }
+    }
+}
+
+void PortableEnvironment::save_keybindings() {
+    core::JsonValue::Array arr;
+    for (const auto& k : keybindings_) {
+        core::JsonValue o = core::JsonValue::Object{};
+        o["commandId"]    = k.command_id;
+        o["label"]        = k.label;
+        o["chord"]        = k.chord;
+        o["defaultChord"] = k.default_chord;
+        arr.push_back(std::move(o));
+    }
+    write_file_utf8(keybindings_path_, core::JsonValue(std::move(arr)).dump(2) + "\n");
+}
+
+void PortableEnvironment::save_folder_templates() {
+    write_file_utf8(folder_templates_path_, folder_templates_.to_json_string(2) + "\n");
+}
+
+void PortableEnvironment::save_sftp_profiles() {
+    core::JsonValue::Array arr;
+    for (const auto& p : sftp_profiles_) arr.push_back(p.to_json());
+    write_file_utf8(sftp_profiles_path_, core::JsonValue(std::move(arr)).dump(2) + "\n");
 }
 
 void PortableEnvironment::save_settings() {

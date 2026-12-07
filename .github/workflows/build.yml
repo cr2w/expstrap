@@ -11,63 +11,112 @@ permissions:
   contents: write
 
 jobs:
-  test-and-build:
-    name: Build & Test (Windows x64)
+  build-matrix:
+    name: Build & Verify (Windows ${{ matrix.arch }})
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            msvc_arch: x64
+            can_execute: true
+          - arch: arm64
+            msvc_arch: x64_arm64
+            can_execute: false
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup MSVC & Ninja
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
-
-      - name: Configure CMake
-        run: |
-          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DEXPSTRAP_BUILD_TESTS=ON -DEXPSTRAP_BUILD_SAMPLES=ON
-
-      - name: Build expstrap, tests, and sample plugins
-        run: |
-          cmake --build build --config Release --parallel
-
-      - name: Run unit tests (Expstrap.Core.Tests & Expstrap.Shell.Tests)
-        run: |
-          ctest --test-dir build --output-on-failure
-
-      - name: Run headless smoke test
-        run: |
-          .\build\bin\expstrap.exe --headless-smoke-test
-
-      - name: Stage portable distribution
+      - name: Verify zero UTF-8 mojibake across repository
         shell: pwsh
         run: |
-          python scripts/package_portable.py --build-dir build --version 0.0.1-alpha --arch x64 --out-dir dist --include-src
+          pwsh scripts/verify-no-mojibake.ps1
 
-      - name: Upload portable artifact
+      - name: Setup MSVC & Ninja (${{ matrix.arch }})
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.msvc_arch }}
+
+      - name: Configure CMake (${{ matrix.arch }})
+        run: |
+          cmake -B build-${{ matrix.arch }} -G Ninja -DCMAKE_BUILD_TYPE=Release -DEXPSTRAP_BUILD_TESTS=ON -DEXPSTRAP_BUILD_SAMPLES=ON
+
+      - name: Build expstrap, expstrap-thumbsvc, tests, and sample plugins
+        run: |
+          cmake --build build-${{ matrix.arch }} --config Release --parallel
+
+      - name: Generate crash/codec fixtures & run unit + cold-start (<300 ms) smoke tests
+        if: matrix.can_execute
+        shell: pwsh
+        run: |
+          pwsh scripts/fixtures/generate-crash-fixtures.ps1
+          ctest --test-dir build-${{ matrix.arch }} --output-on-failure
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
+          & ".\build-${{ matrix.arch }}\bin\expstrap.exe" --headless-smoke-test
+          if ($LASTEXITCODE -ne 0) { throw "expstrap --headless-smoke-test failed ($LASTEXITCODE)" }
+          $sw.Stop()
+          Write-Host ("Cold smoke elapsed: {0:N2} ms" -f $sw.Elapsed.TotalMilliseconds)
+          if ($sw.Elapsed.TotalMilliseconds -ge 300.0) {
+            throw ("Cold start exceeded 300 ms gate: {0:N2} ms" -f $sw.Elapsed.TotalMilliseconds)
+          }
+          & ".\build-${{ matrix.arch }}\bin\expstrap-thumbsvc.exe" --self-test
+          if ($LASTEXITCODE -ne 0) { throw "expstrap-thumbsvc --self-test failed ($LASTEXITCODE)" }
+
+      - name: Stage portable distribution (${{ matrix.arch }})
+        shell: pwsh
+        run: |
+          $ver = if ($env:GITHUB_REF_NAME -like "v*") { $env:GITHUB_REF_NAME.TrimStart('v') } else { "0.0.2-alpha" }
+          $srcFlag = if ("${{ matrix.arch }}" -eq "x64") { "--include-src" } else { "" }
+          if ($srcFlag) {
+            python scripts/package_portable.py --build-dir build-${{ matrix.arch }} --version $ver --arch ${{ matrix.arch }} --out-dir dist --include-src
+          } else {
+            python scripts/package_portable.py --build-dir build-${{ matrix.arch }} --version $ver --arch ${{ matrix.arch }} --out-dir dist
+          }
+
+      - name: Upload portable artifact (${{ matrix.arch }})
         uses: actions/upload-artifact@v4
         with:
-          name: expstrap-0.0.1-alpha-win-x64
+          name: dist-win-${{ matrix.arch }}
           path: |
-            dist/expstrap-0.0.1-alpha-win-x64.zip
-            dist/expstrap-0.0.1-alpha-src.zip
-            dist/SHA256SUMS.txt
+            dist/*.zip
+            dist/*.sha256
+            dist/RELEASE_NOTES.md
 
-      - name: Publish or Update GitHub Release on tag
-        if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  publish-release:
+    name: Publish GitHub Release (x64 + arm64)
+    needs: build-matrix
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Download x64 & arm64 artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Consolidate SHA256SUMS & publish GitHub Release
         shell: pwsh
         run: |
           $tag = $env:GITHUB_REF_NAME
           $ver = $tag.TrimStart('v')
-          python scripts/package_portable.py --build-dir build --version $ver --arch x64 --out-dir dist --include-src
-          $exists = $false
+          New-Item -ItemType Directory -Force -Path release_out | Out-Null
+          Get-ChildItem -Path artifacts -Recurse -File | ForEach-Object {
+            Copy-Item $_.FullName -Destination (Join-Path release_out $_.Name) -Force
+          }
+          $sums = Get-ChildItem -Path release_out -Filter "*.zip.sha256" | Sort-Object Name | ForEach-Object {
+            (Get-Content $_.FullName -Raw).Trim()
+          }
+          $sumsText = ($sums -join "`n") + "`n"
+          Set-Content -Path release_out/SHA256SUMS.txt -Value $sumsText -NoNewline -Encoding utf8
+
+          $assets = Get-ChildItem -Path release_out -Include "*.zip", "*.sha256", "SHA256SUMS.txt" -Recurse | Select-Object -ExpandProperty FullName
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag "dist/expstrap-$ver-win-x64.zip" "dist/expstrap-$ver-src.zip" --clobber
-            gh release edit $tag --title "expstrap $ver" --notes-file dist/RELEASE_NOTES.md --prerelease
+            gh release upload $tag @assets --clobber
+            gh release edit $tag --title "expstrap $ver" --notes-file release_out/RELEASE_NOTES.md --prerelease
           } else {
-            gh release create $tag "dist/expstrap-$ver-win-x64.zip" "dist/expstrap-$ver-src.zip" --title "expstrap $ver" --notes-file dist/RELEASE_NOTES.md --prerelease
+            gh release create $tag @assets --title "expstrap $ver" --notes-file release_out/RELEASE_NOTES.md --prerelease
           }

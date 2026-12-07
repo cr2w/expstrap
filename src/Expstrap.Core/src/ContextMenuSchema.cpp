@@ -92,6 +92,66 @@ bool CustomMenuItem::matches(
     return false;
 }
 
+namespace {
+
+bool parse_custom_item_recursive(const JsonValue& elem, size_t idx, CustomMenuItem& item, std::string* error_out, int depth = 0) {
+    if (!elem.is_object() || depth > 8) {
+        if (error_out) *error_out = "Menu item must be a JSON object (depth <= 8)";
+        return false;
+    }
+    item.id              = elem.get_string("id", "custom_" + std::to_string(idx));
+    item.label           = elem.get_string("label");
+    item.icon            = elem.get_string("icon");
+    item.command         = elem.get_string("command");
+    item.args            = elem.get_string("args");
+    item.working_dir     = elem.get_string("workingDir");
+    item.match           = elem.get_string("match", "*");
+    item.detect_path     = elem.get_string("detectPath");
+    item.run_as_admin    = elem.get_bool("runAsAdmin", elem.get_bool("run_as_admin", false));
+    item.enabled         = elem.get_bool("enabled", true);
+    item.separator_after = elem.get_bool("separatorAfter", false);
+
+    if (elem.contains("items") && elem.get("items").is_array()) {
+        const auto& sub_arr = elem.get("items").as_array();
+        for (size_t k = 0; k < sub_arr.size(); ++k) {
+            CustomMenuItem child;
+            if (!parse_custom_item_recursive(sub_arr[k], k, child, error_out, depth + 1)) {
+                return false;
+            }
+            item.items.push_back(std::move(child));
+        }
+    }
+
+    if (item.label.empty() || (item.command.empty() && item.items.empty())) {
+        if (error_out) *error_out = "Item '" + item.id + "' requires non-empty 'label' and either 'command' or 'items' submenu";
+        return false;
+    }
+    return true;
+}
+
+JsonValue dump_custom_item_recursive(const CustomMenuItem& item) {
+    JsonValue obj = JsonValue::Object{};
+    obj["id"]             = item.id;
+    obj["label"]          = item.label;
+    obj["icon"]           = item.icon;
+    obj["command"]        = item.command;
+    obj["args"]           = item.args;
+    obj["workingDir"]     = item.working_dir;
+    obj["match"]          = item.match;
+    if (!item.detect_path.empty()) obj["detectPath"] = item.detect_path;
+    obj["runAsAdmin"]     = item.run_as_admin;
+    obj["enabled"]        = item.enabled;
+    obj["separatorAfter"] = item.separator_after;
+    if (!item.items.empty()) {
+        JsonValue::Array subs;
+        for (const auto& ch : item.items) subs.push_back(dump_custom_item_recursive(ch));
+        obj["items"] = std::move(subs);
+    }
+    return obj;
+}
+
+} // namespace
+
 bool ContextMenuConfig::from_json(const JsonValue& root, ContextMenuConfig& out, std::string* error_out) {
     if (!root.is_object()) {
         if (error_out) *error_out = "contextmenu.json root must be a JSON object";
@@ -103,30 +163,12 @@ bool ContextMenuConfig::from_json(const JsonValue& root, ContextMenuConfig& out,
     }
 
     ContextMenuConfig cfg;
-    cfg.schema_version = static_cast<int>(root.get_int64("schemaVersion", 1));
+    cfg.schema_version = static_cast<int>(root.get_int64("schemaVersion", 2));
     const auto& arr = root.get("items").as_array();
 
     for (size_t i = 0; i < arr.size(); ++i) {
-        const auto& elem = arr[i];
-        if (!elem.is_object()) {
-            if (error_out) *error_out = "Item at index " + std::to_string(i) + " must be an object";
-            return false;
-        }
         CustomMenuItem item;
-        item.id              = elem.get_string("id", "custom_" + std::to_string(i));
-        item.label           = elem.get_string("label");
-        item.icon            = elem.get_string("icon");
-        item.command         = elem.get_string("command");
-        item.args            = elem.get_string("args");
-        item.working_dir     = elem.get_string("workingDir");
-        item.match           = elem.get_string("match", "*");
-        item.detect_path     = elem.get_string("detectPath");
-        item.run_as_admin    = elem.get_bool("runAsAdmin", elem.get_bool("run_as_admin", false));
-        item.enabled         = elem.get_bool("enabled", true);
-        item.separator_after = elem.get_bool("separatorAfter", false);
-
-        if (item.label.empty() || item.command.empty()) {
-            if (error_out) *error_out = "Item at index " + std::to_string(i) + " requires non-empty 'label' and 'command'";
+        if (!parse_custom_item_recursive(arr[i], i, item, error_out, 0)) {
             return false;
         }
         cfg.items.push_back(std::move(item));
@@ -149,19 +191,7 @@ JsonValue ContextMenuConfig::to_json() const {
     root["schemaVersion"] = schema_version;
     JsonValue::Array arr;
     for (const auto& item : items) {
-        JsonValue obj = JsonValue::Object{};
-        obj["id"]             = item.id;
-        obj["label"]          = item.label;
-        obj["icon"]           = item.icon;
-        obj["command"]        = item.command;
-        obj["args"]           = item.args;
-        obj["workingDir"]     = item.working_dir;
-        obj["match"]          = item.match;
-        if (!item.detect_path.empty()) obj["detectPath"] = item.detect_path;
-        obj["runAsAdmin"]     = item.run_as_admin;
-        obj["enabled"]        = item.enabled;
-        obj["separatorAfter"] = item.separator_after;
-        arr.push_back(std::move(obj));
+        arr.push_back(dump_custom_item_recursive(item));
     }
     root["items"] = std::move(arr);
     return root;
@@ -230,7 +260,8 @@ ContextMenuConfig ContextMenuConfig::seeded_defaults() {
         "C:\\Program Files\\Notepad++\\notepad++.exe",
         false,
         true,
-        false
+        false,
+        {}
     });
 
     cfg.items.push_back({
@@ -244,7 +275,8 @@ ContextMenuConfig ContextMenuConfig::seeded_defaults() {
         "",
         false,
         true,
-        false
+        false,
+        {}
     });
 
     cfg.items.push_back({
@@ -258,36 +290,26 @@ ContextMenuConfig ContextMenuConfig::seeded_defaults() {
         "",
         false,
         true,
-        true
+        true,
+        {}
     });
 
-    cfg.items.push_back({
-        "copy_sha256",
-        "Copy SHA-256",
-        "hash",
-        "builtin:copy_sha256",
-        "{path}",
-        "{dir}",
-        "file",
-        "",
-        false,
-        true,
-        false
+    // Seed a built-in cascading submenu ("Developer & Checksums") demonstrating arbitrary-depth JSON submenus (§2.6)!
+    CustomMenuItem dev_sub;
+    dev_sub.id    = "dev_tools_submenu";
+    dev_sub.label = "Developer & Checksums";
+    dev_sub.icon  = "code";
+    dev_sub.match = "file;folder;background";
+    dev_sub.items.push_back({
+        "copy_sha256", "Copy SHA-256", "hash", "builtin:copy_sha256", "{path}", "{dir}", "file", "", false, true, false, {}
     });
-
-    cfg.items.push_back({
-        "copy_path",
-        "Copy Path",
-        "copy",
-        "builtin:copy_path",
-        "{path}",
-        "{dir}",
-        "file;folder;background",
-        "",
-        false,
-        true,
-        false
+    dev_sub.items.push_back({
+        "copy_path", "Copy Path", "copy", "builtin:copy_path", "{path}", "{dir}", "file;folder;background", "", false, true, false, {}
     });
+    dev_sub.items.push_back({
+        "open_ps_here", "Open PowerShell Here", "terminal", "powershell.exe", "-NoExit -Command \"Set-Location '{dir}'\"", "{dir}", "file;folder;background", "", false, true, false, {}
+    });
+    cfg.items.push_back(std::move(dev_sub));
 
     cfg.items.push_back({
         "open_in_explorer",
@@ -300,7 +322,8 @@ ContextMenuConfig ContextMenuConfig::seeded_defaults() {
         "",
         false,
         true,
-        false
+        false,
+        {}
     });
 
     return cfg;

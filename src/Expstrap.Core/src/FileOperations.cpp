@@ -1,4 +1,5 @@
 #include "Expstrap/Core/FileOperations.hpp"
+#include "Expstrap/Core/Crash/CrashGuard.hpp"
 #include "Expstrap/Core/PathUtils.hpp"
 
 #include <array>
@@ -331,6 +332,18 @@ FileOpResult FileOperationCoordinator::create_empty_file(std::string_view file_p
     return res;
 }
 
+void FileOperationCoordinator::push_batch_rename_undo(
+    std::string directory,
+    std::vector<std::pair<std::string, std::string>> old_to_new) {
+    if (old_to_new.empty()) return;
+    UndoRecord rec;
+    rec.kind = UndoActionKind::BatchRenamed;
+    rec.original_dir = std::move(directory);
+    rec.batch_rename_pairs = std::move(old_to_new);
+    undo_stack_.push_back(std::move(rec));
+    redo_stack_.clear();
+}
+
 FileOpResult FileOperationCoordinator::undo() {
     if (undo_stack_.empty()) {
         return {false, false, "Nothing to undo", {}};
@@ -351,6 +364,13 @@ FileOpResult FileOperationCoordinator::undo() {
         case UndoActionKind::RenamedItem:
             if (!rec.result_paths.empty()) {
                 res = backend_.rename_item(rec.result_paths.front(), rec.old_name);
+            }
+            break;
+        case UndoActionKind::BatchRenamed:
+            for (auto it = rec.batch_rename_pairs.rbegin(); it != rec.batch_rename_pairs.rend(); ++it) {
+                const auto cur = (std::filesystem::path(rec.original_dir) / it->second).string();
+                res = backend_.rename_item(cur, it->first);
+                if (!res.success) break;
             }
             break;
     }
@@ -381,6 +401,13 @@ FileOpResult FileOperationCoordinator::redo() {
             if (!rec.source_paths.empty()) {
                 res = backend_.rename_item(rec.source_paths.front(), rec.new_name);
                 if (res.success && !res.produced_paths.empty()) rec.result_paths = res.produced_paths;
+            }
+            break;
+        case UndoActionKind::BatchRenamed:
+            for (const auto& [old_n, new_n] : rec.batch_rename_pairs) {
+                const auto cur = (std::filesystem::path(rec.original_dir) / old_n).string();
+                res = backend_.rename_item(cur, new_n);
+                if (!res.success) break;
             }
             break;
         case UndoActionKind::CreatedFolder:
@@ -979,14 +1006,17 @@ void RotatingLogger::log(std::string_view level, std::string_view component, std
     entry["component"] = std::string(component);
     entry["msg"]       = std::string(message);
 
+    const std::string line = entry.dump(-1);
+    crash::CrashCoordinator::instance().record_log_line(line);
+
     std::ofstream ofs(log_path_, std::ios::app | std::ios::binary);
     if (ofs) {
-        ofs << entry.dump(-1) << "\n";
+        ofs << line << "\n";
     }
 }
 
 // ---------------------------------------------------------------------------
-// AppSettings
+// AppSettings (Schema v2 + automatic migration from v1)
 // ---------------------------------------------------------------------------
 
 bool AppSettings::from_json_string(std::string_view text, AppSettings& out, std::string* error_out) {
@@ -997,21 +1027,113 @@ bool AppSettings::from_json_string(std::string_view text, AppSettings& out, std:
         return false;
     }
     AppSettings s;
-    s.first_run_completed     = root.get_bool("firstRunCompleted", false);
-    s.theme_id                = root.get_string("themeId", "default");
-    s.default_start_folder    = root.get_string("defaultStartFolder", "shell:Home");
-    s.enable_native_shell_menu = root.get_bool("enableNativeShellMenu", true);
-    s.language                = root.get_string("language", "en-US");
-    s.restore_last_session    = root.get_bool("restoreLastSession", true);
-    s.show_hidden_files       = root.get_bool("showHiddenFiles", false);
-    s.show_system_files       = root.get_bool("showSystemFiles", false);
-    s.show_preview_pane       = root.get_bool("showPreviewPane", true);
-    s.show_sidebar            = root.get_bool("showSidebar", true);
-    s.dual_pane               = root.get_bool("dualPane", false);
-    s.always_on_top           = root.get_bool("alwaysOnTop", false);
-    s.enable_global_hotkey    = root.get_bool("enableGlobalHotkey", false);
-    s.global_hotkey           = root.get_string("globalHotkey", "Win+Shift+E");
-    s.logging_enabled         = root.get_bool("loggingEnabled", true);
+    const int ver = static_cast<int>(root.get_int64("schemaVersion", 1));
+    s.schema_version = 2; // Migrate v1 -> v2 seamlessly
+
+    // Migrate old v0.0.1 theme names (`expstrap-original-1` -> `ember`, `expstrap-original-2` -> `deep-sea`, `crt-terminal` -> `terminal`, `macos-like` -> `macos-classic`, `gruvbox` -> `gruvbox-dark`)
+    std::string tid = root.get_string("themeId", "ember");
+    if (tid == "expstrap-original-1" || (ver == 1 && tid == "default")) tid = "ember";
+    else if (tid == "expstrap-original-2") tid = "deep-sea";
+    else if (tid == "crt-terminal") tid = "terminal";
+    else if (tid == "macos-like") tid = "macos-classic";
+    else if (tid == "gruvbox") tid = "gruvbox-dark";
+    s.theme_id = tid;
+
+    s.first_run_completed             = root.get_bool("firstRunCompleted", false);
+    s.language                        = root.get_string("language", "en-US");
+    s.startup_behavior                = root.get_string("startupBehavior", "open-home");
+    s.restore_last_session            = root.get_bool("restoreLastSession", true);
+    s.single_instance                 = root.get_bool("singleInstance", false);
+    s.default_start_folder            = root.get_string("defaultStartFolder", "shell:Home");
+    s.startup_splash                  = root.get_bool("startupSplash", false);
+
+    s.density                         = root.get_string("density", "cozy");
+    s.chrome_spacing                  = root.get_string("chromeSpacing", "relaxed");
+    s.tab_width_mode                  = root.get_string("tabWidthMode", "full");
+    s.tab_position                    = root.get_string("tabPosition", "top");
+    s.sidebar_position                = root.get_string("sidebarPosition", "left");
+    s.sidebar_width_px                = static_cast<int>(root.get_int64("sidebarWidthPx", 225));
+    s.preview_position                = root.get_string("previewPosition", "right");
+    s.preview_width_px                = static_cast<int>(root.get_int64("previewWidthPx", 295));
+    s.font_override                   = root.get_string("fontOverride", "");
+    s.font_size_override              = static_cast<int>(root.get_int64("fontSizeOverride", 0));
+    s.icon_set                        = root.get_string("iconSet", "fluent");
+    s.backdrop_mode                   = root.get_string("backdropMode", "solid");
+    s.show_sidebar                    = root.get_bool("showSidebar", true);
+    s.show_status_bar                 = root.get_bool("showStatusBar", true);
+    s.show_toolbar                    = root.get_bool("showToolbar", true);
+    s.toolbar_label_mode              = root.get_string("toolbarLabelMode", "icon-text");
+    s.animations_enabled              = root.get_bool("animationsEnabled", true);
+    s.animation_speed_pct             = static_cast<int>(root.get_int64("animationSpeedPct", 100));
+    s.terminal_scanlines              = root.get_bool("terminalScanlines", false);
+    s.terminal_blinking_cursor        = root.get_bool("terminalBlinkingCursor", false);
+    s.accent_color_override           = root.get_string("accentColorOverride", "");
+
+    s.folders_first                   = root.get_bool("foldersFirst", true);
+    s.show_hidden_files               = root.get_bool("showHiddenFiles", false);
+    s.show_system_files               = root.get_bool("showSystemFiles", false);
+    s.show_file_extensions            = root.get_bool("showFileExtensions", true);
+    s.show_full_path_in_title         = root.get_bool("showFullPathInTitle", false);
+    s.single_click_to_open            = root.get_bool("singleClickToOpen", false);
+    s.backspace_goes_up               = root.get_bool("backspaceGoesUp", true);
+    s.delete_to_recycle_bin           = root.get_bool("deleteToRecycleBin", true);
+    s.ask_before_permanent_delete     = root.get_bool("askBeforePermanentDelete", true);
+    s.multi_delete_confirm_threshold  = static_cast<int>(root.get_int64("multiDeleteConfirmThreshold", 5));
+    s.tree_auto_expand                = root.get_bool("treeAutoExpand", true);
+    s.middle_click_quick_view         = root.get_bool("middleClickQuickView", true);
+    s.spacebar_quick_view             = root.get_bool("spacebarQuickView", true);
+
+    s.default_conflict_policy         = root.get_string("defaultConflictPolicy", "keep-both");
+    s.copy_on_drag_same_drive         = root.get_bool("copyOnDragSameDrive", false);
+    s.undo_history_limit              = static_cast<int>(root.get_int64("undoHistoryLimit", 50));
+    s.verify_copy_checksum            = root.get_bool("verifyCopyChecksum", false);
+    s.auto_apply_folder_templates     = root.get_bool("autoApplyFolderTemplates", true);
+
+    s.enable_native_shell_menu        = root.get_bool("enableNativeShellMenu", true);
+    s.run_shell_extensions_out_of_proc = root.get_bool("runShellExtensionsOutOfProc", true);
+    s.submenu_open_mode               = root.get_string("submenuOpenMode", "hover-and-click");
+    s.submenu_hover_delay_ms          = static_cast<int>(root.get_int64("submenuHoverDelayMs", 150));
+    s.show_shell_menu_icons           = root.get_bool("showShellMenuIcons", true);
+
+    s.show_preview_pane               = root.get_bool("showPreviewPane", true);
+    s.preview_size_limit_mb           = static_cast<int>(root.get_int64("previewSizeLimitMb", 16));
+    s.preview_images                  = root.get_bool("previewImages", true);
+    s.preview_text_and_lrc            = root.get_bool("previewTextAndLrc", true);
+    s.preview_video                   = root.get_bool("previewVideo", true);
+    s.preview_audio_waveform          = root.get_bool("previewAudioWaveform", true);
+    s.preview_pdf                     = root.get_bool("previewPdf", true);
+    s.preview_fonts                   = root.get_bool("previewFonts", true);
+    s.preview_archives                = root.get_bool("previewArchives", true);
+    s.out_of_proc_preview_service     = root.get_bool("outOfProcPreviewService", true);
+
+    s.use_windows_search_index        = root.get_bool("useWindowsSearchIndex", true);
+    s.default_search_scope            = root.get_string("defaultSearchScope", "subfolders");
+    s.default_search_filter           = root.get_string("defaultSearchFilter", "");
+    s.search_max_results              = static_cast<int>(root.get_int64("searchMaxResults", 1500));
+
+    s.thumbnail_cache_size_mb         = static_cast<int>(root.get_int64("thumbnailCacheSizeMb", 256));
+    s.thumbnail_pregeneration         = root.get_bool("thumbnailPregeneration", true);
+    s.folder_composite_thumbnails     = root.get_bool("folderCompositeThumbnails", true);
+    s.cache_location_mode             = root.get_string("cacheLocationMode", "portable");
+    s.startup_prewarm                 = root.get_bool("startupPrewarm", true);
+
+    s.plugins_enabled                 = root.get_bool("pluginsEnabled", true);
+    s.plugin_developer_mode           = root.get_bool("pluginDeveloperMode", false);
+    s.plugin_timeout_ms               = static_cast<int>(root.get_int64("pluginTimeoutMs", 15));
+
+    s.default_file_manager_per_user   = root.get_bool("defaultFileManagerPerUser", false);
+    s.intercept_win_e_hotkey          = root.get_bool("interceptWinEHotkey", false);
+    s.replace_folder_double_click     = root.get_bool("replaceFolderDoubleClick", false);
+    s.add_folder_context_verb         = root.get_bool("addFolderContextVerb", false);
+    s.background_tray_mode            = root.get_bool("backgroundTrayMode", false);
+    s.dual_pane                       = root.get_bool("dualPane", false);
+    s.always_on_top                   = root.get_bool("alwaysOnTop", false);
+    s.enable_global_hotkey            = root.get_bool("enableGlobalHotkey", false);
+    s.global_hotkey                   = root.get_string("globalHotkey", "Win+Shift+E");
+
+    s.logging_enabled                 = root.get_bool("loggingEnabled", true);
+    s.log_level                       = root.get_string("logLevel", "INFO");
+    s.customize_mode_overlay          = root.get_bool("customizeModeOverlay", false);
 
     for (const auto& v : root.get("pinnedFolders").as_array()) {
         if (v.is_string()) s.pinned_folders.push_back(v.as_string());
@@ -1019,27 +1141,121 @@ bool AppSettings::from_json_string(std::string_view text, AppSettings& out, std:
     for (const auto& v : root.get("recentFolders").as_array()) {
         if (v.is_string()) s.recent_folders.push_back(v.as_string());
     }
+    if (root.contains("toolbarButtons") && root.get("toolbarButtons").is_array()) {
+        std::vector<ToolbarButtonSpec> tbs;
+        for (const auto& tv : root.get("toolbarButtons").as_array()) {
+            if (tv.is_object()) tbs.push_back(ToolbarButtonSpec::from_json(tv));
+        }
+        if (!tbs.empty()) s.toolbar_buttons = std::move(tbs);
+    }
+    if (root.contains("sftpProfiles") && root.get("sftpProfiles").is_array()) {
+        for (const auto& sv : root.get("sftpProfiles").as_array()) {
+            if (sv.is_object()) s.sftp_profiles.push_back(remote::SftpProfile::from_json(sv));
+        }
+    }
     out = std::move(s);
     return true;
 }
 
 std::string AppSettings::to_json_string(int indent) const {
     JsonValue root = JsonValue::Object{};
-    root["firstRunCompleted"]     = first_run_completed;
-    root["themeId"]               = theme_id;
-    root["defaultStartFolder"]    = default_start_folder;
-    root["enableNativeShellMenu"] = enable_native_shell_menu;
-    root["language"]              = language;
-    root["restoreLastSession"]    = restore_last_session;
-    root["showHiddenFiles"]       = show_hidden_files;
-    root["showSystemFiles"]       = show_system_files;
-    root["showPreviewPane"]       = show_preview_pane;
-    root["showSidebar"]           = show_sidebar;
-    root["dualPane"]              = dual_pane;
-    root["alwaysOnTop"]           = always_on_top;
-    root["enableGlobalHotkey"]    = enable_global_hotkey;
-    root["globalHotkey"]          = global_hotkey;
-    root["loggingEnabled"]        = logging_enabled;
+    root["schemaVersion"]              = static_cast<int64_t>(schema_version);
+    root["firstRunCompleted"]          = first_run_completed;
+    root["language"]                   = language;
+    root["startupBehavior"]            = startup_behavior;
+    root["restoreLastSession"]         = restore_last_session;
+    root["singleInstance"]             = single_instance;
+    root["defaultStartFolder"]         = default_start_folder;
+    root["startupSplash"]              = startup_splash;
+
+    root["themeId"]                    = theme_id;
+    root["density"]                    = density;
+    root["chromeSpacing"]              = chrome_spacing;
+    root["tabWidthMode"]               = tab_width_mode;
+    root["tabPosition"]                = tab_position;
+    root["sidebarPosition"]            = sidebar_position;
+    root["sidebarWidthPx"]             = static_cast<int64_t>(sidebar_width_px);
+    root["previewPosition"]            = preview_position;
+    root["previewWidthPx"]             = static_cast<int64_t>(preview_width_px);
+    root["fontOverride"]               = font_override;
+    root["fontSizeOverride"]           = static_cast<int64_t>(font_size_override);
+    root["iconSet"]                    = icon_set;
+    root["backdropMode"]               = backdrop_mode;
+    root["showSidebar"]                = show_sidebar;
+    root["showStatusBar"]              = show_status_bar;
+    root["showToolbar"]                = show_toolbar;
+    root["toolbarLabelMode"]           = toolbar_label_mode;
+    root["animationsEnabled"]          = animations_enabled;
+    root["animationSpeedPct"]          = static_cast<int64_t>(animation_speed_pct);
+    root["terminalScanlines"]          = terminal_scanlines;
+    root["terminalBlinkingCursor"]     = terminal_blinking_cursor;
+    root["accentColorOverride"]        = accent_color_override;
+
+    root["foldersFirst"]               = folders_first;
+    root["showHiddenFiles"]            = show_hidden_files;
+    root["showSystemFiles"]            = show_system_files;
+    root["showFileExtensions"]         = show_file_extensions;
+    root["showFullPathInTitle"]        = show_full_path_in_title;
+    root["singleClickToOpen"]          = single_click_to_open;
+    root["backspaceGoesUp"]            = backspace_goes_up;
+    root["deleteToRecycleBin"]         = delete_to_recycle_bin;
+    root["askBeforePermanentDelete"]   = ask_before_permanent_delete;
+    root["multiDeleteConfirmThreshold"]= static_cast<int64_t>(multi_delete_confirm_threshold);
+    root["treeAutoExpand"]             = tree_auto_expand;
+    root["middleClickQuickView"]       = middle_click_quick_view;
+    root["spacebarQuickView"]          = spacebar_quick_view;
+
+    root["defaultConflictPolicy"]      = default_conflict_policy;
+    root["copyOnDragSameDrive"]        = copy_on_drag_same_drive;
+    root["undoHistoryLimit"]           = static_cast<int64_t>(undo_history_limit);
+    root["verifyCopyChecksum"]         = verify_copy_checksum;
+    root["autoApplyFolderTemplates"]   = auto_apply_folder_templates;
+
+    root["enableNativeShellMenu"]      = enable_native_shell_menu;
+    root["runShellExtensionsOutOfProc"]= run_shell_extensions_out_of_proc;
+    root["submenuOpenMode"]            = submenu_open_mode;
+    root["submenuHoverDelayMs"]        = static_cast<int64_t>(submenu_hover_delay_ms);
+    root["showShellMenuIcons"]         = show_shell_menu_icons;
+
+    root["showPreviewPane"]            = show_preview_pane;
+    root["previewSizeLimitMb"]         = static_cast<int64_t>(preview_size_limit_mb);
+    root["previewImages"]              = preview_images;
+    root["previewTextAndLrc"]          = preview_text_and_lrc;
+    root["previewVideo"]               = preview_video;
+    root["previewAudioWaveform"]       = preview_audio_waveform;
+    root["previewPdf"]                 = preview_pdf;
+    root["previewFonts"]               = preview_fonts;
+    root["previewArchives"]            = preview_archives;
+    root["outOfProcPreviewService"]    = out_of_proc_preview_service;
+
+    root["useWindowsSearchIndex"]      = use_windows_search_index;
+    root["defaultSearchScope"]         = default_search_scope;
+    root["defaultSearchFilter"]        = default_search_filter;
+    root["searchMaxResults"]           = static_cast<int64_t>(search_max_results);
+
+    root["thumbnailCacheSizeMb"]       = static_cast<int64_t>(thumbnail_cache_size_mb);
+    root["thumbnailPregeneration"]     = thumbnail_pregeneration;
+    root["folderCompositeThumbnails"]  = folder_composite_thumbnails;
+    root["cacheLocationMode"]          = cache_location_mode;
+    root["startupPrewarm"]             = startup_prewarm;
+
+    root["pluginsEnabled"]             = plugins_enabled;
+    root["pluginDeveloperMode"]        = plugin_developer_mode;
+    root["pluginTimeoutMs"]            = static_cast<int64_t>(plugin_timeout_ms);
+
+    root["defaultFileManagerPerUser"]  = default_file_manager_per_user;
+    root["interceptWinEHotkey"]        = intercept_win_e_hotkey;
+    root["replaceFolderDoubleClick"]   = replace_folder_double_click;
+    root["addFolderContextVerb"]       = add_folder_context_verb;
+    root["backgroundTrayMode"]         = background_tray_mode;
+    root["dualPane"]                   = dual_pane;
+    root["alwaysOnTop"]                = always_on_top;
+    root["enableGlobalHotkey"]         = enable_global_hotkey;
+    root["globalHotkey"]               = global_hotkey;
+
+    root["loggingEnabled"]             = logging_enabled;
+    root["logLevel"]                   = log_level;
+    root["customizeModeOverlay"]       = customize_mode_overlay;
 
     JsonValue::Array pinned;
     for (const auto& p : pinned_folders) pinned.emplace_back(p);
@@ -1048,6 +1264,14 @@ std::string AppSettings::to_json_string(int indent) const {
     JsonValue::Array recent;
     for (const auto& r : recent_folders) recent.emplace_back(r);
     root["recentFolders"] = std::move(recent);
+
+    JsonValue::Array tbs;
+    for (const auto& b : toolbar_buttons) tbs.push_back(b.to_json());
+    root["toolbarButtons"] = std::move(tbs);
+
+    JsonValue::Array sftps;
+    for (const auto& sp : sftp_profiles) sftps.push_back(sp.to_json());
+    root["sftpProfiles"] = std::move(sftps);
 
     return root.dump(indent);
 }

@@ -39,6 +39,7 @@ struct CustomMenuItem {
     bool run_as_admin = false;
     bool enabled      = true;
     bool separator_after = false;
+    std::vector<CustomMenuItem> items; // Arbitrarily deep nested submenus (§2.6)
 
     bool matches(const MenuTargetContext& ctx, std::function<bool(std::string_view)> binary_exists = nullptr) const;
 };

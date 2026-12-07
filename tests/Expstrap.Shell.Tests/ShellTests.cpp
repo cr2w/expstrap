@@ -157,8 +157,11 @@ void test_portable_env_plugins_and_menu_speed() {
 
     CHECK_TRUE(std::filesystem::exists(tmp / "expstrap" / "data" / "settings.json"));
     CHECK_TRUE(std::filesystem::exists(tmp / "expstrap" / "data" / "contextmenu.json"));
-    CHECK_TRUE(std::filesystem::exists(tmp / "expstrap" / "data" / "themes" / "default.json"));
-    CHECK_TRUE(std::filesystem::exists(tmp / "expstrap" / "data" / "themes" / "expstrap-original-1.json"));
+    CHECK_TRUE(std::filesystem::exists(tmp / "expstrap" / "data" / "keybindings.json"));
+    CHECK_TRUE(std::filesystem::exists(tmp / "expstrap" / "data" / "folder-templates.json"));
+    CHECK_TRUE(std::filesystem::exists(tmp / "expstrap" / "data" / "themes" / "ember.json"));
+    CHECK_TRUE(std::filesystem::exists(tmp / "expstrap" / "data" / "themes" / "deep-sea.json"));
+    CHECK_TRUE(std::filesystem::exists(tmp / "expstrap" / "data" / "themes" / "windows-xp.json"));
 
     services::PluginHost host(env);
     CHECK_TRUE(host.register_descriptor(&kFastPluginDesc));
@@ -169,7 +172,7 @@ void test_portable_env_plugins_and_menu_speed() {
     ctx.selected_paths = {(tmp / "README.md").string()};
     ctx.selected_all_files = true;
 
-    // Measure two-layer context menu assembly speed (<30 ms requirement)
+    // Measure two-layer context menu assembly speed + recursive JSON submenu conversion (<30 ms requirement)
     shell::ShellContextMenuExtractor extractor;
     const auto t0 = std::chrono::steady_clock::now();
     const auto p_items = host.query_menu_items(ctx, 15);
@@ -179,6 +182,16 @@ void test_portable_env_plugins_and_menu_speed() {
 
     CHECK_TRUE(menu_ms < 30.0);
     CHECK_TRUE(built.items.size() >= 8);
+
+    // Verify seeded "Developer & Checksums" cascading submenu has children in built UnifiedMenuItem tree (§2.6)
+    bool found_dev_submenu = false;
+    for (const auto& mi : built.items) {
+        if (mi.label == "Developer & Checksums" && mi.children.size() >= 3) {
+            found_dev_submenu = true;
+            break;
+        }
+    }
+    CHECK_TRUE(found_dev_submenu);
 
     // Verify plugin preview handler works
     core::PreviewData pv;

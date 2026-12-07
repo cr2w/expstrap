@@ -1,17 +1,19 @@
 #pragma once
 /// @file MainWindow.hpp
-/// @brief Hardware-accelerated Direct2D + DirectWrite Win32 explorer window implementing:
-///        - Tab bar (new, close, duplicate, drag-reorder, macOS traffic-light option)
-///        - Navigation toolbar + hybrid Breadcrumb / Editable Address Bar + Search box + Theme quick button
-///        - Collapsible Left Sidebar tree with drive free-space meters
-///        - Home Page with Quick Access, Drives, Pinned Favorites, Recent Folders, and non-blocking First-Run Setup Overlay
-///        - Virtualized File View (Details, List, Grid, Tiles) with box-select, inline F2 rename, dual-pane F3 split
-///        - Live Preview Pane (Image WIC bitmap, Text, Audio/Video, Folder summary, Plugin Markdown)
-///        - Custom themed two-layer Context Menu (<30 ms)
-///        - Command Palette (Ctrl+K / Ctrl+Shift+P), Context Menu GUI Editor, Theme GUI Editor, and Properties Dialog
+/// @brief Hardware-accelerated Direct2D + DirectWrite Win32 explorer window (`expstrap v0.0.2-alpha`):
+///        - Custom borderless DWM chrome (`WM_NCCALCSIZE`, `WM_NCHITTEST` + `HTMAXBUTTON` Win11 Snap Layouts,
+///          `DwmExtendFrameIntoClientArea`, rounded corners, Mica/Acrylic, XP Luna/Win98/Aero/macOS caption buttons)
+///        - Customizable Toolbar (`settings.toolbar_buttons`) + **Customize Mode** clickable zone overlay
+///        - Collapsible Sidebar (`Pinned` above real `SHGetKnownFolderPath` `Quick Access`, Drive usage rings/bars, MTP/SFTP)
+///        - Virtualized File View (Details, List, Grid, Tiles) with real BGRA icons, 2x2 folder composites, & Middle-Click Quick View
+///        - Cascading Arbitrary-Depth Context Menu (150 ms hover intent, click, Right/Left Arrow, async spinner)
+///        - Floating Movable **Quick View** Popup (Video scrub/motion, Image zoom/pan, Audio waveform, `.lrc`/Text)
+///        - Full 12-Section Searchable Settings Window (`Ctrl+,`), Multi-Rename Dialog (`Ctrl+Shift+R`), Live Theme Editor,
+///          and Tray `WH_KEYBOARD_LL` `Win+E` Interceptor
 
 #include "../ViewModels/ExplorerState.hpp"
 
+#include <chrono>
 #include <functional>
 #include <string>
 #include <vector>
@@ -20,6 +22,7 @@
   #include <windows.h>
   #include <d2d1.h>
   #include <dwrite.h>
+  #include <shellapi.h>
 #endif
 
 namespace expstrap::views {
@@ -27,6 +30,10 @@ namespace expstrap::views {
 struct HitZone {
     enum class Kind {
         None,
+        ChromeMinimize,
+        ChromeMaximize,
+        ChromeClose,
+        ChromeSystemMenu,
         TabSelect,
         TabClose,
         NewTabBtn,
@@ -35,6 +42,7 @@ struct HitZone {
         NavUp,
         NavRefresh,
         NavHome,
+        ToolbarCustomCmd,
         BreadcrumbSegment,
         AddressBarField,
         AutocompleteItem,
@@ -42,6 +50,7 @@ struct HitZone {
         ViewModeCycle,
         ThemeButton,
         DualPaneButton,
+        SettingsButton,
         SidebarGroupToggle,
         SidebarNode,
         HomeCard,
@@ -54,6 +63,22 @@ struct HitZone {
         SetupStartFolderChip,
         SetupShellToggle,
         SetupFinishBtn,
+        SettingsSectionTab,
+        SettingsSearchField,
+        SettingsToggleControl,
+        SettingsCycleControl,
+        SettingsResetControl,
+        SettingsActionBtn,
+        MultiRenameField,
+        MultiRenameToggle,
+        MultiRenameApply,
+        QuickViewDragHeader,
+        QuickViewClose,
+        QuickViewZoomIn,
+        QuickViewZoomOut,
+        QuickViewScrubBar,
+        QuickViewOpenExternal,
+        CustomizeZoneTarget,
         EditorActionBtn,
         OverlayCloseBtn
     };
@@ -63,6 +88,7 @@ struct HitZone {
     size_t index = 0;
     std::string payload;
     bool right_pane = false;
+    int menu_depth = 0;
 
     bool contains(float px, float py) const noexcept {
         return px >= x && px <= (x + w) && py >= y && py <= (y + h);
@@ -83,22 +109,33 @@ private:
 
     float mouse_x_ = -1.0f;
     float mouse_y_ = -1.0f;
+    bool window_active_ = true;
     bool search_focused_ = false;
     std::string search_input_;
 
-    // Box selection state
-    bool box_selecting_ = false;
-    float box_start_x_ = 0.0f;
-    float box_start_y_ = 0.0f;
+    // Caption button rects for Win11 `HTMAXBUTTON` Snap Layouts flyout & hover glow
+    float cap_min_x_ = 0.0f, cap_max_x_ = 0.0f, cap_close_x_ = 0.0f, cap_btn_w_ = 46.0f, cap_bar_h_ = 38.0f;
+
+    // Cascading submenu path (`open_submenu_indices_[depth]` = child index opened at `depth`) + 150 ms hover intent
+    std::vector<size_t> open_submenu_path_;
+    int pending_hover_depth_ = -1;
+    size_t pending_hover_idx_ = 0;
+    std::chrono::steady_clock::time_point hover_enter_time_{};
+
+    // Floating Quick View drag state
+    bool dragging_quick_view_ = false;
+    float qv_drag_off_x_ = 0.0f;
+    float qv_drag_off_y_ = 0.0f;
 
     // Context menu editor draft fields
     std::string draft_menu_label_ = "Open in PowerShell";
     std::string draft_menu_cmd_   = "powershell.exe";
     std::string draft_menu_args_  = "-NoExit -Command \"Set-Location '{dir}'\"";
-    int active_editor_field_      = 0;
 
 #if defined(_WIN32)
     HWND hwnd_ = nullptr;
+    NOTIFYICONDATAW tray_nid_{};
+    bool tray_icon_added_ = false;
     ID2D1Factory* d2d_factory_ = nullptr;
     IDWriteFactory* dwrite_factory_ = nullptr;
     ID2D1HwndRenderTarget* rt_ = nullptr;
@@ -111,24 +148,34 @@ private:
 
     static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     LRESULT handle_message(UINT msg, WPARAM wp, LPARAM lp);
+    LRESULT hit_test_custom_chrome(POINT screen_pt) const;
 
     bool ensure_device_resources();
     void discard_device_resources();
     void rebuild_text_formats();
     void apply_dwm_frame_theme();
+    void update_tray_and_win_e_hook();
+    void draw_bgra_bitmap(const shell::RgbaIconBitmap& bmp, const D2D1_RECT_F& dst_rect, float opacity = 1.0f);
+    void draw_vector_icon(ID2D1SolidColorBrush* br, std::string_view icon_id, float cx, float cy, float size, const core::RgbaColor& col);
 
     void render_frame();
     void render_tab_bar(float width, float y, float h);
+    void render_caption_buttons(ID2D1SolidColorBrush* br, float width, float y, float h);
     void render_nav_toolbar(float width, float y, float h);
     void render_sidebar(float x, float y, float w, float h);
     void render_home_view(float x, float y, float w, float h);
     void render_pane(vm::TabState& pane, bool is_right_pane, float x, float y, float w, float h);
     void render_preview_pane(float x, float y, float w, float h);
+    void render_quick_view_popup(float win_w, float win_h);
     void render_status_bar(float width, float y, float h);
     void render_context_menu(float win_w, float win_h);
     void render_active_overlay(float win_w, float win_h);
+    void render_settings_window(ID2D1SolidColorBrush* br, float win_w, float win_h);
+    void render_multi_rename_dialog(ID2D1SolidColorBrush* br, float win_w, float win_h);
+    void render_customize_overlay(float win_w, float win_h);
 
     void on_left_click(float px, float py, bool double_click, bool ctrl, bool shift);
+    void on_middle_click(float px, float py);
     void on_right_click(float px, float py);
     void on_key_down(WPARAM vk, bool ctrl, bool shift, bool alt);
     void on_char_input(wchar_t ch);

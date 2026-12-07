@@ -1,6 +1,6 @@
 # expstrap
 
-fast, lightweight, portable windows explorer replacement (`0.0.1-alpha`).
+fast, lightweight, portable windows explorer replacement (`0.0.2-alpha`).
 
 ![expstrap cold start](docs/screenshots/cold-start.gif)
 
@@ -8,58 +8,60 @@ fast, lightweight, portable windows explorer replacement (`0.0.1-alpha`).
 
 ## what it is
 
-`expstrap` is a native, zero-bloat file manager for windows 10 and windows 11 (`x64` / `arm64`). it opens straight to your home page in under 50 ms, renders 10,000+ file folders instantly with hardware-accelerated virtualization, shows your real windows shell context menu alongside your own custom commands in under 30 ms, and never writes to the registry or asks for admin rights.
+`expstrap` is a native, zero-bloat file manager for windows 10 and windows 11 (`x64` and `arm64`). it opens straight to your home page in under 50 ms, renders 10,000+ file folders instantly with hardware-accelerated direct2d virtualization, isolates thumbnails and third-party shell codecs inside `expstrap-thumbsvc.exe` so broken `.mp4` or `.lrc` handlers never crash your session, and stores everything portably inside `expstrap/data/` with zero mandatory registry writes.
 
-- **tabs + dual-pane** (`ctrl+t`, `ctrl+w`, `ctrl+tab`, `f3`)
-- **address bar** with breadcrumbs, editable path (`f4` / `ctrl+l`), `%env%`, `shell:`, and autocomplete
-- **real windows context menu + custom json layer** (`expstrap/data/contextmenu.json`)
-- **safe native file operations** via `ifileoperation` with progress, conflict resolution, `\\?\` long paths, zip/unzip, sha256, and undo (`ctrl+z`)
-- **instant search + live preview pane** (images, text, audio/video metadata, markdown via plugin, folder sizes)
-- **13 built-in themes** (`default`, `amoled`, `windows-xp`, `windows-98`, `windows-7-aero`, `macos-like`, `cyberpunk`, `crt-terminal`, `paper`, `nord`, `gruvbox`, `ember`, `deep sea`)
-- **plugin system + command palette** (`ctrl+k` / `ctrl+shift+p`)
+- **custom borderless window chrome** (`wm_nccalcsize` + `wm_nchittest`) with unified tab bar, aero snap, windows 11 snap layouts, per-monitor dpi v2, and optional mica/acrylic backdrop
+- **out-of-process crash isolation (`expstrap-thumbsvc.exe`)** over named pipes (3 s timeout + exponential backoff) plus shell-free `.lrc` synchronized lyric reader and single-instance `crash-*.log` diagnostics
+- **cascading multi-level submenus** (<30 ms) for both real windows shell extensions (7-zip, git, tortoisesvn, `icontextmenu3`, `extendedsubcommandskey`) and recursive `"items"` in `expstrap/data/contextmenu.json`
+- **full settings window (`ctrl+,`)** with 72+ searchable settings across 12 sections, customizable toolbar, keybinding editor with conflict detection (`keybindings.json`), and opt-in reversible explorer replacement (`hkcu` + one-click restore)
+- **batch multi-rename (`ctrl+shift+r`)** with live preview, regex capture groups (`$1`, `${name}`), `{counter:03}`, `{date:yyyy-mm-dd}`, `{parent}`, case transforms, conflict guard, and full `ctrl+z` undo
+- **virtual archive & remote browsing** — open `.zip`, `.7z`, `.tar`, `.tar.gz`, and `.rar` inline without extracting, plus `sftp://` and `mtp://` (`wpd`) device folders
+- **rich preview & quick view (`spacebar` / middle-click)** — zoomable images, `.lrc` lyrics, `.mp4`/`.mkv`/`.webm` video frame + scrubber, 48-bar audio waveform, pdf, fonts, and archives
+- **14 hand-crafted themes** (`ember`, `deep-sea`, `paper`, `terminal`, `windows-xp`, `windows-98`, `windows-7-aero`, `macos-classic`, `nord`, `gruvbox-dark`, `catppuccin-mocha`, `solarized-dark`, `tokyonight`, `amoled`)
 
 ---
 
 ## run portable
 
-1. download `expstrap-0.0.1-alpha-win-x64.zip` from [releases](https://github.com/cr2w/expstrap/releases).
+1. download `expstrap-0.0.2-alpha-win-x64.zip` or `expstrap-0.0.2-alpha-win-arm64.zip` from [releases](https://github.com/cr2w/expstrap/releases).
 2. extract anywhere (usb stick, user folder, secondary drive — no installer, no admin).
 3. double-click `expstrap.exe`.
 
-all settings, themes, custom context menu items, cache, plugins, and rotating logs stay inside `expstrap/data/` right next to `expstrap.exe`.
+all settings, themes, keybindings, folder templates, custom context menu items, cache, plugins, and rotating logs stay inside `expstrap/data/` right next to `expstrap.exe`.
 
 ---
 
 ## build from source
 
-requires cmake 3.24+, ninja, and a c++20 windows toolchain (msvc 2022+ or clang/zig targeting `x86_64-windows`).
+requires cmake 3.24+, ninja, and a c++20 windows toolchain (msvc 2022+ or clang/zig targeting `x86_64-windows` or `aarch64-windows`).
 
 ```powershell
 python scripts/build.py --release --package
+pwsh scripts/verify-no-mojibake.ps1
 ```
 
-see [`docs/decisions/0001-tech-stack.md`](docs/decisions/0001-tech-stack.md) and [`docs/perf.md`](docs/perf.md) for architecture and benchmark details.
+architecture decisions and benchmarks:
+- [`docs/decisions/0001-tech-stack.md`](docs/decisions/0001-tech-stack.md) — native c++20 + direct2d stack
+- [`docs/decisions/0002-out-of-proc-thumbnails.md`](docs/decisions/0002-out-of-proc-thumbnails.md) — `expstrap-thumbsvc.exe` named-pipe isolation
+- [`docs/decisions/0003-custom-chrome.md`](docs/decisions/0003-custom-chrome.md) — borderless win32 chrome & snap layouts
+- [`docs/decisions/0004-explorer-replacement.md`](docs/decisions/0004-explorer-replacement.md) — opt-in `hkcu` explorer replacement & rollback
+- [`docs/crash-recovery.md`](docs/crash-recovery.md) and [`docs/perf.md`](docs/perf.md)
 
 ---
 
-## themes
+## themes, context menus & plugins
 
-drop any `.json` theme file into `expstrap/data/themes/` or use the built-in theme editor (`ctrl+k` -> `theme: open theme editor`). changes apply live across tabs, sidebar, file list, dialogs, and context menus. full schema in [`docs/themes.md`](docs/themes.md).
-
----
-
-## custom context menu & plugins
-
-- **context menu:** edit `expstrap/data/contextmenu.json` or open `edit context menu...` from any right-click menu. supports `{path}`, `{paths}`, `{dir}`, `{name}`, `{ext}`, `{selection_count}`, globs, and `run_as_admin`. details in [`docs/contextmenu.md`](docs/contextmenu.md).
-- **plugins:** place `<name>/plugin.json` + `<name>.dll` into `expstrap/data/plugins/`. start from `samples/plugins/template/` and read [`docs/plugins.md`](docs/plugins.md).
+- **themes:** drop any `.json` theme into `expstrap/data/themes/` or open `settings -> appearance` (`ctrl+,`). full gallery in [`docs/themes.md`](docs/themes.md).
+- **context menu:** edit `expstrap/data/contextmenu.json` (supports arbitrary nested `"items"` submenus, `{path}`, `{paths}`, `{dir}`, `{name}`, `{ext}`, `{selection_count}`, globs, and `run_as_admin`). details in [`docs/contextmenu.md`](docs/contextmenu.md).
+- **plugins:** place `<name>/plugin.json` + `<name>.dll` into `expstrap/data/plugins/`. details in [`docs/plugins.md`](docs/plugins.md).
 
 ---
 
 ## roadmap
 
-- [x] `0.0.1-alpha` — core shell, tabs, dual-pane, `ifileoperation`, two-layer context menu, 13 themes, search, preview pane, plugins, portable release
-- [ ] `0.0.2-alpha` — batch multi-rename regex tool, archive browsing without extraction, sftp/mtp virtual folders
-- [ ] `0.1.0-beta` — optional arm64 binary in release matrix, customizable toolbar buttons, per-folder view templates
+- [x] `0.0.1-alpha` — core shell, tabs, dual-pane, `ifileoperation`, two-layer context menu, search, plugins, portable release
+- [x] `0.0.2-alpha` — `expstrap-thumbsvc.exe` crash isolation, `.lrc`/`.mp4` hardened previews, cascading submenus, custom borderless chrome, full `ctrl+,` settings, 14 hand-crafted themes, regex multi-rename, `.zip`/`.7z`/`.tar` + `sftp://`/`mtp://` virtual folders, `x64` + `arm64` portable releases
+- [ ] `0.1.0-beta` — indexed content search, cloud provider status badges, multi-tab workspace profiles
 
 ---
 

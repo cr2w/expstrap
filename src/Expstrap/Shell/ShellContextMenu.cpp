@@ -1,6 +1,8 @@
 #include "ShellContextMenu.hpp"
 #include "WinUtils.hpp"
+#include "Expstrap/Core/Crash/CrashGuard.hpp"
 #include "Expstrap/Core/PathUtils.hpp"
+#include "Expstrap/Core/PreviewDetector.hpp"
 
 #include <chrono>
 #include <cstring>
@@ -79,9 +81,24 @@ RgbaIconBitmap hbitmap_to_bgra(HBITMAP hbmp) {
 void harvest_hmenu(
     HMENU hMenu,
     UINT id_first,
+    IContextMenu2* cm2,
+    IContextMenu3* cm3,
     std::vector<UnifiedMenuItem>& dest,
     int depth = 0) {
-    if (!hMenu || depth > 3) return;
+    if (!hMenu || depth > 5) return;
+
+    // §2.6 CRITICAL FIX: Send WM_INITMENUPOPUP to IContextMenu3 / IContextMenu2 BEFORE iterating!
+    // Dynamic shell extensions (7-Zip, Git for Windows, TortoiseSVN) lazily populate their HMENU
+    // children inside HandleMenuMsg2(WM_INITMENUPOPUP, hSubMenu, pos)!
+    if (depth > 0) {
+        if (cm3) {
+            LRESULT lr = 0;
+            cm3->HandleMenuMsg2(WM_INITMENUPOPUP, reinterpret_cast<WPARAM>(hMenu), MAKELPARAM(0, FALSE), &lr);
+        } else if (cm2) {
+            cm2->HandleMenuMsg(WM_INITMENUPOPUP, reinterpret_cast<WPARAM>(hMenu), MAKELPARAM(0, FALSE));
+        }
+    }
+
     const int count = GetMenuItemCount(hMenu);
     for (int i = 0; i < count; ++i) {
         MENUITEMINFOW mii{};
@@ -126,7 +143,7 @@ void harvest_hmenu(
         }
 
         if (mii.hSubMenu) {
-            harvest_hmenu(mii.hSubMenu, id_first, item.children, depth + 1);
+            harvest_hmenu(mii.hSubMenu, id_first, cm2, cm3, item.children, depth + 1);
         }
         dest.push_back(std::move(item));
     }
@@ -332,74 +349,80 @@ BuiltContextMenu ShellContextMenuExtractor::build_menu(
     // -----------------------------------------------------------------------
     bool extracted_com_menu = false;
 #if defined(_WIN32)
-    if (include_native_shell_extensions) {
+    // §0.3 SAFETY GUARD: Never load native COM shell extensions in-process for `.lrc` or text files!
+    const bool is_text_target = !ctx.selected_paths.empty() &&
+        core::PreviewInspector::is_known_text_like_extension(core::PathUtils::extension_lower(ctx.selected_paths.front()));
+
+    if (include_native_shell_extensions && !is_text_target) {
         auto sess = std::make_unique<NativeSession>();
-        if (ctx.kind == core::MenuSelectionKind::Background && !ctx.current_dir.empty() &&
-            ctx.current_dir.rfind("shell:", 0) != 0) {
-            PIDLIST_ABSOLUTE dir_pidl = nullptr;
-            const std::wstring wdir = win::utf8_to_wide(core::PathUtils::normalize_windows_path(ctx.current_dir));
-            if (SUCCEEDED(SHParseDisplayName(wdir.c_str(), nullptr, &dir_pidl, 0, nullptr)) && dir_pidl) {
-                IShellFolder* folder = nullptr;
-                if (SUCCEEDED(SHBindToObject(nullptr, dir_pidl, nullptr, IID_PPV_ARGS(&folder))) && folder) {
-                    if (SUCCEEDED(folder->CreateViewObject(static_cast<HWND>(owner_hwnd), IID_PPV_ARGS(&sess->cm))) && sess->cm) {
-                        sess->cm->QueryInterface(IID_PPV_ARGS(&sess->cm2));
-                        sess->cm->QueryInterface(IID_PPV_ARGS(&sess->cm3));
-                        sess->hmenu = CreatePopupMenu();
-                        if (SUCCEEDED(sess->cm->QueryContextMenu(sess->hmenu, 0, sess->id_first, 0x7FFF, CMF_NORMAL | CMF_EXPLORE))) {
-                            harvest_hmenu(sess->hmenu, sess->id_first, built.items);
-                            extracted_com_menu = !built.items.empty();
+        core::crash::SafeNative::try_invoke("ShellContextMenu:QueryContextMenu", [&]() {
+            if (ctx.kind == core::MenuSelectionKind::Background && !ctx.current_dir.empty() &&
+                ctx.current_dir.rfind("shell:", 0) != 0 && ctx.current_dir.find("://") == std::string::npos) {
+                PIDLIST_ABSOLUTE dir_pidl = nullptr;
+                const std::wstring wdir = win::utf8_to_wide(core::PathUtils::normalize_windows_path(ctx.current_dir));
+                if (SUCCEEDED(SHParseDisplayName(wdir.c_str(), nullptr, &dir_pidl, 0, nullptr)) && dir_pidl) {
+                    IShellFolder* folder = nullptr;
+                    if (SUCCEEDED(SHBindToObject(nullptr, dir_pidl, nullptr, IID_PPV_ARGS(&folder))) && folder) {
+                        if (SUCCEEDED(folder->CreateViewObject(static_cast<HWND>(owner_hwnd), IID_PPV_ARGS(&sess->cm))) && sess->cm) {
+                            sess->cm->QueryInterface(IID_PPV_ARGS(&sess->cm2));
+                            sess->cm->QueryInterface(IID_PPV_ARGS(&sess->cm3));
+                            sess->hmenu = CreatePopupMenu();
+                            if (SUCCEEDED(sess->cm->QueryContextMenu(sess->hmenu, 0, sess->id_first, 0x7FFF, CMF_NORMAL | CMF_EXPLORE))) {
+                                harvest_hmenu(sess->hmenu, sess->id_first, sess->cm2, sess->cm3, built.items);
+                                extracted_com_menu = !built.items.empty();
+                            }
                         }
+                        folder->Release();
                     }
-                    folder->Release();
+                    ILFree(dir_pidl);
                 }
-                ILFree(dir_pidl);
-            }
-        } else if (!ctx.selected_paths.empty()) {
-            // Bind parent folder + child PIDL array via IShellFolder::GetUIObjectOf -> IContextMenu
-            const std::string first_norm = core::PathUtils::normalize_windows_path(ctx.selected_paths.front());
-            PIDLIST_ABSOLUTE first_pidl = nullptr;
-            const std::wstring wfirst = win::utf8_to_wide(first_norm);
-            if (SUCCEEDED(SHParseDisplayName(wfirst.c_str(), nullptr, &first_pidl, 0, nullptr)) && first_pidl) {
-                IShellFolder* parent_folder = nullptr;
-                PCUITEMID_CHILD first_child = nullptr;
-                if (SUCCEEDED(SHBindToParent(first_pidl, IID_PPV_ARGS(&parent_folder), &first_child)) && parent_folder) {
-                    std::vector<PIDLIST_ABSOLUTE> full_pidls;
-                    std::vector<PCUITEMID_CHILD> child_pidls;
-                    full_pidls.push_back(first_pidl);
-                    child_pidls.push_back(first_child);
+            } else if (!ctx.selected_paths.empty() && ctx.selected_paths.front().find("://") == std::string::npos) {
+                // Bind parent folder + child PIDL array via IShellFolder::GetUIObjectOf -> IContextMenu
+                const std::string first_norm = core::PathUtils::normalize_windows_path(ctx.selected_paths.front());
+                PIDLIST_ABSOLUTE first_pidl = nullptr;
+                const std::wstring wfirst = win::utf8_to_wide(first_norm);
+                if (SUCCEEDED(SHParseDisplayName(wfirst.c_str(), nullptr, &first_pidl, 0, nullptr)) && first_pidl) {
+                    IShellFolder* parent_folder = nullptr;
+                    PCUITEMID_CHILD first_child = nullptr;
+                    if (SUCCEEDED(SHBindToParent(first_pidl, IID_PPV_ARGS(&parent_folder), &first_child)) && parent_folder) {
+                        std::vector<PIDLIST_ABSOLUTE> full_pidls;
+                        std::vector<PCUITEMID_CHILD> child_pidls;
+                        full_pidls.push_back(first_pidl);
+                        child_pidls.push_back(first_child);
 
-                    for (size_t i = 1; i < ctx.selected_paths.size(); ++i) {
-                        PIDLIST_ABSOLUTE p = nullptr;
-                        const std::wstring wp = win::utf8_to_wide(core::PathUtils::normalize_windows_path(ctx.selected_paths[i]));
-                        if (SUCCEEDED(SHParseDisplayName(wp.c_str(), nullptr, &p, 0, nullptr)) && p) {
-                            full_pidls.push_back(p);
-                            child_pidls.push_back(ILFindLastID(p));
+                        for (size_t i = 1; i < ctx.selected_paths.size(); ++i) {
+                            PIDLIST_ABSOLUTE p = nullptr;
+                            const std::wstring wp = win::utf8_to_wide(core::PathUtils::normalize_windows_path(ctx.selected_paths[i]));
+                            if (SUCCEEDED(SHParseDisplayName(wp.c_str(), nullptr, &p, 0, nullptr)) && p) {
+                                full_pidls.push_back(p);
+                                child_pidls.push_back(ILFindLastID(p));
+                            }
                         }
-                    }
 
-                    if (SUCCEEDED(parent_folder->GetUIObjectOf(
-                            static_cast<HWND>(owner_hwnd),
-                            static_cast<UINT>(child_pidls.size()),
-                            child_pidls.data(),
-                            IID_IContextMenu,
-                            nullptr,
-                            reinterpret_cast<void**>(&sess->cm))) && sess->cm) {
-                        sess->cm->QueryInterface(IID_PPV_ARGS(&sess->cm2));
-                        sess->cm->QueryInterface(IID_PPV_ARGS(&sess->cm3));
-                        sess->hmenu = CreatePopupMenu();
-                        if (SUCCEEDED(sess->cm->QueryContextMenu(
-                                sess->hmenu, 0, sess->id_first, 0x7FFF,
-                                CMF_NORMAL | CMF_EXPLORE | CMF_CANRENAME))) {
-                            harvest_hmenu(sess->hmenu, sess->id_first, built.items);
-                            extracted_com_menu = !built.items.empty();
+                        if (SUCCEEDED(parent_folder->GetUIObjectOf(
+                                static_cast<HWND>(owner_hwnd),
+                                static_cast<UINT>(child_pidls.size()),
+                                child_pidls.data(),
+                                IID_IContextMenu,
+                                nullptr,
+                                reinterpret_cast<void**>(&sess->cm))) && sess->cm) {
+                            sess->cm->QueryInterface(IID_PPV_ARGS(&sess->cm2));
+                            sess->cm->QueryInterface(IID_PPV_ARGS(&sess->cm3));
+                            sess->hmenu = CreatePopupMenu();
+                            if (SUCCEEDED(sess->cm->QueryContextMenu(
+                                    sess->hmenu, 0, sess->id_first, 0x7FFF,
+                                    CMF_NORMAL | CMF_EXPLORE | CMF_CANRENAME))) {
+                                harvest_hmenu(sess->hmenu, sess->id_first, sess->cm2, sess->cm3, built.items);
+                                extracted_com_menu = !built.items.empty();
+                            }
                         }
+                        parent_folder->Release();
+                        for (size_t i = 1; i < full_pidls.size(); ++i) ILFree(full_pidls[i]);
                     }
-                    parent_folder->Release();
-                    for (size_t i = 1; i < full_pidls.size(); ++i) ILFree(full_pidls[i]);
+                    ILFree(first_pidl);
                 }
-                ILFree(first_pidl);
             }
-        }
+        });
 
         if (extracted_com_menu) {
             active_session_ = std::move(sess);
@@ -480,6 +503,51 @@ BuiltContextMenu ShellContextMenuExtractor::build_menu(
         return std::filesystem::exists(std::filesystem::path(expanded), ec);
     };
 
+    auto convert_custom_recursive = [&](const core::CustomMenuItem& citem, auto& self_ref, int depth) -> UnifiedMenuItem {
+        UnifiedMenuItem u;
+        u.id          = "custom:" + citem.id;
+        u.label       = citem.label;
+        u.icon_glyph  = citem.icon;
+        u.origin      = MenuEntryOrigin::CustomUserJson;
+        u.custom_spec = citem;
+        if (depth < 8) {
+            for (const auto& sub : citem.items) {
+                if (!sub.matches(ctx, bin_exists)) continue;
+                u.children.push_back(self_ref(sub, self_ref, depth + 1));
+                if (sub.separator_after) {
+                    UnifiedMenuItem sep;
+                    sep.origin = MenuEntryOrigin::Separator;
+                    u.children.push_back(std::move(sep));
+                }
+            }
+            while (!u.children.empty() && u.children.back().origin == MenuEntryOrigin::Separator) {
+                u.children.pop_back();
+            }
+        }
+        return u;
+    };
+
+    // Add "Quick View" + "Multi-Rename..." built-in actions on file/folder context menus!
+    if (ctx.kind != core::MenuSelectionKind::Background) {
+        UnifiedMenuItem qv;
+        qv.id = "std:quick_view";
+        qv.label = "Quick View";
+        qv.shortcut_hint = "Middle-Click / Space";
+        qv.icon_glyph = "eye";
+        qv.origin = MenuEntryOrigin::BuiltInStandard;
+        built.items.insert(built.items.begin() + 1, std::move(qv));
+
+        if (ctx.selected_paths.size() >= 1) {
+            UnifiedMenuItem mr;
+            mr.id = "std:multi_rename";
+            mr.label = "Multi-Rename...";
+            mr.shortcut_hint = "Ctrl+Shift+R";
+            mr.icon_glyph = "edit";
+            mr.origin = MenuEntryOrigin::BuiltInStandard;
+            built.items.push_back(std::move(mr));
+        }
+    }
+
     bool added_custom_header = false;
     for (const auto& citem : custom_cfg.items) {
         if (!citem.matches(ctx, bin_exists)) continue;
@@ -487,13 +555,7 @@ BuiltContextMenu ShellContextMenuExtractor::build_menu(
             append_sep();
             added_custom_header = true;
         }
-        UnifiedMenuItem u;
-        u.id          = "custom:" + citem.id;
-        u.label       = citem.label;
-        u.icon_glyph  = citem.icon;
-        u.origin      = MenuEntryOrigin::CustomUserJson;
-        u.custom_spec = citem;
-        built.items.push_back(std::move(u));
+        built.items.push_back(convert_custom_recursive(citem, convert_custom_recursive, 0));
         if (citem.separator_after) append_sep();
     }
 
@@ -531,15 +593,19 @@ bool ShellContextMenuExtractor::invoke_native_command(
     int screen_y) {
 #if defined(_WIN32)
     if (!active_session_ || !active_session_->cm) return false;
-    CMINVOKECOMMANDINFOEX ici{};
-    ici.cbSize   = sizeof(ici);
-    ici.fMask    = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE;
-    ici.hwnd     = static_cast<HWND>(owner_hwnd);
-    ici.lpVerb   = MAKEINTRESOURCEA(cmd_offset);
-    ici.lpVerbW  = MAKEINTRESOURCEW(cmd_offset);
-    ici.nShow    = SW_SHOWNORMAL;
-    ici.ptInvoke = POINT{screen_x, screen_y};
-    return SUCCEEDED(active_session_->cm->InvokeCommand(reinterpret_cast<LPCMINVOKECOMMANDINFO>(&ici)));
+    bool invoked = false;
+    core::crash::SafeNative::try_invoke("ShellContextMenu:InvokeCommand", [&]() {
+        CMINVOKECOMMANDINFOEX ici{};
+        ici.cbSize   = sizeof(ici);
+        ici.fMask    = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE;
+        ici.hwnd     = static_cast<HWND>(owner_hwnd);
+        ici.lpVerb   = MAKEINTRESOURCEA(cmd_offset);
+        ici.lpVerbW  = MAKEINTRESOURCEW(cmd_offset);
+        ici.nShow    = SW_SHOWNORMAL;
+        ici.ptInvoke = POINT{screen_x, screen_y};
+        invoked = SUCCEEDED(active_session_->cm->InvokeCommand(reinterpret_cast<LPCMINVOKECOMMANDINFO>(&ici)));
+    });
+    return invoked;
 #else
     (void)owner_hwnd; (void)cmd_offset; (void)screen_x; (void)screen_y;
     return false;
@@ -557,16 +623,22 @@ bool ShellContextMenuExtractor::execute_shell_command(
     const std::wstring wargs = win::utf8_to_wide(arguments);
     const std::wstring wdir  = win::utf8_to_wide(working_dir);
 
-    SHELLEXECUTEINFOW sei{};
-    sei.cbSize       = sizeof(sei);
-    sei.fMask        = SEE_MASK_NOASYNC;
-    sei.hwnd         = static_cast<HWND>(owner_hwnd);
-    sei.lpVerb       = run_as_admin ? L"runas" : L"open";
-    sei.lpFile       = wexe.c_str();
-    sei.lpParameters = wargs.empty() ? nullptr : wargs.c_str();
-    sei.lpDirectory  = wdir.empty() ? nullptr : wdir.c_str();
-    sei.nShow        = SW_SHOWNORMAL;
-    return ShellExecuteExW(&sei) != FALSE;
+    bool ok = false;
+    core::crash::SafeNative::try_invoke("ShellExecuteExW", [&]() {
+        SHELLEXECUTEINFOW sei{};
+        sei.cbSize       = sizeof(sei);
+        // §0.3 CRITICAL: Do NOT pass SEE_MASK_INVOKEIDLIST; use SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI
+        // so Windows uses verb association lookup without instantiating broken third-party IContextMenu handlers in-process!
+        sei.fMask        = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+        sei.hwnd         = static_cast<HWND>(owner_hwnd);
+        sei.lpVerb       = run_as_admin ? L"runas" : L"open";
+        sei.lpFile       = wexe.c_str();
+        sei.lpParameters = wargs.empty() ? nullptr : wargs.c_str();
+        sei.lpDirectory  = wdir.empty() ? nullptr : wdir.c_str();
+        sei.nShow        = SW_SHOWNORMAL;
+        ok = (ShellExecuteExW(&sei) != FALSE);
+    });
+    return ok;
 #else
     (void)owner_hwnd; (void)executable; (void)arguments; (void)working_dir; (void)run_as_admin;
     return false;

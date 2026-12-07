@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
 """
-Stages and packages the self-contained portable expstrap distribution:
+Stages and packages the self-contained portable expstrap distribution (v0.0.2-alpha):
 
 expstrap-<version>-win-<arch>/
 ├─ expstrap.exe
+├─ expstrap-thumbsvc.exe
 ├─ expstrap/
 │  └─ data/
 │     ├─ contextmenu.json
-│     ├─ themes/        (13 built-in JSON themes)
+│     ├─ themes/        (14 built-in hand-crafted JSON themes)
 │     ├─ plugins/       (sample-columns, sample-preview)
 │     └─ logs/
 └─ README.txt
 
 Produces:
 - dist/expstrap-<version>-win-<arch>.zip
-- dist/expstrap-<version>-src.zip (when --include-src is passed)
+- dist/expstrap-<version>-win-<arch>.zip.sha256
+- dist/expstrap-<version>-src.zip (+ .sha256 when --include-src is passed)
 - dist/SHA256SUMS.txt
 - dist/RELEASE_NOTES.md
 """
@@ -22,7 +24,6 @@ Produces:
 import argparse
 import hashlib
 import json
-import os
 import shutil
 import subprocess
 import zipfile
@@ -70,28 +71,50 @@ SEEDED_CONTEXT_MENU = {
             "separatorAfter": True,
         },
         {
-            "id": "copy_sha256",
-            "label": "Copy SHA-256",
-            "icon": "hash",
-            "command": "builtin:copy_sha256",
-            "args": "{path}",
-            "workingDir": "{dir}",
-            "match": "file",
-            "runAsAdmin": False,
-            "enabled": True,
-            "separatorAfter": False,
-        },
-        {
-            "id": "copy_path",
-            "label": "Copy Path",
-            "icon": "copy",
-            "command": "builtin:copy_path",
-            "args": "{path}",
-            "workingDir": "{dir}",
+            "id": "dev_tools",
+            "label": "Developer & Checksums",
+            "icon": "code",
             "match": "file;folder;background",
-            "runAsAdmin": False,
             "enabled": True,
             "separatorAfter": False,
+            "items": [
+                {
+                    "id": "copy_sha256",
+                    "label": "Copy SHA-256",
+                    "icon": "hash",
+                    "command": "builtin:copy_sha256",
+                    "args": "{path}",
+                    "workingDir": "{dir}",
+                    "match": "file",
+                    "runAsAdmin": False,
+                    "enabled": True,
+                    "separatorAfter": False,
+                },
+                {
+                    "id": "copy_path",
+                    "label": "Copy Full Path",
+                    "icon": "copy",
+                    "command": "builtin:copy_path",
+                    "args": "{path}",
+                    "workingDir": "{dir}",
+                    "match": "file;folder;background",
+                    "runAsAdmin": False,
+                    "enabled": True,
+                    "separatorAfter": False,
+                },
+                {
+                    "id": "multi_rename_sel",
+                    "label": "Batch Multi-Rename...",
+                    "icon": "edit",
+                    "command": "builtin:multi_rename",
+                    "args": "{paths}",
+                    "workingDir": "{dir}",
+                    "match": "file;folder",
+                    "runAsAdmin": False,
+                    "enabled": True,
+                    "separatorAfter": False,
+                },
+            ],
         },
         {
             "id": "open_in_explorer",
@@ -108,24 +131,27 @@ SEEDED_CONTEXT_MENU = {
     ],
 }
 
-PORTABLE_README_TXT = """expstrap 0.0.1-alpha (Portable Edition)
+PORTABLE_README_TXT = """expstrap 0.0.2-alpha (Portable Edition)
 =======================================
 
 Quick Start:
   1. Double-click expstrap.exe — the Home page opens immediately.
-  2. No installer, no admin privileges, and no Windows Registry writes.
-  3. All settings, themes, custom context menu commands, cache, and logs
-     live right next to the binary inside expstrap/data/.
+  2. expstrap-thumbsvc.exe runs automatically out-of-process to sandbox
+     video codecs, thumbnails, and third-party shell extensions.
+  3. No installer, no admin privileges, and zero mandatory Registry writes.
+  4. All settings, 14 JSON themes, keybindings, folder templates, custom
+     context menus, cache, and logs live inside expstrap/data/.
 
-Useful Shortcuts:
+Key Shortcuts:
+  Ctrl+,                Full Settings window (12 sections + search)
+  Ctrl+Shift+R          Batch Multi-Rename (regex + tokens + preview + Undo)
+  Spacebar              Floating Quick View (images, .lrc lyrics, .mp4, audio)
   Ctrl+T / Ctrl+W       New tab / Close tab
-  Ctrl+Tab              Cycle tabs
   F3                    Toggle Dual-Pane split view
-  F4 / Ctrl+L           Toggle editable address bar (%ENV%, shell:, autocomplete)
-  Ctrl+K / Ctrl+Shift+P Open fuzzy Command Palette
+  F4 / Ctrl+L           Editable address bar (%ENV%, shell:, zip://, sftp://)
+  Ctrl+K / Ctrl+Shift+P Fuzzy Command Palette
   F2                    Inline rename
-  Alt+Enter             Properties dialog
-  Ctrl+Z / Ctrl+Y       Undo / Redo file operations
+  Ctrl+Z / Ctrl+Y       Undo / Redo file & batch-rename operations
 
 License: MIT — https://github.com/cr2w/expstrap
 """
@@ -166,7 +192,7 @@ def find_artifact(bin_dir: Path, filename: str) -> Path:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Package portable expstrap release archive.")
     parser.add_argument("--build-dir", required=True, help="CMake build directory containing bin/expstrap.exe")
-    parser.add_argument("--version", default="0.0.1-alpha", help="Release version (e.g. 0.0.1-alpha)")
+    parser.add_argument("--version", default="0.0.2-alpha", help="Release version (e.g. 0.0.2-alpha)")
     parser.add_argument("--arch", default="x64", help="Target architecture (x64 or arm64)")
     parser.add_argument("--out-dir", default="dist", help="Output directory for zip archives")
     parser.add_argument("--include-src", action="store_true", help="Also build expstrap-<version>-src.zip")
@@ -189,15 +215,18 @@ def main() -> int:
     for d in (themes_dir, plugins_dir, logs_dir):
         d.mkdir(parents=True, exist_ok=True)
 
-    # 1. Copy expstrap.exe
-    exe_src = find_artifact(bin_dir, "expstrap.exe")
-    shutil.copy2(exe_src, stage_root / "expstrap.exe")
+    # 1. Copy expstrap.exe + expstrap-thumbsvc.exe
+    shutil.copy2(find_artifact(bin_dir, "expstrap.exe"), stage_root / "expstrap.exe")
+    shutil.copy2(find_artifact(bin_dir, "expstrap-thumbsvc.exe"), stage_root / "expstrap-thumbsvc.exe")
 
-    # 2. Seed contextmenu.json
+    # 2. Seed contextmenu.json (including nested submenu example)
     (data_dir / "contextmenu.json").write_text(json.dumps(SEEDED_CONTEXT_MENU, indent=2) + "\n", encoding="utf-8")
 
-    # 3. Copy all built-in JSON themes
-    for theme_json in sorted((repo_root / "src" / "Expstrap" / "Themes").glob("*.json")):
+    # 3. Copy all 14 built-in JSON themes
+    theme_files = sorted((repo_root / "src" / "Expstrap" / "Themes").glob("*.json"))
+    if len(theme_files) < 14:
+        raise RuntimeError(f"Expected 14 theme JSON files, found {len(theme_files)}")
+    for theme_json in theme_files:
         shutil.copy2(theme_json, themes_dir / theme_json.name)
 
     # 4. Stage sample-columns and sample-preview plugins
@@ -212,15 +241,15 @@ def main() -> int:
     # 5. Write portable README.txt
     (stage_root / "README.txt").write_text(PORTABLE_README_TXT, encoding="utf-8")
 
-    # 6. Zip portable directory
+    # 6. Zip portable directory + individual .sha256 file
     portable_zip = out_dir / f"{pkg_name}.zip"
     if portable_zip.exists():
         portable_zip.unlink()
     zip_directory(stage_root, portable_zip)
     portable_sha = sha256_file(portable_zip)
+    (out_dir / f"{pkg_name}.zip.sha256").write_text(f"{portable_sha}  {portable_zip.name}\n", encoding="utf-8")
 
     sums_lines = [f"{portable_sha}  {portable_zip.name}"]
-    src_sha = ""
     src_zip = out_dir / f"expstrap-{args.version}-src.zip"
 
     if args.include_src:
@@ -240,32 +269,44 @@ def main() -> int:
             check=True,
         )
         src_sha = sha256_file(src_zip)
+        (out_dir / f"{src_zip.name}.sha256").write_text(f"{src_sha}  {src_zip.name}\n", encoding="utf-8")
         sums_lines.append(f"{src_sha}  {src_zip.name}")
 
-    (out_dir / "SHA256SUMS.txt").write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
+    # Merge or write SHA256SUMS.txt
+    sums_path = out_dir / "SHA256SUMS.txt"
+    existing = {}
+    if sums_path.exists():
+        for line in sums_path.read_text(encoding="utf-8").splitlines():
+            parts = line.strip().split(None, 1)
+            if len(parts) == 2:
+                existing[parts[1]] = parts[0]
+    for line in sums_lines:
+        hval, fname = line.split("  ", 1)
+        existing[fname] = hval
+    merged_sums = [f"{existing[k]}  {k}" for k in sorted(existing.keys())]
+    sums_path.write_text("\n".join(merged_sums) + "\n", encoding="utf-8")
 
     notes = [
-        f"## expstrap `{args.version}` (Portable Windows {args.arch})",
+        f"## expstrap `{args.version}` (Portable Windows `x64` & `arm64`)",
         "",
-        "Fast, lightweight, zero-bloat Windows Explorer replacement. Portable-only: extract anywhere and run `expstrap.exe` — no installer, no admin rights, and no registry writes.",
+        "Fast, lightweight, zero-bloat Windows Explorer replacement. Portable-only: extract anywhere and run `expstrap.exe` — no installer, no admin rights, and zero mandatory registry writes.",
         "",
-        "### Highlights",
-        "- **Instant Cold Start:** Native C++20 + Direct2D/DirectWrite single-file `expstrap.exe` (~1.5 MB) opens directly to the Home page with a non-blocking first-run setup card.",
-        "- **Two-Layer Fast Context Menu (<30 ms):** Real Windows Shell `IContextMenu` items + user-editable `expstrap/data/contextmenu.json` + built-in GUI editor.",
-        "- **Full Explorer Parity + Power Tools:** Tabs, Dual-Pane (`F3`), hybrid Breadcrumb/Editable Address Bar (`%ENV%`, `shell:`, autocomplete), `IFileOperation` copy/move/delete/rename with undo (`Ctrl+Z`), built-in ZIP/Unzip, `BCrypt` SHA-256, Windows Search index + fallback, and live Preview Pane.",
-        "- **13 Shipped JSON Themes:** `default`, `amoled`, `windows-xp`, `windows-98`, `windows-7-aero`, `macos-like`, `cyberpunk`, `crt-terminal`, `paper`, `nord`, `gruvbox`, `expstrap-original-1` (Ember), and `expstrap-original-2` (Deep Sea).",
-        "- **Plugin System:** Includes `sample-columns` (line counts) and `sample-preview` (Markdown preview).",
+        "### Major Highlights in `0.0.2-alpha`",
+        "- **Crash Isolation (`expstrap-thumbsvc.exe`) & Zero-Crash `.lrc` / `.mp4` Previews:** Out-of-process Named-Pipe worker (`3 s` timeout + exponential backoff) sandboxes third-party codecs and shell extensions; `.lrc` lyrics are parsed directly in-memory without shell handlers; atomic single-instance `CrashCoordinator` writes `crash-YYYYMMDD-HHMMSS.log` with zero UTF-8 mojibake.",
+        "- **Custom Borderless Window Chrome & Full Settings (`Ctrl+,`):** Unified Direct2D tab + caption bar with Windows 11 Snap Layouts (`HTMAXBUTTON`), Aero Snap, Per-Monitor DPI v2, 12-section searchable Settings dialog (72+ settings), customizable toolbar, Keybinding Editor (`keybindings.json`), and opt-in 1-click reversible `HKCU` Explorer replacement.",
+        "- **Cascading Multi-Level Submenus (<30 ms):** Hover (`150 ms` + diagonal grace triangle) & keyboard cascading popups for native 7-Zip / Git / TortoiseSVN shell submenus and arbitrary-depth recursive `\"items\"` in `contextmenu.json`.",
+        "- **Batch Multi-Rename (`Ctrl+Shift+R`), Archive VFS & Remote VFS:** Live regex + named-group (`(?<name>...)` -> `${name}`) + `{counter:03}` + case-transform batch renamer with `Ctrl+Z` Undo; inline browsing of `.zip`, `.7z`, `.tar`, `.tar.gz`, `.rar` (read-only notice), `sftp://`, and `mtp://` folders.",
+        "- **14 Rebuilt Hand-Crafted Themes + Quick View (`Spacebar`):** `ember` (default), `deep-sea`, `paper`, `terminal` (scanlines OFF by default), `windows-xp`, `windows-98`, `windows-7-aero`, `macos-classic`, `nord`, `gruvbox-dark`, `catppuccin-mocha`, `solarized-dark`, `tokyonight`, and `amoled`.",
+        "- **Native `win-x64` + `win-arm64` Releases:** Portable `.zip` + `.sha256` checksums for both architectures.",
         "",
         "### SHA-256 Checksums",
         "```text",
-        *sums_lines,
+        *merged_sums,
         "```",
+        "",
     ]
-    (out_dir / "RELEASE_NOTES.md").write_text("\n".join(notes) + "\n", encoding="utf-8")
-
-    print(f"Packaged {portable_zip} ({portable_zip.stat().st_size / 1024:.1f} KB) SHA256={portable_sha}")
-    if src_sha:
-        print(f"Packaged {src_zip} ({src_zip.stat().st_size / 1024:.1f} KB) SHA256={src_sha}")
+    (out_dir / "RELEASE_NOTES.md").write_text("\n".join(notes), encoding="utf-8")
+    print(f"Packaged {portable_zip} ({portable_zip.stat().st_size:,} bytes) sha256={portable_sha}")
     return 0
 
 

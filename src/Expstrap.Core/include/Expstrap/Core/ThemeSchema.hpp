@@ -1,6 +1,13 @@
 #pragma once
 /// @file ThemeSchema.hpp
-/// @brief JSON theme definition, color parsing, validation, and built-in theme registry.
+/// @brief Hand-crafted JSON theme architecture (§2.4 & §11):
+///        - Explicit 8–12 color `palette` source of truth
+///        - Complete surface tokens: custom window chrome (gradient / 3D bevel / traffic-light / flat),
+///          sidebar, tree nodes, list rows (normal/hover/selected/focused), address bar, breadcrumbs,
+///          tabs, status bar, scrollbar, context menu (normal/hover/selected/separator/submenu arrow),
+///          tooltips, dialogs, progress, buttons, checkbox/radio, inputs, and badges
+///        - Typography pairing + typographic scale + density preset (`compact` / `cozy` / `spacious`)
+///        - Texture accent (`solid` / `paper` / `scanlines` / `subtle-noise` / `aero-glass`)
 
 #include "Expstrap/Core/Json.hpp"
 
@@ -27,59 +34,75 @@ struct RgbaColor {
 };
 
 struct ThemeColors {
-    RgbaColor background      = {22, 24, 29, 255};
-    RgbaColor surface         = {30, 33, 40, 255};
-    RgbaColor surface_alt     = {38, 42, 52, 255};
-    RgbaColor sidebar         = {25, 27, 33, 255};
-    RgbaColor toolbar         = {28, 31, 38, 255};
-    RgbaColor tab_active      = {36, 40, 50, 255};
-    RgbaColor tab_inactive    = {24, 26, 32, 255};
-    RgbaColor menu_bg         = {31, 34, 42, 248};
-    RgbaColor menu_hover      = {55, 114, 255, 64};
-    RgbaColor accent          = {76, 139, 245, 255};
-    RgbaColor accent_hover    = {104, 160, 255, 255};
-    RgbaColor selection_bg    = {76, 139, 245, 58};
-    RgbaColor hover_bg        = {255, 255, 255, 16};
-    RgbaColor text_primary    = {236, 240, 248, 255};
-    RgbaColor text_secondary  = {156, 165, 182, 255};
-    RgbaColor text_muted      = {112, 120, 136, 255};
-    RgbaColor border          = {52, 58, 70, 255};
+    RgbaColor background      = {28, 23, 20, 255};
+    RgbaColor surface         = {36, 30, 27, 255};
+    RgbaColor surface_alt     = {45, 38, 34, 255};
+    RgbaColor chrome_bg       = {24, 20, 18, 255};
+    RgbaColor chrome_bg_end   = {24, 20, 18, 255}; // != chrome_bg ONLY on faithful OS themes (e.g. Luna Blue / Win7 Aero)
+    RgbaColor chrome_text     = {242, 235, 227, 255};
+    RgbaColor sidebar         = {24, 20, 18, 255};
+    RgbaColor toolbar         = {32, 27, 24, 255};
+    RgbaColor tab_active      = {36, 30, 27, 255};
+    RgbaColor tab_inactive    = {24, 20, 18, 255};
+    RgbaColor input_bg        = {22, 18, 16, 255};
+    RgbaColor scrollbar_thumb = {90, 80, 74, 180};
+    RgbaColor tooltip_bg      = {38, 32, 28, 250};
+    RgbaColor badge_bg        = {54, 45, 40, 255};
+    RgbaColor menu_bg         = {34, 29, 26, 252};
+    RgbaColor menu_hover      = {217, 119, 6, 48};
+    RgbaColor accent          = {217, 119, 6, 255};  // Single accent reserved strictly for focus, selection & primary actions
+    RgbaColor accent_hover    = {245, 158, 11, 255};
+    RgbaColor selection_bg    = {217, 119, 6, 46};
+    RgbaColor hover_bg        = {242, 235, 227, 14};
+    RgbaColor text_primary    = {242, 235, 227, 255};
+    RgbaColor text_secondary  = {184, 173, 162, 255};
+    RgbaColor text_muted      = {128, 118, 108, 255};
+    RgbaColor border          = {56, 48, 43, 255};
     RgbaColor bevel_light     = {255, 255, 255, 0};
     RgbaColor bevel_shadow    = {0, 0, 0, 0};
-    RgbaColor danger          = {235, 87, 87, 255};
-    RgbaColor success         = {68, 204, 136, 255};
+    RgbaColor warning         = {217, 119, 6, 255};
+    RgbaColor danger          = {220, 68, 68, 255};
+    RgbaColor success         = {56, 161, 105, 255};
 };
 
 struct ThemeMetrics {
-    float corner_radius   = 6.0f;
-    float menu_radius     = 8.0f;
-    float button_radius   = 5.0f;
-    float row_height      = 28.0f;
+    float corner_radius   = 4.0f; // Restrained human radius (0–6 px, never bloated 12 px cards)
+    float menu_radius     = 4.0f;
+    float button_radius   = 3.0f;
+    float titlebar_height = 34.0f;
+    float tab_height      = 32.0f;
+    float row_height      = 27.0f;
     float sidebar_width   = 225.0f;
-    float preview_width   = 290.0f;
+    float preview_width   = 295.0f;
     float padding         = 8.0f;
-    float border_width    = 1.0f;
+    float border_width    = 1.0f; // Hairline 1 px default (`deep-sea` uses 2 px)
     float font_size       = 13.0f;
     float mono_font_size  = 12.0f;
 };
 
 struct ThemeEffects {
-    bool classic_bevels     = false;
-    bool scanlines          = false;
-    bool glass_blur         = false;
-    bool traffic_lights     = false;
+    bool classic_bevels     = false; // Windows 98 / Windows XP 3D raised/sunken bevels
+    bool title_gradient     = false; // Windows XP Luna Blue / Windows 7 Aero title bar gradient
+    bool scanlines          = false; // Terminal CRT scanlines (OFF by default per §2.4!)
+    bool glass_blur         = false; // Windows 7 Aero only
+    bool traffic_lights     = false; // macOS Classic chrome buttons
+    std::string texture     = "solid"; // "solid", "paper", "scanlines", "aero-glass"
     float wallpaper_opacity = 0.0f;
     std::string wallpaper_path;
 };
 
 struct ThemeDefinition {
-    std::string id          = "default";
-    std::string name        = "Default Dark";
-    std::string author      = "expstrap";
-    bool is_dark            = true;
-    std::string font_family = "Segoe UI";
-    std::string mono_font   = "Consolas";
-    std::string icon_set    = "fluent";
+    std::string id             = "ember";
+    std::string name           = "Ember";
+    std::string mood           = "a desk at dusk, lit by a single warm lamp";
+    std::string palette_source = "expstrap original warm charcoal & amber";
+    std::string author         = "cr2w";
+    bool is_dark               = true;
+    std::string density_preset = "cozy"; // "compact", "cozy", "spacious"
+    std::string font_family    = "Inter";
+    std::string filename_font  = "";     // Optional distinct font for filenames (e.g. Georgia serif in `paper`)
+    std::string mono_font      = "Cascadia Mono";
+    std::string icon_set       = "fluent";
 
     ThemeColors  colors;
     ThemeMetrics metrics;
@@ -90,7 +113,7 @@ struct ThemeDefinition {
     JsonValue to_json() const;
     std::string to_json_string(int indent = 2) const;
 
-    /// @summary Return all 13 built-in shipped themes.
+    /// @summary Return all 14 hand-crafted shipped themes (zero generic AI gradients).
     static std::vector<ThemeDefinition> builtin_themes();
 };
 

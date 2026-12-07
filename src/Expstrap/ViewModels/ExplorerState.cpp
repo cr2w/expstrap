@@ -17,6 +17,8 @@ MainViewModel::MainViewModel(services::PortableEnvironment& env, void* hwnd)
       coordinator_(shell_ops_),
       thumbnails_(env.cache_dir()),
       plugin_host_(env) {
+    thumbnails_.set_icons_override_dir(env.icons_dir());
+    thumbnails_.set_out_of_proc_enabled(env.settings().run_shell_extensions_out_of_proc);
     plugin_host_.set_callbacks(
         [this](std::string_view path) { navigate_to(path, true); },
         [this](std::string_view txt) { shell::Win32ShellFileOperation::clipboard_set_text(hwnd_, txt); }
@@ -187,6 +189,41 @@ void MainViewModel::load_pane_directory(TabState& pane) {
         return;
     }
 
+    // Virtual Archive FS (`zip://`, `7z://`, `tar://`, `rar://`) per §3.2!
+    if (core::archive::ArchiveVirtualFs::is_archive_uri(pane.current_path)) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto parts = core::archive::ArchiveVirtualFs::parse_archive_uri(pane.current_path);
+        std::string banner;
+        watcher_.stop();
+        if (parts.valid) {
+            pane.title = parts.inner_dir.empty()
+                ? core::PathUtils::file_name(parts.archive_path)
+                : core::PathUtils::file_name(parts.inner_dir);
+            pane.items = core::archive::ArchiveVirtualFs::list_virtual_directory(pane.current_path, &banner);
+            pane.last_enum_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            core::FileListEngine::sort_entries(pane.items, pane.sort_spec);
+            status_message_ = banner.empty()
+                ? ("Archive: " + std::to_string(pane.items.size()) + " items (read-only virtual folder)")
+                : banner;
+        }
+        return;
+    }
+
+    // Virtual Remote/Device FS (`sftp://` & `mtp://`) per §3.3!
+    if (core::remote::RemoteVirtualFs::is_remote_uri(pane.current_path)) {
+        const auto t0 = std::chrono::steady_clock::now();
+        std::string err;
+        watcher_.stop();
+        pane.title = pane.current_path;
+        pane.items = remote_vfs_.list_directory(pane.current_path, env_.sftp_profiles(), &err);
+        pane.last_enum_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        core::FileListEngine::sort_entries(pane.items, pane.sort_spec);
+        status_message_ = err.empty()
+            ? ("Remote: " + std::to_string(pane.items.size()) + " items")
+            : ("Remote error: " + err);
+        return;
+    }
+
     if (pane.current_path == "shell:RecycleBinFolder") pane.title = "Recycle Bin";
     else if (pane.current_path == "shell:MyComputerFolder") pane.title = "This PC";
     else if (pane.current_path == "shell:NetworkPlacesFolder") pane.title = "Network";
@@ -198,6 +235,12 @@ void MainViewModel::load_pane_directory(TabState& pane) {
         env_.settings().show_hidden_files,
         env_.settings().show_system_files,
         &pane.last_enum_ms);
+
+    // Apply per-folder view template or auto-detect (Pictures -> Grid, Code/General -> Details) per §3.5!
+    if (env_.settings().auto_apply_folder_templates) {
+        const auto& tpl = env_.folder_templates().resolve_for_folder(pane.current_path, pane.items);
+        pane.view_mode = tpl.view_mode;
+    }
 
     core::FileListEngine::sort_entries(pane.items, pane.sort_spec);
     env_.record_recent_folder(pane.current_path);
@@ -214,8 +257,14 @@ void MainViewModel::load_pane_directory(TabState& pane) {
 void MainViewModel::navigate_to(std::string_view raw_input, bool push_history) {
     cancel_search();
     TabState& pane = focused_pane();
-    const std::string resolved = core::PathUtils::resolve_address_input(
-        raw_input, shell::ShellEnumerator::user_profile_directory());
+    std::string resolved;
+    if (core::archive::ArchiveVirtualFs::is_archive_uri(raw_input) ||
+        core::remote::RemoteVirtualFs::is_remote_uri(raw_input)) {
+        resolved = std::string(raw_input);
+    } else {
+        resolved = core::PathUtils::resolve_address_input(
+            raw_input, shell::ShellEnumerator::user_profile_directory());
+    }
     if (resolved.empty()) return;
 
     if (push_history && resolved != pane.current_path) {
@@ -250,7 +299,26 @@ void MainViewModel::go_forward() {
 }
 
 void MainViewModel::go_up() {
-    const std::string parent = core::PathUtils::parent_path(focused_pane().current_path);
+    const std::string& cur = focused_pane().current_path;
+    if (core::archive::ArchiveVirtualFs::is_archive_uri(cur)) {
+        const auto parts = core::archive::ArchiveVirtualFs::parse_archive_uri(cur);
+        if (parts.valid) {
+            if (parts.inner_dir.empty()) {
+                navigate_to(core::PathUtils::parent_path(parts.archive_path), true);
+            } else {
+                const size_t sl = parts.inner_dir.rfind('/');
+                const std::string par_inner = (sl == std::string::npos) ? "" : parts.inner_dir.substr(0, sl);
+                navigate_to(core::archive::ArchiveVirtualFs::make_archive_uri(parts.archive_path, par_inner), true);
+            }
+        }
+        return;
+    }
+    if (core::remote::RemoteVirtualFs::is_remote_uri(cur)) {
+        const std::string parent = core::remote::RemoteVirtualFs::parent_remote_uri(cur);
+        if (!parent.empty()) navigate_to(parent, true);
+        return;
+    }
+    const std::string parent = core::PathUtils::parent_path(cur);
     if (!parent.empty()) {
         navigate_to(parent, true);
     }
@@ -310,9 +378,44 @@ void MainViewModel::activate_item(size_t index, bool in_new_tab) {
     if (item.is_directory) {
         if (in_new_tab) new_tab(item.full_path);
         else navigate_to(item.full_path, true);
-    } else {
-        shell::ShellContextMenuExtractor::execute_shell_command(
-            hwnd_, item.full_path, "", pane.current_path, false);
+        return;
+    }
+
+    // §3.2: Open archives as virtual folders on double-click/Enter when enabled!
+    if (env_.settings().preview_archives &&
+        core::archive::ArchiveVirtualFs::is_archive_file_path(item.full_path)) {
+        const std::string vuri = core::archive::ArchiveVirtualFs::make_archive_uri(item.full_path);
+        if (!vuri.empty()) {
+            if (in_new_tab) new_tab(vuri);
+            else navigate_to(vuri, true);
+            return;
+        }
+    }
+
+    // If inside a virtual archive folder, extract single file to cache and open/QuickView safely!
+    if (core::archive::ArchiveVirtualFs::is_archive_uri(item.full_path)) {
+        const auto parts = core::archive::ArchiveVirtualFs::parse_archive_uri(item.full_path);
+        std::filesystem::path extracted;
+        std::string err;
+        if (parts.valid && core::archive::ArchiveVirtualFs::extract_single_entry_to_cache(
+                std::filesystem::path(parts.archive_path), parts.inner_dir, env_.cache_dir() / "archive", extracted, &err)) {
+            open_quick_view_for_path(extracted.string());
+        } else {
+            status_message_ = "Archive extract: " + err;
+        }
+        return;
+    }
+
+    // §0.3 SAFETY RULE: Open `.lrc` in Quick View if no external player registered, and never invoke broken shell IDList handlers!
+    if (item.extension == ".lrc") {
+        open_quick_view_for_path(item.full_path);
+        return;
+    }
+
+    if (!shell::ShellContextMenuExtractor::execute_shell_command(
+            hwnd_, item.full_path, "", pane.current_path, false)) {
+        // Fallback smoothly to Quick View if Windows has no file association for this extension
+        open_quick_view_for_path(item.full_path);
     }
 }
 
@@ -605,15 +708,7 @@ void MainViewModel::update_autocomplete() {
 void MainViewModel::rebuild_sidebar() {
     sidebar_groups_.clear();
 
-    // 1. Quick Access
-    SidebarGroup qa{"quick_access", "Quick Access", false, {}};
-    for (const auto& q : quick_links_) {
-        if (q.target_path == "shell:NetworkPlacesFolder" || q.target_path == "shell:RecycleBinFolder") continue;
-        qa.nodes.push_back({q.label, q.icon, q.target_path, -1.0, ""});
-    }
-    sidebar_groups_.push_back(std::move(qa));
-
-    // 2. Pinned Folders
+    // 1. Pinned Folders ABOVE Quick Access (§2.3 explicit requirement!)
     if (!env_.settings().pinned_folders.empty()) {
         SidebarGroup pin{"pinned", "Pinned", false, {}};
         for (const auto& pf : env_.settings().pinned_folders) {
@@ -621,6 +716,14 @@ void MainViewModel::rebuild_sidebar() {
         }
         sidebar_groups_.push_back(std::move(pin));
     }
+
+    // 2. Real Known-Folder Quick Access (localized names + custom redirects + OneDrive)
+    SidebarGroup qa{"quick_access", "Quick Access", false, {}};
+    for (const auto& q : quick_links_) {
+        if (q.target_path == "shell:NetworkPlacesFolder" || q.target_path == "shell:RecycleBinFolder") continue;
+        qa.nodes.push_back({q.label, q.icon, q.target_path, -1.0, ""});
+    }
+    sidebar_groups_.push_back(std::move(qa));
 
     // 3. Drives (with free-space indicator)
     SidebarGroup drv{"drives", "Drives", false, {}};
@@ -630,6 +733,19 @@ void MainViewModel::rebuild_sidebar() {
         drv.nodes.push_back({d.label, d.is_network ? "network" : "drive", d.root_path, d.used_ratio(), sub});
     }
     sidebar_groups_.push_back(std::move(drv));
+
+    // 4. Connected MTP Devices + Saved SFTP Profiles (§3.3)
+    const auto mtp_devs = remote_vfs_.list_mtp_devices();
+    if (!mtp_devs.empty() || !env_.sftp_profiles().empty()) {
+        SidebarGroup rem{"devices_remote", "Devices & Remote", false, {}};
+        for (const auto& md : mtp_devs) {
+            rem.nodes.push_back({md.friendly_name, "drive", "mtp://" + md.device_id + "/", -1.0, md.manufacturer});
+        }
+        for (const auto& sp : env_.sftp_profiles()) {
+            rem.nodes.push_back({sp.label.empty() ? sp.host : sp.label, "network", sp.to_uri(), -1.0, sp.username + "@" + sp.host});
+        }
+        sidebar_groups_.push_back(std::move(rem));
+    }
 
     // 4. Network & System
     SidebarGroup sys{"system", "System & Network", false, {
@@ -780,7 +896,139 @@ void MainViewModel::invoke_context_menu_entry(
     else if (entry.id == "std:delete") cmd_delete_selection(false);
     else if (entry.id == "std:refresh") refresh_current();
     else if (entry.id == "std:properties") cmd_open_properties();
+    else if (entry.id == "std:quick_view") {
+        if (!last_menu_ctx_.selected_paths.empty()) {
+            open_quick_view_for_path(last_menu_ctx_.selected_paths.front());
+        }
+    } else if (entry.id == "std:multi_rename") open_multi_rename();
     else if (entry.id == "std:edit_context_menu") set_overlay(ActiveOverlay::ContextMenuEditor);
+}
+
+void MainViewModel::open_quick_view_for_index(size_t index, int anchor_x, int anchor_y) {
+    const TabState& pane = focused_pane();
+    if (index >= pane.items.size()) return;
+    std::string path = pane.items[index].full_path;
+    if (core::archive::ArchiveVirtualFs::is_archive_uri(path)) {
+        const auto parts = core::archive::ArchiveVirtualFs::parse_archive_uri(path);
+        std::filesystem::path extracted;
+        std::string err;
+        if (parts.valid && core::archive::ArchiveVirtualFs::extract_single_entry_to_cache(
+                std::filesystem::path(parts.archive_path), parts.inner_dir, env_.cache_dir() / "archive", extracted, &err)) {
+            path = extracted.string();
+        }
+    }
+    open_quick_view_for_path(path, anchor_x, anchor_y);
+}
+
+void MainViewModel::open_quick_view_for_path(std::string_view file_path, int anchor_x, int anchor_y) {
+    if (file_path.empty()) return;
+    quick_view_.target_path       = std::string(file_path);
+    quick_view_.data              = core::PreviewInspector::inspect_path(std::filesystem::path(file_path));
+    quick_view_.image_zoom        = 1.0f;
+    quick_view_.image_pan_x       = 0.0f;
+    quick_view_.image_pan_y       = 0.0f;
+    quick_view_.video_scrub_ratio = 0.0f;
+    quick_view_.video_playing     = true;
+    quick_view_.text_scroll_line  = 0;
+    if (anchor_x >= 0 && anchor_y >= 0) {
+        quick_view_.pos_x = std::max(32.0f, static_cast<float>(anchor_x) - 180.0f);
+        quick_view_.pos_y = std::max(56.0f, static_cast<float>(anchor_y) - 90.0f);
+    }
+    quick_view_.open = true;
+    status_message_ = "Quick View: " + core::PathUtils::file_name(file_path);
+}
+
+void MainViewModel::open_multi_rename() {
+    if (selected_paths().empty()) {
+        status_message_ = "Select one or more items to Multi-Rename";
+        return;
+    }
+    multi_rename_.spec = {};
+    multi_rename_.spec.replace_template = "{name}";
+    rebuild_multi_rename_plan();
+    overlay_ = ActiveOverlay::MultiRenameDialog;
+}
+
+void MainViewModel::rebuild_multi_rename_plan() {
+    std::vector<core::FileEntry> sel_entries;
+    const TabState& pane = focused_pane();
+    std::vector<size_t> idxs(pane.selected_indices.begin(), pane.selected_indices.end());
+    std::sort(idxs.begin(), idxs.end());
+    for (size_t i : idxs) {
+        if (i < pane.items.size()) sel_entries.push_back(pane.items[i]);
+    }
+    multi_rename_.regex_error.clear();
+    multi_rename_.plan = core::rename::MultiRenameEngine::compute_preview(
+        sel_entries, multi_rename_.spec, {}, &multi_rename_.regex_error);
+}
+
+void MainViewModel::apply_multi_rename() {
+    rebuild_multi_rename_plan();
+    if (!multi_rename_.regex_error.empty()) return;
+    core::rename::BatchRenameUndoEntry undo_rec;
+    const auto res = core::rename::MultiRenameEngine::execute_batch(shell_ops_, multi_rename_.plan, &undo_rec);
+    if (res.success) {
+        if (!undo_rec.old_to_new_leaf_names.empty()) {
+            coordinator_.push_batch_rename_undo(undo_rec.directory, undo_rec.old_to_new_leaf_names);
+        }
+        overlay_ = ActiveOverlay::None;
+        status_message_ = "Multi-renamed " + std::to_string(undo_rec.old_to_new_leaf_names.size()) + " item(s) (Ctrl+Z to Undo)";
+        refresh_current();
+    } else {
+        multi_rename_.regex_error = res.error_message;
+    }
+}
+
+void MainViewModel::open_settings(size_t initial_section_idx) {
+    settings_ui_.section_index = std::min<size_t>(11, initial_section_idx);
+    settings_ui_.scroll_y = 0.0f;
+    refresh_integration_status();
+    overlay_ = ActiveOverlay::SettingsWindow;
+}
+
+void MainViewModel::refresh_integration_status() {
+    const std::string exe_p = (win::executable_directory() / "expstrap.exe").string();
+    settings_ui_.integration_status = integration_mgr_.query_status(
+        exe_p,
+        env_.settings().intercept_win_e_hotkey,
+        env_.settings().background_tray_mode);
+}
+
+void MainViewModel::toggle_explorer_integration(bool enable) {
+    const std::string exe_p = (win::executable_directory() / "expstrap.exe").string();
+    std::string err;
+    if (enable) {
+        if (integration_mgr_.apply_per_user_registration(exe_p, true, true, &err)) {
+            env_.settings().default_file_manager_per_user = true;
+            env_.settings().replace_folder_double_click   = true;
+            env_.settings().add_folder_context_verb       = true;
+            settings_ui_.banner_note = "Enabled per-user folder integration (HKCU). Reversible anytime.";
+        } else {
+            settings_ui_.banner_note = "Integration error: " + err;
+        }
+    } else {
+        integration_mgr_.restore_windows_defaults(&err);
+        env_.settings().default_file_manager_per_user = false;
+        env_.settings().replace_folder_double_click   = false;
+        env_.settings().add_folder_context_verb       = false;
+        settings_ui_.banner_note = "Disabled HKCU folder handler.";
+    }
+    env_.save_settings();
+    refresh_integration_status();
+}
+
+void MainViewModel::restore_windows_explorer_defaults() {
+    std::string err;
+    integration_mgr_.restore_windows_defaults(&err);
+    env_.settings().default_file_manager_per_user = false;
+    env_.settings().replace_folder_double_click   = false;
+    env_.settings().add_folder_context_verb       = false;
+    env_.settings().intercept_win_e_hotkey        = false;
+    env_.settings().background_tray_mode          = false;
+    env_.save_settings();
+    refresh_integration_status();
+    settings_ui_.banner_note = "Restored 100% clean Windows File Explorer defaults.";
+    status_message_ = "Restored Windows File Explorer defaults";
 }
 
 std::vector<core::CommandItem> MainViewModel::collect_all_commands() const {
@@ -809,9 +1057,13 @@ std::vector<core::CommandItem> MainViewModel::collect_all_commands() const {
         {"file:sha256",           "Copy SHA-256 Checksum",            "File",       ""},
         {"file:copy_path",        "Copy Full Path",                   "File",       "Ctrl+Shift+C"},
         {"file:copy_quoted_path", "Copy Path with Quotes",            "File",       ""},
+        {"file:multi_rename",     "Multi-Rename Selected Items...",   "File",       "Ctrl+Shift+R"},
+        {"file:quick_view",       "Quick View Selected File",         "Preview",    "Space"},
         {"file:properties",       "Show Properties Dialog",           "File",       "Alt+Enter"},
+        {"settings:open",         "Open Settings Window",             "Settings",   "Ctrl+,"},
+        {"customize:toggle",      "Toggle Customize Mode Overlay",    "Customize",  "Ctrl+Shift+M"},
         {"edit:context_menu",     "Open Context Menu Editor",         "Customize",  ""},
-        {"edit:theme_editor",     "Open Theme Editor",                "Theme",      ""},
+        {"edit:theme_editor",     "Open Live Theme Editor",           "Theme",      ""},
         {"setup:first_run",       "Re-open Quick Setup Overlay",      "Settings",   ""},
     };
 
@@ -895,7 +1147,15 @@ void MainViewModel::execute_command_by_id(std::string_view cmd_id) {
     else if (cmd_id == "file:sha256") cmd_copy_sha256();
     else if (cmd_id == "file:copy_path") cmd_copy_path(false, false);
     else if (cmd_id == "file:copy_quoted_path") cmd_copy_path(true, false);
+    else if (cmd_id == "file:multi_rename") open_multi_rename();
+    else if (cmd_id == "file:quick_view") {
+        if (!focused_pane().selected_indices.empty()) {
+            open_quick_view_for_index(*focused_pane().selected_indices.begin());
+        }
+    }
     else if (cmd_id == "file:properties") cmd_open_properties();
+    else if (cmd_id == "settings:open") open_settings(0);
+    else if (cmd_id == "customize:toggle") toggle_customize_mode();
     else if (cmd_id == "edit:context_menu") set_overlay(ActiveOverlay::ContextMenuEditor);
     else if (cmd_id == "edit:theme_editor") set_overlay(ActiveOverlay::ThemeEditor);
     else if (cmd_id == "setup:first_run") set_overlay(ActiveOverlay::FirstRunSetup);

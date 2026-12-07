@@ -256,21 +256,122 @@ std::vector<DriveInfo> ShellEnumerator::list_drives() {
 }
 
 std::vector<QuickLink> ShellEnumerator::list_quick_links() {
+    std::vector<QuickLink> links;
+    links.push_back({"Home", "home", "shell:Home", false});
+
+#if defined(_WIN32)
+    // §2.3 CRITICAL FIX: Resolve REAL Known Folders via `SHGetKnownFolderPath` + `SHCreateItemFromParsingName`
+    // localized display name (`SIGDN_NORMALDISPLAY`), plus `HKCU\...\User Shell Folders` fallback so custom
+    // redirected drives (`D:\Downloads`, `E:\Videos`, OneDrive KFM) and non-English Windows work 100%!
+    struct KnownSpec {
+        GUID guid;
+        const wchar_t* reg_value;
+        const char* fallback_label;
+        const char* icon;
+    };
+    static const KnownSpec kKnownFolders[] = {
+        { {0xB4BFCC3A, 0xDB2C, 0x424C, {0xB0, 0x29, 0x7F, 0xE9, 0x9A, 0x87, 0xC6, 0x41}}, L"Desktop",                                  "Desktop",     "desktop"  },
+        { {0x374DE290, 0x123F, 0x4565, {0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B}}, L"{374DE290-123F-4565-9164-39C4925E467B}", "Downloads",   "download" },
+        { {0xFDD39AD0, 0x238F, 0x46AF, {0xAD, 0xB4, 0x6C, 0x85, 0x48, 0x03, 0x69, 0xC7}}, L"Personal",                                 "Documents",   "doc"      },
+        { {0x33E28130, 0x4E1E, 0x4676, {0x83, 0x5A, 0x98, 0x39, 0x5C, 0x3B, 0xC3, 0xBB}}, L"My Pictures",                              "Pictures",    "image"    },
+        { {0x4BD8D571, 0x6D19, 0x48D3, {0xBE, 0x97, 0x42, 0x22, 0x20, 0x08, 0x0E, 0x43}}, L"My Music",                                 "Music",       "music"    },
+        { {0x18989B1D, 0x99B5, 0x455B, {0x84, 0x1C, 0xAB, 0x7C, 0x74, 0xE4, 0xDD, 0xFC}}, L"My Video",                                 "Videos",      "video"    },
+        { {0x4C5C32FF, 0xBB9D, 0x43B0, {0xB5, 0xB4, 0x2D, 0x72, 0xE5, 0x4E, 0xAA, 0xA4}}, L"{4C5C32FF-BB9D-43B0-B5B4-2D72E54EAAA4}", "Saved Games", "folder"   },
+    };
+
+    auto read_user_shell_folder = [](const wchar_t* val_name) -> std::string {
+        HKEY hk = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders",
+                0, KEY_READ, &hk) != ERROR_SUCCESS) {
+            return {};
+        }
+        wchar_t raw[1024]{};
+        DWORD cb = sizeof(raw);
+        DWORD type = 0;
+        std::string resolved;
+        if (RegQueryValueExW(hk, val_name, nullptr, &type, reinterpret_cast<LPBYTE>(raw), &cb) == ERROR_SUCCESS) {
+            wchar_t expanded[1024]{};
+            if (ExpandEnvironmentStringsW(raw, expanded, 1024) > 0) {
+                resolved = core::PathUtils::normalize_windows_path(win::wide_to_utf8(expanded));
+            }
+        }
+        RegCloseKey(hk);
+        return resolved;
+    };
+
+    auto localized_shell_display_name = [](const std::string& folder_path, const char* fallback) -> std::string {
+        const std::wstring wp = win::utf8_to_wide(folder_path);
+        IShellItem* item = nullptr;
+        std::string out(fallback);
+        if (SUCCEEDED(SHCreateItemFromParsingName(wp.c_str(), nullptr, IID_PPV_ARGS(&item))) && item) {
+            PWSTR disp = nullptr;
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_NORMALDISPLAY, &disp)) && disp) {
+                const std::string u8 = win::wide_to_utf8(disp);
+                if (!u8.empty()) out = u8;
+                CoTaskMemFree(disp);
+            }
+            item->Release();
+        }
+        return out;
+    };
+
+    const std::string prof = user_profile_directory();
+    for (const auto& ks : kKnownFolders) {
+        std::string resolved;
+        PWSTR kf_path = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(ks.guid, KF_FLAG_DONT_VERIFY, nullptr, &kf_path)) && kf_path) {
+            resolved = core::PathUtils::normalize_windows_path(win::wide_to_utf8(kf_path));
+            CoTaskMemFree(kf_path);
+        }
+        if (resolved.empty()) {
+            resolved = read_user_shell_folder(ks.reg_value);
+        }
+        if (resolved.empty() && !prof.empty()) {
+            resolved = core::PathUtils::normalize_windows_path(prof + "\\" + ks.fallback_label);
+        }
+        if (!resolved.empty()) {
+            std::error_code ec;
+            if (std::filesystem::exists(std::filesystem::path(win::utf8_to_wide(resolved)), ec)) {
+                const std::string label = localized_shell_display_name(resolved, ks.fallback_label);
+                links.push_back({label, ks.icon, resolved, false});
+            }
+        }
+    }
+
+    // Detect OneDrive / OneDriveConsumer / OneDriveCommercial cloud folders if configured!
+    const wchar_t* kOneDriveEnvs[] = {L"OneDriveConsumer", L"OneDriveCommercial", L"OneDrive"};
+    std::string added_onedrive;
+    for (const wchar_t* env_name : kOneDriveEnvs) {
+        wchar_t buf[1024]{};
+        const DWORD n = GetEnvironmentVariableW(env_name, buf, 1024);
+        if (n > 0 && n < 1024) {
+            const std::string od = core::PathUtils::normalize_windows_path(win::wide_to_utf8(buf));
+            std::error_code ec;
+            if (!od.empty() && od != added_onedrive &&
+                std::filesystem::exists(std::filesystem::path(win::utf8_to_wide(od)), ec)) {
+                added_onedrive = od;
+                links.push_back({"OneDrive", "cloud", od, true});
+            }
+        }
+    }
+#else
     const std::string prof = user_profile_directory();
     auto sub = [&](std::string_view folder) {
         return core::PathUtils::normalize_windows_path(prof + "\\" + std::string(folder));
     };
-    return {
-        {"Home",        "home",     "shell:Home"},
-        {"Desktop",     "desktop",  sub("Desktop")},
-        {"Downloads",   "download", sub("Downloads")},
-        {"Documents",   "doc",      sub("Documents")},
-        {"Pictures",    "image",    sub("Pictures")},
-        {"Music",       "music",    sub("Music")},
-        {"Videos",      "video",    sub("Videos")},
-        {"Network",     "network",  "shell:NetworkPlacesFolder"},
-        {"Recycle Bin", "trash",    "shell:RecycleBinFolder"},
-    };
+    links.push_back({"Desktop",     "desktop",  sub("Desktop"),   false});
+    links.push_back({"Downloads",   "download", sub("Downloads"), false});
+    links.push_back({"Documents",   "doc",      sub("Documents"), false});
+    links.push_back({"Pictures",    "image",    sub("Pictures"),  false});
+    links.push_back({"Music",       "music",    sub("Music"),     false});
+    links.push_back({"Videos",      "video",    sub("Videos"),    false});
+    links.push_back({"Saved Games", "folder",   sub("Saved Games"), false});
+#endif
+
+    links.push_back({"Network",     "network", "shell:NetworkPlacesFolder", false});
+    links.push_back({"Recycle Bin", "trash",   "shell:RecycleBinFolder",    false});
+    return links;
 }
 
 std::vector<core::FileEntry> ShellEnumerator::search_directory(

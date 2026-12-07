@@ -7,6 +7,8 @@
 #include "Expstrap/Core/ContextMenuSchema.hpp"
 #include "Expstrap/Core/FileModel.hpp"
 #include "Expstrap/Core/FileOperations.hpp"
+#include "Expstrap/Core/Remote/RemoteVfs.hpp"
+#include "Expstrap/Core/SettingsCatalog.hpp"
 #include "Expstrap/Core/ThemeSchema.hpp"
 
 #include <filesystem>
@@ -37,12 +39,27 @@ public:
     const std::filesystem::path& plugins_dir() const noexcept { return plugins_dir_; }
     const std::filesystem::path& logs_dir() const noexcept { return logs_dir_; }
     const std::filesystem::path& cache_dir() const noexcept { return cache_dir_; }
+    const std::filesystem::path& icons_dir() const noexcept { return icons_dir_; }
     const std::filesystem::path& context_menu_file() const noexcept { return context_menu_path_; }
     const std::filesystem::path& settings_file() const noexcept { return settings_path_; }
+    const std::filesystem::path& keybindings_file() const noexcept { return keybindings_path_; }
+    const std::filesystem::path& folder_templates_file() const noexcept { return folder_templates_path_; }
 
     core::AppSettings& settings() noexcept { return settings_; }
     const core::AppSettings& settings() const noexcept { return settings_; }
     void save_settings();
+
+    std::vector<core::KeybindingSpec>& keybindings() noexcept { return keybindings_; }
+    const std::vector<core::KeybindingSpec>& keybindings() const noexcept { return keybindings_; }
+    void save_keybindings();
+
+    core::FolderTemplateRegistry& folder_templates() noexcept { return folder_templates_; }
+    const core::FolderTemplateRegistry& folder_templates() const noexcept { return folder_templates_; }
+    void save_folder_templates();
+
+    std::vector<core::remote::SftpProfile>& sftp_profiles() noexcept { return sftp_profiles_; }
+    const std::vector<core::remote::SftpProfile>& sftp_profiles() const noexcept { return sftp_profiles_; }
+    void save_sftp_profiles();
 
     core::ContextMenuConfig& context_menu() noexcept { return context_menu_; }
     const core::ContextMenuConfig& context_menu() const noexcept { return context_menu_; }
@@ -71,12 +88,19 @@ private:
     std::filesystem::path plugins_dir_;
     std::filesystem::path logs_dir_;
     std::filesystem::path cache_dir_;
+    std::filesystem::path icons_dir_;
     std::filesystem::path settings_path_;
     std::filesystem::path context_menu_path_;
+    std::filesystem::path keybindings_path_;
+    std::filesystem::path folder_templates_path_;
+    std::filesystem::path sftp_profiles_path_;
     std::filesystem::path session_path_;
 
     core::AppSettings settings_;
     core::ContextMenuConfig context_menu_;
+    std::vector<core::KeybindingSpec> keybindings_;
+    core::FolderTemplateRegistry folder_templates_;
+    std::vector<core::remote::SftpProfile> sftp_profiles_;
     std::vector<core::ThemeDefinition> themes_;
     core::ThemeDefinition active_theme_;
     core::RotatingLogger logger_;

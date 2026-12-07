@@ -37,6 +37,7 @@ struct QuickLink {
     std::string label;
     std::string icon;
     std::string target_path;
+    bool is_cloud = false;
 };
 
 class ShellEnumerator {

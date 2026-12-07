@@ -8,20 +8,26 @@ add_library(ExpstrapCore STATIC
     src/FileModel.cpp
     src/FileOperations.cpp
     src/PreviewDetector.cpp
+    src/SettingsCatalog.cpp
+    src/Crash/CrashGuard.cpp
+    src/Rename/MultiRename.cpp
+    src/Archive/ArchiveVfs.cpp
+    src/Remote/RemoteVfs.cpp
+    src/Integration/ExplorerReplacement.cpp
 )
+
 add_library(Expstrap::Core ALIAS ExpstrapCore)
 
-target_include_directories(ExpstrapCore
-    PUBLIC
-        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+target_include_directories(ExpstrapCore PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
 
-target_link_libraries(ExpstrapCore
-    PUBLIC
-        Expstrap::PluginAbstractions
-)
+target_link_libraries(ExpstrapCore PUBLIC Expstrap::PluginAbstractions)
 
-target_compile_features(ExpstrapCore PUBLIC cxx_std_20)
+if (WIN32)
+    target_link_libraries(ExpstrapCore PUBLIC shlwapi advapi32 shell32 ole32 psapi)
+endif()
+
 if (MSVC)
     target_compile_definitions(ExpstrapCore PUBLIC _CRT_SECURE_NO_WARNINGS)
     target_compile_options(ExpstrapCore PRIVATE /W3 /utf-8 /EHsc)

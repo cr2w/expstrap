@@ -76,7 +76,7 @@ bool ThemeDefinition::from_json(const JsonValue& root, ThemeDefinition& out, std
         if (error_out) *error_out = "Theme root must be a JSON object";
         return false;
     }
-    const std::string id = root.get_string("id");
+    const std::string id   = root.get_string("id");
     const std::string name = root.get_string("name");
     if (id.empty() || name.empty()) {
         if (error_out) *error_out = "Theme JSON requires non-empty 'id' and 'name'";
@@ -84,13 +84,17 @@ bool ThemeDefinition::from_json(const JsonValue& root, ThemeDefinition& out, std
     }
 
     ThemeDefinition t;
-    t.id          = id;
-    t.name        = name;
-    t.author      = root.get_string("author", "user");
-    t.is_dark     = root.get_bool("isDark", true);
-    t.font_family = root.get_string("fontFamily", "Segoe UI");
-    t.mono_font   = root.get_string("monoFont", "Consolas");
-    t.icon_set    = root.get_string("iconSet", "fluent");
+    t.id             = id;
+    t.name           = name;
+    t.mood           = root.get_string("mood");
+    t.palette_source = root.get_string("paletteSource");
+    t.author         = root.get_string("author", "cr2w");
+    t.is_dark        = root.get_bool("isDark", true);
+    t.density_preset = root.get_string("densityPreset", "cozy");
+    t.font_family    = root.get_string("fontFamily", "Segoe UI");
+    t.filename_font  = root.get_string("filenameFont");
+    t.mono_font      = root.get_string("monoFont", "Consolas");
+    t.icon_set       = root.get_string("iconSet", "fluent");
 
     std::string err;
     if (root.contains("colors")) {
@@ -102,10 +106,17 @@ bool ThemeDefinition::from_json(const JsonValue& root, ThemeDefinition& out, std
         if (!read_opt_color(c, "background", t.colors.background, err) ||
             !read_opt_color(c, "surface", t.colors.surface, err) ||
             !read_opt_color(c, "surfaceAlt", t.colors.surface_alt, err) ||
+            !read_opt_color(c, "chromeBg", t.colors.chrome_bg, err) ||
+            !read_opt_color(c, "chromeBgEnd", t.colors.chrome_bg_end, err) ||
+            !read_opt_color(c, "chromeText", t.colors.chrome_text, err) ||
             !read_opt_color(c, "sidebar", t.colors.sidebar, err) ||
             !read_opt_color(c, "toolbar", t.colors.toolbar, err) ||
             !read_opt_color(c, "tabActive", t.colors.tab_active, err) ||
             !read_opt_color(c, "tabInactive", t.colors.tab_inactive, err) ||
+            !read_opt_color(c, "inputBg", t.colors.input_bg, err) ||
+            !read_opt_color(c, "scrollbarThumb", t.colors.scrollbar_thumb, err) ||
+            !read_opt_color(c, "tooltipBg", t.colors.tooltip_bg, err) ||
+            !read_opt_color(c, "badgeBg", t.colors.badge_bg, err) ||
             !read_opt_color(c, "menuBg", t.colors.menu_bg, err) ||
             !read_opt_color(c, "menuHover", t.colors.menu_hover, err) ||
             !read_opt_color(c, "accent", t.colors.accent, err) ||
@@ -118,33 +129,42 @@ bool ThemeDefinition::from_json(const JsonValue& root, ThemeDefinition& out, std
             !read_opt_color(c, "border", t.colors.border, err) ||
             !read_opt_color(c, "bevelLight", t.colors.bevel_light, err) ||
             !read_opt_color(c, "bevelShadow", t.colors.bevel_shadow, err) ||
+            !read_opt_color(c, "warning", t.colors.warning, err) ||
             !read_opt_color(c, "danger", t.colors.danger, err) ||
             !read_opt_color(c, "success", t.colors.success, err)) {
             if (error_out) *error_out = std::move(err);
             return false;
         }
+        if (!c.contains("chromeBg"))    t.colors.chrome_bg = t.colors.tab_inactive;
+        if (!c.contains("chromeBgEnd")) t.colors.chrome_bg_end = t.colors.chrome_bg;
+        if (!c.contains("chromeText"))  t.colors.chrome_text = t.colors.text_primary;
+        if (!c.contains("inputBg"))     t.colors.input_bg = t.colors.background;
     }
 
     if (root.contains("metrics")) {
         const auto& m = root.get("metrics");
-        t.metrics.corner_radius  = static_cast<float>(m.get_number("cornerRadius", t.metrics.corner_radius));
-        t.metrics.menu_radius    = static_cast<float>(m.get_number("menuRadius", t.metrics.menu_radius));
-        t.metrics.button_radius  = static_cast<float>(m.get_number("buttonRadius", t.metrics.button_radius));
-        t.metrics.row_height     = static_cast<float>(m.get_number("rowHeight", t.metrics.row_height));
-        t.metrics.sidebar_width  = static_cast<float>(m.get_number("sidebarWidth", t.metrics.sidebar_width));
-        t.metrics.preview_width  = static_cast<float>(m.get_number("previewWidth", t.metrics.preview_width));
-        t.metrics.padding        = static_cast<float>(m.get_number("padding", t.metrics.padding));
-        t.metrics.border_width   = static_cast<float>(m.get_number("borderWidth", t.metrics.border_width));
-        t.metrics.font_size      = static_cast<float>(m.get_number("fontSize", t.metrics.font_size));
-        t.metrics.mono_font_size = static_cast<float>(m.get_number("monoFontSize", t.metrics.mono_font_size));
+        t.metrics.corner_radius   = static_cast<float>(m.get_number("cornerRadius", t.metrics.corner_radius));
+        t.metrics.menu_radius     = static_cast<float>(m.get_number("menuRadius", t.metrics.menu_radius));
+        t.metrics.button_radius   = static_cast<float>(m.get_number("buttonRadius", t.metrics.button_radius));
+        t.metrics.titlebar_height = static_cast<float>(m.get_number("titlebarHeight", t.metrics.titlebar_height));
+        t.metrics.tab_height      = static_cast<float>(m.get_number("tabHeight", t.metrics.tab_height));
+        t.metrics.row_height      = static_cast<float>(m.get_number("rowHeight", t.metrics.row_height));
+        t.metrics.sidebar_width   = static_cast<float>(m.get_number("sidebarWidth", t.metrics.sidebar_width));
+        t.metrics.preview_width   = static_cast<float>(m.get_number("previewWidth", t.metrics.preview_width));
+        t.metrics.padding         = static_cast<float>(m.get_number("padding", t.metrics.padding));
+        t.metrics.border_width    = static_cast<float>(m.get_number("borderWidth", t.metrics.border_width));
+        t.metrics.font_size       = static_cast<float>(m.get_number("fontSize", t.metrics.font_size));
+        t.metrics.mono_font_size  = static_cast<float>(m.get_number("monoFontSize", t.metrics.mono_font_size));
     }
 
     if (root.contains("effects")) {
         const auto& e = root.get("effects");
         t.effects.classic_bevels    = e.get_bool("classicBevels", false);
+        t.effects.title_gradient    = e.get_bool("titleGradient", false);
         t.effects.scanlines         = e.get_bool("scanlines", false);
         t.effects.glass_blur        = e.get_bool("glassBlur", false);
         t.effects.traffic_lights    = e.get_bool("trafficLights", false);
+        t.effects.texture           = e.get_string("texture", "solid");
         t.effects.wallpaper_opacity = static_cast<float>(e.get_number("wallpaperOpacity", 0.0));
         t.effects.wallpaper_path    = e.get_string("wallpaperPath", "");
     }
@@ -163,56 +183,72 @@ bool ThemeDefinition::from_json_string(std::string_view json_text, ThemeDefiniti
 
 JsonValue ThemeDefinition::to_json() const {
     JsonValue root = JsonValue::Object{};
-    root["id"]         = id;
-    root["name"]       = name;
-    root["author"]     = author;
-    root["isDark"]     = is_dark;
-    root["fontFamily"] = font_family;
-    root["monoFont"]   = mono_font;
-    root["iconSet"]    = icon_set;
+    root["id"]            = id;
+    root["name"]          = name;
+    root["mood"]          = mood;
+    root["paletteSource"] = palette_source;
+    root["author"]        = author;
+    root["isDark"]        = is_dark;
+    root["densityPreset"] = density_preset;
+    root["fontFamily"]    = font_family;
+    if (!filename_font.empty()) root["filenameFont"] = filename_font;
+    root["monoFont"]      = mono_font;
+    root["iconSet"]       = icon_set;
 
     JsonValue c = JsonValue::Object{};
-    c["background"]    = colors.background.to_hex();
-    c["surface"]       = colors.surface.to_hex();
-    c["surfaceAlt"]    = colors.surface_alt.to_hex();
-    c["sidebar"]       = colors.sidebar.to_hex();
-    c["toolbar"]       = colors.toolbar.to_hex();
-    c["tabActive"]     = colors.tab_active.to_hex();
-    c["tabInactive"]   = colors.tab_inactive.to_hex();
-    c["menuBg"]        = colors.menu_bg.to_hex();
-    c["menuHover"]     = colors.menu_hover.to_hex();
-    c["accent"]        = colors.accent.to_hex();
-    c["accentHover"]   = colors.accent_hover.to_hex();
-    c["selectionBg"]   = colors.selection_bg.to_hex();
-    c["hoverBg"]       = colors.hover_bg.to_hex();
-    c["textPrimary"]   = colors.text_primary.to_hex();
-    c["textSecondary"] = colors.text_secondary.to_hex();
-    c["textMuted"]     = colors.text_muted.to_hex();
-    c["border"]        = colors.border.to_hex();
-    c["bevelLight"]    = colors.bevel_light.to_hex();
-    c["bevelShadow"]   = colors.bevel_shadow.to_hex();
-    c["danger"]        = colors.danger.to_hex();
-    c["success"]       = colors.success.to_hex();
-    root["colors"]     = std::move(c);
+    c["background"]     = colors.background.to_hex();
+    c["surface"]        = colors.surface.to_hex();
+    c["surfaceAlt"]     = colors.surface_alt.to_hex();
+    c["chromeBg"]       = colors.chrome_bg.to_hex();
+    c["chromeBgEnd"]    = colors.chrome_bg_end.to_hex();
+    c["chromeText"]     = colors.chrome_text.to_hex();
+    c["sidebar"]        = colors.sidebar.to_hex();
+    c["toolbar"]        = colors.toolbar.to_hex();
+    c["tabActive"]      = colors.tab_active.to_hex();
+    c["tabInactive"]    = colors.tab_inactive.to_hex();
+    c["inputBg"]        = colors.input_bg.to_hex();
+    c["scrollbarThumb"] = colors.scrollbar_thumb.to_hex();
+    c["tooltipBg"]      = colors.tooltip_bg.to_hex();
+    c["badgeBg"]        = colors.badge_bg.to_hex();
+    c["menuBg"]         = colors.menu_bg.to_hex();
+    c["menuHover"]      = colors.menu_hover.to_hex();
+    c["accent"]         = colors.accent.to_hex();
+    c["accentHover"]    = colors.accent_hover.to_hex();
+    c["selectionBg"]    = colors.selection_bg.to_hex();
+    c["hoverBg"]        = colors.hover_bg.to_hex();
+    c["textPrimary"]    = colors.text_primary.to_hex();
+    c["textSecondary"]  = colors.text_secondary.to_hex();
+    c["textMuted"]      = colors.text_muted.to_hex();
+    c["border"]         = colors.border.to_hex();
+    c["bevelLight"]     = colors.bevel_light.to_hex();
+    c["bevelShadow"]    = colors.bevel_shadow.to_hex();
+    c["warning"]        = colors.warning.to_hex();
+    c["danger"]         = colors.danger.to_hex();
+    c["success"]        = colors.success.to_hex();
+    root["colors"]      = std::move(c);
 
     JsonValue m = JsonValue::Object{};
-    m["cornerRadius"]  = metrics.corner_radius;
-    m["menuRadius"]    = metrics.menu_radius;
-    m["buttonRadius"]  = metrics.button_radius;
-    m["rowHeight"]     = metrics.row_height;
-    m["sidebarWidth"]  = metrics.sidebar_width;
-    m["previewWidth"]  = metrics.preview_width;
-    m["padding"]       = metrics.padding;
-    m["borderWidth"]   = metrics.border_width;
-    m["fontSize"]      = metrics.font_size;
-    m["monoFontSize"]  = metrics.mono_font_size;
-    root["metrics"]    = std::move(m);
+    m["cornerRadius"]   = metrics.corner_radius;
+    m["menuRadius"]     = metrics.menu_radius;
+    m["buttonRadius"]   = metrics.button_radius;
+    m["titlebarHeight"] = metrics.titlebar_height;
+    m["tabHeight"]      = metrics.tab_height;
+    m["rowHeight"]      = metrics.row_height;
+    m["sidebarWidth"]   = metrics.sidebar_width;
+    m["previewWidth"]   = metrics.preview_width;
+    m["padding"]        = metrics.padding;
+    m["borderWidth"]    = metrics.border_width;
+    m["fontSize"]       = metrics.font_size;
+    m["monoFontSize"]   = metrics.mono_font_size;
+    root["metrics"]     = std::move(m);
 
     JsonValue e = JsonValue::Object{};
     e["classicBevels"]    = effects.classic_bevels;
+    e["titleGradient"]    = effects.title_gradient;
     e["scanlines"]        = effects.scanlines;
     e["glassBlur"]        = effects.glass_blur;
     e["trafficLights"]    = effects.traffic_lights;
+    e["texture"]          = effects.texture;
     e["wallpaperOpacity"] = effects.wallpaper_opacity;
     e["wallpaperPath"]    = effects.wallpaper_path;
     root["effects"]       = std::move(e);
@@ -232,342 +268,548 @@ std::vector<ThemeDefinition> ThemeDefinition::builtin_themes() {
         return col;
     };
 
-    // 1. default (clean dark)
+    // -----------------------------------------------------------------------
+    // ORIGINAL HAND-CRAFTED THEMES (§2.4)
+    // -----------------------------------------------------------------------
+
+    // 1. ember — warm charcoal #1C1714, warm off-white #F2EBE3, amber #D97706 reserved for selection/focus only, 4px radius, zero gradients
     {
         ThemeDefinition t;
-        t.id = "default";
-        t.name = "Default Dark";
+        t.id             = "ember";
+        t.name           = "Ember";
+        t.mood           = "ember: a desk at dusk, lit by a single warm lamp";
+        t.palette_source = "expstrap original warm charcoal (#1C1714) & raw amber (#D97706)";
+        t.font_family    = "Segoe UI";
+        t.mono_font      = "Cascadia Mono";
+        t.density_preset = "cozy";
+        t.colors.background      = c("#1C1714");
+        t.colors.surface         = c("#231D19");
+        t.colors.surface_alt     = c("#2B241F");
+        t.colors.chrome_bg       = c("#171310");
+        t.colors.chrome_bg_end   = c("#171310");
+        t.colors.chrome_text     = c("#F2EBE3");
+        t.colors.sidebar         = c("#191412");
+        t.colors.toolbar         = c("#201A17");
+        t.colors.tab_active      = c("#231D19");
+        t.colors.tab_inactive    = c("#171310");
+        t.colors.input_bg        = c("#15110E");
+        t.colors.scrollbar_thumb = c("#574A41B8");
+        t.colors.menu_bg         = c("#221C18FC");
+        t.colors.menu_hover      = c("#D977062E");
+        t.colors.accent          = c("#D97706");
+        t.colors.accent_hover    = c("#F59E0B");
+        t.colors.selection_bg    = c("#D977062C");
+        t.colors.hover_bg        = c("#F2EBE30D");
+        t.colors.text_primary    = c("#F2EBE3");
+        t.colors.text_secondary  = c("#B5A89B");
+        t.colors.text_muted      = c("#7D7166");
+        t.colors.border          = c("#362E28");
+        t.metrics.corner_radius  = 4.0f;
+        t.metrics.menu_radius    = 4.0f;
+        t.metrics.button_radius  = 3.0f;
+        t.metrics.border_width   = 1.0f;
         list.push_back(t);
     }
 
-    // 2. amoled (pure black)
+    // 2. deep-sea — desaturated teal #1A2E33, #D6E8E8 text, accent #5FB3B3 on active tab/focus, 2px crisp structural borders
     {
         ThemeDefinition t;
-        t.id = "amoled";
-        t.name = "AMOLED Black";
-        t.colors.background   = c("#000000");
-        t.colors.surface      = c("#08080A");
-        t.colors.surface_alt  = c("#121318");
-        t.colors.sidebar      = c("#030304");
-        t.colors.toolbar      = c("#060608");
-        t.colors.tab_active   = c("#121318");
-        t.colors.tab_inactive = c("#000000");
-        t.colors.menu_bg      = c("#0A0A0DF8");
-        t.colors.accent       = c("#3B82F6");
-        t.colors.accent_hover = c("#60A5FA");
-        t.colors.selection_bg = c("#3B82F640");
-        t.colors.border       = c("#1F222A");
-        t.colors.text_primary = c("#FFFFFF");
+        t.id             = "deep-sea";
+        t.name           = "Deep Sea";
+        t.mood           = "deep-sea: instrument panels aboard a quiet research vessel at night";
+        t.palette_source = "expstrap original pelagic slate-teal (#1A2E33) & seafoam (#5FB3B3)";
+        t.font_family    = "Segoe UI";
+        t.mono_font      = "Consolas";
+        t.density_preset = "cozy";
+        t.colors.background      = c("#1A2E33");
+        t.colors.surface         = c("#20373D");
+        t.colors.surface_alt     = c("#27424A");
+        t.colors.chrome_bg       = c("#152529");
+        t.colors.chrome_bg_end   = c("#152529");
+        t.colors.chrome_text     = c("#D6E8E8");
+        t.colors.sidebar         = c("#17292E");
+        t.colors.toolbar         = c("#1D3338");
+        t.colors.tab_active      = c("#20373D");
+        t.colors.tab_inactive    = c("#152529");
+        t.colors.input_bg        = c("#132226");
+        t.colors.scrollbar_thumb = c("#4B737BB8");
+        t.colors.menu_bg         = c("#1E343AFC");
+        t.colors.menu_hover      = c("#5FB3B32E");
+        t.colors.accent          = c("#5FB3B3");
+        t.colors.accent_hover    = c("#7ACACA");
+        t.colors.selection_bg    = c("#5FB3B32A");
+        t.colors.hover_bg        = c("#D6E8E80E");
+        t.colors.text_primary    = c("#D6E8E8");
+        t.colors.text_secondary  = c("#9AB8BA");
+        t.colors.text_muted      = c("#69888B");
+        t.colors.border          = c("#2F4F57");
+        t.metrics.corner_radius  = 2.0f;
+        t.metrics.menu_radius    = 2.0f;
+        t.metrics.button_radius  = 2.0f;
+        t.metrics.border_width   = 2.0f;
         list.push_back(t);
     }
 
-    // 3. windows-xp (Luna Blue, classic bevels, Tahoma)
+    // 3. paper — warm white #FAF7F0, ink #2B2B2B, iron-oxide rust accent #B7410E, serif filenames (Georgia), 1px hairlines
     {
         ThemeDefinition t;
-        t.id = "windows-xp";
-        t.name = "Windows XP (Luna Blue)";
-        t.is_dark = false;
-        t.font_family = "Tahoma";
-        t.icon_set = "classic-xp";
-        t.colors.background     = c("#FFFFFF");
-        t.colors.surface        = c("#ECE9D8");
-        t.colors.surface_alt    = c("#F5F4EA");
-        t.colors.sidebar        = c("#D6DFF7");
-        t.colors.toolbar        = c("#ECE9D8");
-        t.colors.tab_active     = c("#FFFFFF");
-        t.colors.tab_inactive   = c("#D8D4C0");
-        t.colors.menu_bg        = c("#FFFFFF");
-        t.colors.menu_hover     = c("#316AC5");
-        t.colors.accent         = c("#0054E3");
-        t.colors.accent_hover   = c("#2874F0");
-        t.colors.selection_bg   = c("#316AC545");
-        t.colors.hover_bg       = c("#316AC520");
-        t.colors.text_primary   = c("#000000");
-        t.colors.text_secondary = c("#2B3E63");
-        t.colors.text_muted     = c("#6B6A63");
-        t.colors.border         = c("#7F9DB9");
-        t.colors.bevel_light    = c("#FFFFFF");
-        t.colors.bevel_shadow   = c("#ACA899");
-        t.metrics.corner_radius = 3.0f;
-        t.metrics.menu_radius   = 0.0f;
-        t.metrics.button_radius = 3.0f;
-        t.metrics.row_height    = 24.0f;
+        t.id             = "paper";
+        t.name           = "Paper";
+        t.mood           = "paper: archival rag stock, fountain-pen ink, and a rust cloth spine";
+        t.palette_source = "expstrap original archival cotton (#FAF7F0), carbon ink (#2B2B2B), rust (#B7410E)";
+        t.is_dark        = false;
+        t.font_family    = "Segoe UI";
+        t.filename_font  = "Georgia";
+        t.mono_font      = "Consolas";
+        t.density_preset = "spacious";
+        t.colors.background      = c("#FAF7F0");
+        t.colors.surface         = c("#F3EFE5");
+        t.colors.surface_alt     = c("#EAE4D6");
+        t.colors.chrome_bg       = c("#EFEAE0");
+        t.colors.chrome_bg_end   = c("#EFEAE0");
+        t.colors.chrome_text     = c("#2B2B2B");
+        t.colors.sidebar         = c("#F4F0E6");
+        t.colors.toolbar         = c("#F6F2E9");
+        t.colors.tab_active      = c("#FAF7F0");
+        t.colors.tab_inactive    = c("#EAE4D6");
+        t.colors.input_bg        = c("#FFFFFF");
+        t.colors.scrollbar_thumb = c("#B5AC9CB8");
+        t.colors.menu_bg         = c("#FAF7F0FC");
+        t.colors.menu_hover      = c("#B7410E22");
+        t.colors.accent          = c("#B7410E");
+        t.colors.accent_hover    = c("#CC4E17");
+        t.colors.selection_bg    = c("#B7410E20");
+        t.colors.hover_bg        = c("#2B2B2B0B");
+        t.colors.text_primary    = c("#2B2B2B");
+        t.colors.text_secondary  = c("#59544D");
+        t.colors.text_muted      = c("#8A8378");
+        t.colors.border          = c("#DCD5C6");
+        t.metrics.corner_radius  = 2.0f;
+        t.metrics.menu_radius    = 2.0f;
+        t.metrics.button_radius  = 2.0f;
+        t.metrics.row_height     = 30.0f;
+        t.metrics.border_width   = 1.0f;
+        t.effects.texture        = "paper";
+        list.push_back(t);
+    }
+
+    // 4. terminal — pure #000000 background, #00FF7F P31 phosphor green, scanlines OFF by default, monospace, 0px rounding
+    {
+        ThemeDefinition t;
+        t.id             = "terminal";
+        t.name           = "Terminal";
+        t.mood           = "terminal: a crisp VT220 monochrome phosphor screen in a dark server room";
+        t.palette_source = "DEC VT220 P31 green phosphor (#00FF7F) on pure black (#000000)";
+        t.font_family    = "Cascadia Mono";
+        t.mono_font      = "Cascadia Mono";
+        t.icon_set       = "minimal";
+        t.density_preset = "compact";
+        t.colors.background      = c("#000000");
+        t.colors.surface         = c("#050B07");
+        t.colors.surface_alt     = c("#0A160F");
+        t.colors.chrome_bg       = c("#000000");
+        t.colors.chrome_bg_end   = c("#000000");
+        t.colors.chrome_text     = c("#00FF7F");
+        t.colors.sidebar         = c("#020604");
+        t.colors.toolbar         = c("#040906");
+        t.colors.tab_active      = c("#0B1A11");
+        t.colors.tab_inactive    = c("#000000");
+        t.colors.input_bg        = c("#000000");
+        t.colors.scrollbar_thumb = c("#00994CB8");
+        t.colors.menu_bg         = c("#040A06FC");
+        t.colors.menu_hover      = c("#00FF7F30");
+        t.colors.accent          = c("#00FF7F");
+        t.colors.accent_hover    = c("#52FFA8");
+        t.colors.selection_bg    = c("#00FF7F28");
+        t.colors.hover_bg        = c("#00FF7F12");
+        t.colors.text_primary    = c("#00FF7F");
+        t.colors.text_secondary  = c("#00C462");
+        t.colors.text_muted      = c("#007A3D");
+        t.colors.border          = c("#0E4226");
+        t.metrics.corner_radius  = 0.0f;
+        t.metrics.menu_radius    = 0.0f;
+        t.metrics.button_radius  = 0.0f;
+        t.metrics.row_height     = 24.0f;
+        t.effects.scanlines      = false; // Explicitly OFF by default per §2.4 (togglable in Settings)
+        t.effects.texture        = "scanlines";
+        list.push_back(t);
+    }
+
+    // -----------------------------------------------------------------------
+    // FAITHFUL HISTORICAL OS THEMES (§2.4)
+    // -----------------------------------------------------------------------
+
+    // 5. windows-xp — real Luna Blue #0054E3 -> #3A6EA5 gradient title bar, #ECE9D8 parchment dialogs, Tahoma, 3D beveled buttons
+    {
+        ThemeDefinition t;
+        t.id             = "windows-xp";
+        t.name           = "Windows XP (Luna Blue)";
+        t.mood           = "windows-xp: summer 2002 Bliss hills, Tahoma pixel clarity, and tactile Luna chrome";
+        t.palette_source = "Microsoft Windows XP Luna (msstyles DefaultBlue: #0054E3, #3A6EA5, #ECE9D8, #316AC5)";
+        t.is_dark        = false;
+        t.font_family    = "Tahoma";
+        t.icon_set       = "system";
+        t.density_preset = "compact";
+        t.colors.background      = c("#FFFFFF");
+        t.colors.surface         = c("#ECE9D8");
+        t.colors.surface_alt     = c("#F5F3E7");
+        t.colors.chrome_bg       = c("#0054E3");
+        t.colors.chrome_bg_end   = c("#3A6EA5");
+        t.colors.chrome_text     = c("#FFFFFF");
+        t.colors.sidebar         = c("#D6DFF7");
+        t.colors.toolbar         = c("#ECE9D8");
+        t.colors.tab_active      = c("#FFFFFF");
+        t.colors.tab_inactive    = c("#DEDAC6");
+        t.colors.input_bg        = c("#FFFFFF");
+        t.colors.scrollbar_thumb = c("#B8CBF5");
+        t.colors.menu_bg         = c("#FFFFFF");
+        t.colors.menu_hover      = c("#316AC5");
+        t.colors.accent          = c("#0054E3");
+        t.colors.accent_hover    = c("#2B72EB");
+        t.colors.selection_bg    = c("#316AC538");
+        t.colors.hover_bg        = c("#316AC518");
+        t.colors.text_primary    = c("#000000");
+        t.colors.text_secondary  = c("#213863");
+        t.colors.text_muted      = c("#6E6D64");
+        t.colors.border          = c("#7F9DB9");
+        t.colors.bevel_light     = c("#FFFFFF");
+        t.colors.bevel_shadow    = c("#ACA899");
+        t.colors.danger          = c("#DC3C1E");
+        t.metrics.corner_radius  = 3.0f;
+        t.metrics.menu_radius    = 0.0f;
+        t.metrics.button_radius  = 2.0f;
+        t.metrics.row_height     = 23.0f;
+        t.metrics.font_size      = 12.0f;
         t.effects.classic_bevels = true;
+        t.effects.title_gradient = true;
         list.push_back(t);
     }
 
-    // 4. windows-98 (grey, 3D bevels, pixel/classic font)
+    // 6. windows-98 — #C0C0C0 silver face, #000080 -> #1084D0 caption bar, #008080 teal accents, crisp 1px light/shadow bevels
     {
         ThemeDefinition t;
-        t.id = "windows-98";
-        t.name = "Windows 98 Classic";
-        t.is_dark = false;
-        t.font_family = "MS Sans Serif";
-        t.icon_set = "classic-98";
-        t.colors.background     = c("#FFFFFF");
-        t.colors.surface        = c("#C0C0C0");
-        t.colors.surface_alt    = c("#DFDFDF");
-        t.colors.sidebar        = c("#C0C0C0");
-        t.colors.toolbar        = c("#C0C0C0");
-        t.colors.tab_active     = c("#DFDFDF");
-        t.colors.tab_inactive   = c("#A8A8A8");
-        t.colors.menu_bg        = c("#C0C0C0");
-        t.colors.menu_hover     = c("#000080");
-        t.colors.accent         = c("#000080");
-        t.colors.accent_hover   = c("#1084D0");
-        t.colors.selection_bg   = c("#00008055");
-        t.colors.hover_bg       = c("#00008022");
-        t.colors.text_primary   = c("#000000");
-        t.colors.text_secondary = c("#202020");
-        t.colors.text_muted     = c("#505050");
-        t.colors.border         = c("#808080");
-        t.colors.bevel_light    = c("#FFFFFF");
-        t.colors.bevel_shadow   = c("#404040");
-        t.metrics.corner_radius = 0.0f;
-        t.metrics.menu_radius   = 0.0f;
-        t.metrics.button_radius = 0.0f;
-        t.metrics.row_height    = 22.0f;
+        t.id             = "windows-98";
+        t.name           = "Windows 98 Classic";
+        t.mood           = "windows-98: chiseled Win32 3D grey steel and navy active captions";
+        t.palette_source = "Microsoft Windows 98 Redmond Standard (#C0C0C0, #000080, #1084D0, #008080)";
+        t.is_dark        = false;
+        t.font_family    = "MS Sans Serif";
+        t.icon_set       = "system";
+        t.density_preset = "compact";
+        t.colors.background      = c("#FFFFFF");
+        t.colors.surface         = c("#C0C0C0");
+        t.colors.surface_alt     = c("#DFDFDF");
+        t.colors.chrome_bg       = c("#000080");
+        t.colors.chrome_bg_end   = c("#1084D0");
+        t.colors.chrome_text     = c("#FFFFFF");
+        t.colors.sidebar         = c("#C0C0C0");
+        t.colors.toolbar         = c("#C0C0C0");
+        t.colors.tab_active      = c("#DFDFDF");
+        t.colors.tab_inactive    = c("#B0B0B0");
+        t.colors.input_bg        = c("#FFFFFF");
+        t.colors.scrollbar_thumb = c("#C0C0C0");
+        t.colors.menu_bg         = c("#C0C0C0");
+        t.colors.menu_hover      = c("#000080");
+        t.colors.accent          = c("#000080");
+        t.colors.accent_hover    = c("#008080");
+        t.colors.selection_bg    = c("#00008042");
+        t.colors.hover_bg        = c("#00808020");
+        t.colors.text_primary    = c("#000000");
+        t.colors.text_secondary  = c("#202020");
+        t.colors.text_muted      = c("#545454");
+        t.colors.border          = c("#808080");
+        t.colors.bevel_light     = c("#FFFFFF");
+        t.colors.bevel_shadow    = c("#404040");
+        t.metrics.corner_radius  = 0.0f;
+        t.metrics.menu_radius    = 0.0f;
+        t.metrics.button_radius  = 0.0f;
+        t.metrics.row_height     = 22.0f;
+        t.metrics.font_size      = 12.0f;
         t.effects.classic_bevels = true;
+        t.effects.title_gradient = true;
         list.push_back(t);
     }
 
-    // 5. windows-7-aero (glassy, translucent sky accents)
+    // 7. windows-7-aero — translucent sky glass #8CC4FF -> #D4E9FF, Segoe UI 9pt, inner glass highlight
     {
         ThemeDefinition t;
-        t.id = "windows-7-aero";
-        t.name = "Windows 7 Aero";
-        t.is_dark = false;
-        t.font_family = "Segoe UI";
-        t.colors.background     = c("#FCFDFF");
-        t.colors.surface        = c("#EAF3FBE8");
-        t.colors.surface_alt    = c("#DCEBFA");
-        t.colors.sidebar        = c("#F1F6FC");
-        t.colors.toolbar        = c("#D9ECFFDC");
-        t.colors.tab_active     = c("#FFFFFF");
-        t.colors.tab_inactive   = c("#CFE4FA");
-        t.colors.menu_bg        = c("#F2F7FDE8");
-        t.colors.menu_hover     = c("#3399FF44");
-        t.colors.accent         = c("#1E88E5");
-        t.colors.accent_hover   = c("#42A5F5");
-        t.colors.selection_bg   = c("#3399FF38");
-        t.colors.hover_bg       = c("#3399FF1C");
-        t.colors.text_primary   = c("#1A2332");
-        t.colors.text_secondary = c("#3F536E");
-        t.colors.text_muted     = c("#6E829C");
-        t.colors.border         = c("#9CC2E6");
-        t.effects.glass_blur    = true;
-        list.push_back(t);
-    }
-
-    // 6. macos-like (traffic light buttons, soft rounded corners)
-    {
-        ThemeDefinition t;
-        t.id = "macos-like";
-        t.name = "macOS Finder Dark";
-        t.colors.background     = c("#1E1E1E");
-        t.colors.surface        = c("#28282A");
-        t.colors.surface_alt    = c("#323236");
-        t.colors.sidebar        = c("#242426EB");
-        t.colors.toolbar        = c("#2C2C2E");
-        t.colors.tab_active     = c("#3A3A3C");
-        t.colors.tab_inactive   = c("#232325");
-        t.colors.menu_bg        = c("#2B2B2DF0");
-        t.colors.menu_hover     = c("#0A84FFCC");
-        t.colors.accent         = c("#0A84FF");
-        t.colors.accent_hover   = c("#409CFF");
-        t.colors.selection_bg   = c("#0A84FF48");
-        t.colors.text_primary   = c("#F5F5F7");
-        t.colors.text_secondary = c("#AEAEB2");
-        t.colors.border         = c("#3D3D42");
-        t.metrics.corner_radius = 10.0f;
-        t.metrics.menu_radius   = 10.0f;
-        t.metrics.button_radius = 7.0f;
-        t.effects.traffic_lights = true;
+        t.id             = "windows-7-aero";
+        t.name           = "Windows 7 Aero";
+        t.mood           = "windows-7-aero: frosted sky-blue DWM glass with crisp inner highlights";
+        t.palette_source = "Microsoft Windows 7 Aero Glass (#8CC4FF, #D9ECFF, #F1F6FC, #1E88E5)";
+        t.is_dark        = false;
+        t.font_family    = "Segoe UI";
+        t.icon_set       = "system";
+        t.density_preset = "cozy";
+        t.colors.background      = c("#FFFFFF");
+        t.colors.surface         = c("#EDF4FCEB");
+        t.colors.surface_alt     = c("#DFEEFC");
+        t.colors.chrome_bg       = c("#8CC4FF");
+        t.colors.chrome_bg_end   = c("#CBE4FF");
+        t.colors.chrome_text     = c("#142233");
+        t.colors.sidebar         = c("#F1F6FC");
+        t.colors.toolbar         = c("#E3F0FDE6");
+        t.colors.tab_active      = c("#FFFFFF");
+        t.colors.tab_inactive    = c("#D2E6FA");
+        t.colors.input_bg        = c("#FFFFFF");
+        t.colors.scrollbar_thumb = c("#9DC4E8");
+        t.colors.menu_bg         = c("#F2F7FDF4");
+        t.colors.menu_hover      = c("#3399FF38");
+        t.colors.accent          = c("#1E88E5");
+        t.colors.accent_hover    = c("#42A5F5");
+        t.colors.selection_bg    = c("#3399FF34");
+        t.colors.hover_bg        = c("#3399FF18");
+        t.colors.text_primary    = c("#182230");
+        t.colors.text_secondary  = c("#3F536E");
+        t.colors.text_muted      = c("#6E829C");
+        t.colors.border          = c("#9CC2E6");
+        t.metrics.corner_radius  = 4.0f;
+        t.metrics.menu_radius    = 3.0f;
+        t.metrics.button_radius  = 3.0f;
         t.effects.glass_blur     = true;
+        t.effects.title_gradient = true;
+        t.effects.texture        = "aero-glass";
         list.push_back(t);
     }
 
-    // 7. cyberpunk (neon magenta/cyan, optional scanlines)
+    // 8. macos-classic — traffic-light window controls, 28px compact tab strip, neutral graphite dark
     {
         ThemeDefinition t;
-        t.id = "cyberpunk";
-        t.name = "Cyberpunk 2099";
-        t.font_family = "Consolas";
-        t.colors.background     = c("#0B0716");
-        t.colors.surface        = c("#130C24");
-        t.colors.surface_alt    = c("#1D1236");
-        t.colors.sidebar        = c("#0E081C");
-        t.colors.toolbar        = c("#150D29");
-        t.colors.tab_active     = c("#251545");
-        t.colors.tab_inactive   = c("#0E081C");
-        t.colors.menu_bg        = c("#140B28F4");
-        t.colors.menu_hover     = c("#FF007F55");
-        t.colors.accent         = c("#00F0FF");
-        t.colors.accent_hover   = c("#FF007F");
-        t.colors.selection_bg   = c("#FF007F45");
-        t.colors.hover_bg       = c("#00F0FF22");
-        t.colors.text_primary   = c("#F4EEFF");
-        t.colors.text_secondary = c("#00F0FF");
-        t.colors.text_muted     = c("#8C6BB1");
-        t.colors.border         = c("#FF007F88");
-        t.metrics.corner_radius = 2.0f;
-        t.effects.scanlines     = true;
+        t.id             = "macos-classic";
+        t.name           = "macOS Classic";
+        t.mood           = "macos-classic: understated brushed graphite, 28px tab strip, and quiet Finder clarity";
+        t.palette_source = "Apple Human Interface Guidelines Dark Graphite (#1E1E1E, #28282A, #0A84FF)";
+        t.font_family    = "Segoe UI";
+        t.density_preset = "compact";
+        t.colors.background      = c("#1E1E1E");
+        t.colors.surface         = c("#262628");
+        t.colors.surface_alt     = c("#303033");
+        t.colors.chrome_bg       = c("#2A2A2C");
+        t.colors.chrome_bg_end   = c("#2A2A2C");
+        t.colors.chrome_text     = c("#EBEBF0");
+        t.colors.sidebar         = c("#222224");
+        t.colors.toolbar         = c("#2A2A2C");
+        t.colors.tab_active      = c("#363639");
+        t.colors.tab_inactive    = c("#232325");
+        t.colors.input_bg        = c("#1B1B1D");
+        t.colors.scrollbar_thumb = c("#636366B8");
+        t.colors.menu_bg         = c("#28282AF6");
+        t.colors.menu_hover      = c("#0A84FF48");
+        t.colors.accent          = c("#0A84FF");
+        t.colors.accent_hover    = c("#409CFF");
+        t.colors.selection_bg    = c("#0A84FF3C");
+        t.colors.hover_bg        = c("#FFFFFF10");
+        t.colors.text_primary    = c("#F2F2F7");
+        t.colors.text_secondary  = c("#AEAEB2");
+        t.colors.text_muted      = c("#7C7C80");
+        t.colors.border          = c("#38383A");
+        t.metrics.corner_radius  = 6.0f;
+        t.metrics.menu_radius    = 6.0f;
+        t.metrics.button_radius  = 5.0f;
+        t.metrics.tab_height     = 28.0f;
+        t.effects.traffic_lights = true;
         list.push_back(t);
     }
 
-    // 8. crt-terminal (phosphor green on black, monospace, scanline overlay)
+    // -----------------------------------------------------------------------
+    // COMMUNITY-PALETTE-INSPIRED THEMES (§2.4)
+    // -----------------------------------------------------------------------
+
+    // 9. nord — Sven Greb's Nord Polar Night & Frost (#2E3440, #3B4252, #88C0D0)
     {
         ThemeDefinition t;
-        t.id = "crt-terminal";
-        t.name = "CRT Phosphor Terminal";
-        t.font_family = "Consolas";
-        t.mono_font   = "Consolas";
-        t.colors.background     = c("#050A06");
-        t.colors.surface        = c("#08110A");
-        t.colors.surface_alt    = c("#0D1C10");
-        t.colors.sidebar        = c("#060D08");
-        t.colors.toolbar        = c("#08120A");
-        t.colors.tab_active     = c("#112615");
-        t.colors.tab_inactive   = c("#050A06");
-        t.colors.menu_bg        = c("#071109F8");
-        t.colors.menu_hover     = c("#33FF6640");
-        t.colors.accent         = c("#33FF66");
-        t.colors.accent_hover   = c("#66FF8C");
-        t.colors.selection_bg   = c("#33FF6638");
-        t.colors.hover_bg       = c("#33FF6618");
-        t.colors.text_primary   = c("#33FF66");
-        t.colors.text_secondary = c("#24B849");
-        t.colors.text_muted     = c("#16732D");
-        t.colors.border         = c("#1E7A34");
-        t.metrics.corner_radius = 0.0f;
-        t.metrics.menu_radius   = 0.0f;
-        t.metrics.button_radius = 0.0f;
-        t.effects.scanlines     = true;
+        t.id             = "nord";
+        t.name           = "Nord";
+        t.mood           = "nord: arctic polar night slate with a single glacier-frost accent";
+        t.palette_source = "Nord Theme by Arctic Ice Studio (https://www.nordtheme.com — nord0..nord15)";
+        t.colors.background      = c("#2E3440");
+        t.colors.surface         = c("#3B4252");
+        t.colors.surface_alt     = c("#434C5E");
+        t.colors.chrome_bg       = c("#272C36");
+        t.colors.chrome_bg_end   = c("#272C36");
+        t.colors.chrome_text     = c("#ECEFF4");
+        t.colors.sidebar         = c("#292E39");
+        t.colors.toolbar         = c("#333A47");
+        t.colors.tab_active      = c("#3B4252");
+        t.colors.tab_inactive    = c("#272C36");
+        t.colors.input_bg        = c("#262B35");
+        t.colors.menu_bg         = c("#3B4252FA");
+        t.colors.menu_hover      = c("#88C0D036");
+        t.colors.accent          = c("#88C0D0");
+        t.colors.accent_hover    = c("#8FBCBB");
+        t.colors.selection_bg    = c("#88C0D030");
+        t.colors.text_primary    = c("#ECEFF4");
+        t.colors.text_secondary  = c("#D8DEE9");
+        t.colors.text_muted      = c("#81A1C1");
+        t.colors.border          = c("#4C566A");
+        t.colors.danger          = c("#BF616A");
+        t.colors.success         = c("#A3BE8C");
+        t.metrics.corner_radius  = 4.0f;
         list.push_back(t);
     }
 
-    // 9. paper (warm light editorial, serif accents)
+    // 10. gruvbox-dark — Pavel Pertsev's Gruvbox Dark Medium (#282828, #EBDBB2, #FE8019)
     {
         ThemeDefinition t;
-        t.id = "paper";
-        t.name = "Warm Paper";
-        t.is_dark = false;
-        t.font_family = "Georgia";
-        t.colors.background     = c("#FAF6EE");
-        t.colors.surface        = c("#F2ECE1");
-        t.colors.surface_alt    = c("#EAE2D3");
-        t.colors.sidebar        = c("#F0E9DC");
-        t.colors.toolbar        = c("#F4EFE5");
-        t.colors.tab_active     = c("#FAF6EE");
-        t.colors.tab_inactive   = c("#E6DEC8");
-        t.colors.menu_bg        = c("#FAF6EEF8");
-        t.colors.menu_hover     = c("#B85D3B30");
-        t.colors.accent         = c("#B85D3B");
-        t.colors.accent_hover   = c("#D06E49");
-        t.colors.selection_bg   = c("#B85D3B33");
-        t.colors.hover_bg       = c("#2E261E10");
-        t.colors.text_primary   = c("#2A241E");
-        t.colors.text_secondary = c("#5E5347");
-        t.colors.text_muted     = c("#8C7F70");
-        t.colors.border         = c("#D8CEBE");
+        t.id             = "gruvbox-dark";
+        t.name           = "Gruvbox Dark";
+        t.mood           = "gruvbox-dark: warm retro-groove earth tones for long midnight sessions";
+        t.palette_source = "Gruvbox by morhetz (https://github.com/morhetz/gruvbox — dark0 #282828, fg1 #EBDBB2, orange #FE8019)";
+        t.colors.background      = c("#282828");
+        t.colors.surface         = c("#32302F");
+        t.colors.surface_alt     = c("#3C3836");
+        t.colors.chrome_bg       = c("#1D2021");
+        t.colors.chrome_bg_end   = c("#1D2021");
+        t.colors.chrome_text     = c("#EBDBB2");
+        t.colors.sidebar         = c("#1D2021");
+        t.colors.toolbar         = c("#282828");
+        t.colors.tab_active      = c("#32302F");
+        t.colors.tab_inactive    = c("#1D2021");
+        t.colors.input_bg        = c("#1D2021");
+        t.colors.menu_bg         = c("#32302FFA");
+        t.colors.menu_hover      = c("#FE801933");
+        t.colors.accent          = c("#FE8019");
+        t.colors.accent_hover    = c("#FABD2F");
+        t.colors.selection_bg    = c("#FE80192E");
+        t.colors.text_primary    = c("#EBDBB2");
+        t.colors.text_secondary  = c("#D5C4A1");
+        t.colors.text_muted      = c("#928374");
+        t.colors.border          = c("#504945");
+        t.colors.danger          = c("#FB4934");
+        t.colors.success         = c("#B8BB26");
+        t.metrics.corner_radius  = 3.0f;
         list.push_back(t);
     }
 
-    // 10. nord (arctic bluish-dark)
+    // 11. catppuccin-mocha — Catppuccin Mocha (#1E1E2E, #CDD6F4, single Sapphire #74C7EC accent)
     {
         ThemeDefinition t;
-        t.id = "nord";
-        t.name = "Nord Frost";
-        t.colors.background     = c("#2E3440");
-        t.colors.surface        = c("#3B4252");
-        t.colors.surface_alt    = c("#434C5E");
-        t.colors.sidebar        = c("#292E39");
-        t.colors.toolbar        = c("#333A47");
-        t.colors.tab_active     = c("#434C5E");
-        t.colors.tab_inactive   = c("#2E3440");
-        t.colors.menu_bg        = c("#3B4252F5");
-        t.colors.menu_hover     = c("#88C0D044");
-        t.colors.accent         = c("#88C0D0");
-        t.colors.accent_hover   = c("#8FBCBB");
-        t.colors.selection_bg   = c("#88C0D03D");
-        t.colors.text_primary   = c("#ECEFF4");
-        t.colors.text_secondary = c("#D8DEE9");
-        t.colors.text_muted     = c("#81A1C1");
-        t.colors.border         = c("#4C566A");
+        t.id             = "catppuccin-mocha";
+        t.name           = "Catppuccin Mocha";
+        t.mood           = "catppuccin-mocha: soothing espresso surfaces with calm sapphire focus";
+        t.palette_source = "Catppuccin Mocha (https://github.com/catppuccin/catppuccin — Base #1E1E2E, Mantle #181825, Sapphire #74C7EC)";
+        t.colors.background      = c("#1E1E2E");
+        t.colors.surface         = c("#24273A");
+        t.colors.surface_alt     = c("#313244");
+        t.colors.chrome_bg       = c("#11111B");
+        t.colors.chrome_bg_end   = c("#11111B");
+        t.colors.chrome_text     = c("#CDD6F4");
+        t.colors.sidebar         = c("#181825");
+        t.colors.toolbar         = c("#1E1E2E");
+        t.colors.tab_active      = c("#24273A");
+        t.colors.tab_inactive    = c("#11111B");
+        t.colors.input_bg        = c("#181825");
+        t.colors.menu_bg         = c("#24273AFA");
+        t.colors.menu_hover      = c("#74C7EC30");
+        t.colors.accent          = c("#74C7EC");
+        t.colors.accent_hover    = c("#89DCEB");
+        t.colors.selection_bg    = c("#74C7EC2B");
+        t.colors.text_primary    = c("#CDD6F4");
+        t.colors.text_secondary  = c("#BAC2DE");
+        t.colors.text_muted      = c("#7F849C");
+        t.colors.border          = c("#313244");
+        t.colors.danger          = c("#F38BA8");
+        t.colors.success         = c("#A6E3A1");
+        t.metrics.corner_radius  = 4.0f;
         list.push_back(t);
     }
 
-    // 11. gruvbox (retro warm dark)
+    // 12. solarized-dark — Ethan Schoonover's Solarized Dark (#002B36, #073642, #839496, #268BD2)
     {
         ThemeDefinition t;
-        t.id = "gruvbox";
-        t.name = "Gruvbox Dark";
-        t.colors.background     = c("#282828");
-        t.colors.surface        = c("#32302F");
-        t.colors.surface_alt    = c("#3C3836");
-        t.colors.sidebar        = c("#1D2021");
-        t.colors.toolbar        = c("#282828");
-        t.colors.tab_active     = c("#3C3836");
-        t.colors.tab_inactive   = c("#1D2021");
-        t.colors.menu_bg        = c("#32302FF5");
-        t.colors.menu_hover     = c("#FABD2F38");
-        t.colors.accent         = c("#FE8019");
-        t.colors.accent_hover   = c("#FABD2F");
-        t.colors.selection_bg   = c("#FE80193B");
-        t.colors.text_primary   = c("#EBDBB2");
-        t.colors.text_secondary = c("#BDAE93");
-        t.colors.text_muted     = c("#928374");
-        t.colors.border         = c("#504945");
+        t.id             = "solarized-dark";
+        t.name           = "Solarized Dark";
+        t.mood           = "solarized-dark: precision CIELAB lightness relationships for zero eye fatigue";
+        t.palette_source = "Solarized by Ethan Schoonover (https://ethanschoonover.com/solarized/ — base03 #002B36, blue #268BD2)";
+        t.colors.background      = c("#002B36");
+        t.colors.surface         = c("#073642");
+        t.colors.surface_alt     = c("#0B4352");
+        t.colors.chrome_bg       = c("#00212B");
+        t.colors.chrome_bg_end   = c("#00212B");
+        t.colors.chrome_text     = c("#93A1A1");
+        t.colors.sidebar         = c("#00252F");
+        t.colors.toolbar         = c("#073642");
+        t.colors.tab_active      = c("#073642");
+        t.colors.tab_inactive    = c("#00212B");
+        t.colors.input_bg        = c("#00212B");
+        t.colors.menu_bg         = c("#073642FA");
+        t.colors.menu_hover      = c("#268BD236");
+        t.colors.accent          = c("#268BD2");
+        t.colors.accent_hover    = c("#2AA198");
+        t.colors.selection_bg    = c("#268BD230");
+        t.colors.text_primary    = c("#93A1A1");
+        t.colors.text_secondary  = c("#839496");
+        t.colors.text_muted      = c("#586E75");
+        t.colors.border          = c("#0E4959");
+        t.colors.danger          = c("#DC322F");
+        t.colors.success         = c("#859900");
+        t.metrics.corner_radius  = 2.0f;
         list.push_back(t);
     }
 
-    // 12. expstrap-original-1 ("ember" — warm orange accents on charcoal)
+    // 13. tokyonight — Enkia's Tokyo Night Storm/Night (#1A1B26, #C0CAF5, single #7AA2F7 accent)
     {
         ThemeDefinition t;
-        t.id = "expstrap-original-1";
-        t.name = "Ember (expstrap Original)";
-        t.colors.background     = c("#161517");
-        t.colors.surface        = c("#201E22");
-        t.colors.surface_alt    = c("#2A272D");
-        t.colors.sidebar        = c("#131214");
-        t.colors.toolbar        = c("#1B191D");
-        t.colors.tab_active     = c("#2B2629");
-        t.colors.tab_inactive   = c("#161517");
-        t.colors.menu_bg        = c("#211E22F8");
-        t.colors.menu_hover     = c("#FF6B2B42");
-        t.colors.accent         = c("#FF6B2B");
-        t.colors.accent_hover   = c("#FF8C54");
-        t.colors.selection_bg   = c("#FF6B2B3A");
-        t.colors.hover_bg       = c("#FF8C5418");
-        t.colors.text_primary   = c("#F6F1EE");
-        t.colors.text_secondary = c("#C2B5AD");
-        t.colors.text_muted     = c("#857973");
-        t.colors.border         = c("#383135");
+        t.id             = "tokyonight";
+        t.name           = "Tokyo Night";
+        t.mood           = "tokyonight: rain-washed Shibuya asphalt after midnight under quiet indigo lamps";
+        t.palette_source = "Tokyo Night by enkia (https://github.com/enkia/tokyo-night-vscode-theme — #1A1B26, #16161E, #7AA2F7)";
+        t.colors.background      = c("#1A1B26");
+        t.colors.surface         = c("#24283B");
+        t.colors.surface_alt     = c("#292E42");
+        t.colors.chrome_bg       = c("#16161E");
+        t.colors.chrome_bg_end   = c("#16161E");
+        t.colors.chrome_text     = c("#C0CAF5");
+        t.colors.sidebar         = c("#16161E");
+        t.colors.toolbar         = c("#1F2335");
+        t.colors.tab_active      = c("#24283B");
+        t.colors.tab_inactive    = c("#16161E");
+        t.colors.input_bg        = c("#16161E");
+        t.colors.menu_bg         = c("#1F2335FA");
+        t.colors.menu_hover      = c("#7AA2F730");
+        t.colors.accent          = c("#7AA2F7");
+        t.colors.accent_hover    = c("#89DDFF");
+        t.colors.selection_bg    = c("#7AA2F72B");
+        t.colors.text_primary    = c("#C0CAF5");
+        t.colors.text_secondary  = c("#A9B1D6");
+        t.colors.text_muted      = c("#565F89");
+        t.colors.border          = c("#292E42");
+        t.colors.danger          = c("#F7768E");
+        t.colors.success         = c("#9ECE6A");
+        t.metrics.corner_radius  = 4.0f;
         list.push_back(t);
     }
 
-    // 13. expstrap-original-2 ("deep sea" — teal/blue, low contrast)
+    // 14. amoled — Zero-emission OLED black (#000000) with crisp steel-blue focus, minimal flat chrome
     {
         ThemeDefinition t;
-        t.id = "expstrap-original-2";
-        t.name = "Deep Sea (expstrap Original)";
-        t.colors.background     = c("#0D1B22");
-        t.colors.surface        = c("#12242E");
-        t.colors.surface_alt    = c("#18303D");
-        t.colors.sidebar        = c("#0A161C");
-        t.colors.toolbar        = c("#102029");
-        t.colors.tab_active     = c("#1A3544");
-        t.colors.tab_inactive   = c("#0D1B22");
-        t.colors.menu_bg        = c("#122530F6");
-        t.colors.menu_hover     = c("#2DD4BF36");
-        t.colors.accent         = c("#2DD4BF");
-        t.colors.accent_hover   = c("#5EEAD4");
-        t.colors.selection_bg   = c("#2DD4BF32");
-        t.colors.hover_bg       = c("#5EEAD414");
-        t.colors.text_primary   = c("#CDE3EC");
-        t.colors.text_secondary = c("#8EB2C2");
-        t.colors.text_muted     = c("#5B7F91");
-        t.colors.border         = c("#214050");
+        t.id             = "amoled";
+        t.name           = "AMOLED Pitch";
+        t.mood           = "amoled: zero-nit OLED subpixels off, minimal hairline geometry";
+        t.palette_source = "True 0-nit OLED pitch black (#000000) with neutral zinc borders (#1E2026) and #3B82F6 focus";
+        t.colors.background      = c("#000000");
+        t.colors.surface         = c("#090A0D");
+        t.colors.surface_alt     = c("#12141A");
+        t.colors.chrome_bg       = c("#000000");
+        t.colors.chrome_bg_end   = c("#000000");
+        t.colors.chrome_text     = c("#F4F4F6");
+        t.colors.sidebar         = c("#000000");
+        t.colors.toolbar         = c("#060709");
+        t.colors.tab_active      = c("#0E1015");
+        t.colors.tab_inactive    = c("#000000");
+        t.colors.input_bg        = c("#000000");
+        t.colors.menu_bg         = c("#0A0B0FFA");
+        t.colors.menu_hover      = c("#3B82F632");
+        t.colors.accent          = c("#3B82F6");
+        t.colors.accent_hover    = c("#60A5FA");
+        t.colors.selection_bg    = c("#3B82F62C");
+        t.colors.text_primary    = c("#F4F4F6");
+        t.colors.text_secondary  = c("#A1A1AA");
+        t.colors.text_muted      = c("#63636E");
+        t.colors.border          = c("#1E2026");
+        t.metrics.corner_radius  = 2.0f;
+        t.metrics.menu_radius    = 2.0f;
+        t.metrics.button_radius  = 2.0f;
         list.push_back(t);
     }
 

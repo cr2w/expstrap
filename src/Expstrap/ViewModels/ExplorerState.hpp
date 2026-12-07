@@ -9,10 +9,15 @@
 #include "../Shell/ShellEnumerator.hpp"
 #include "../Shell/ShellFileOperations.hpp"
 #include "../Shell/ThumbnailCache.hpp"
+#include "Expstrap/Core/Archive/ArchiveVfs.hpp"
 #include "Expstrap/Core/FileModel.hpp"
 #include "Expstrap/Core/FileOperations.hpp"
+#include "Expstrap/Core/Integration/ExplorerReplacement.hpp"
 #include "Expstrap/Core/PathUtils.hpp"
 #include "Expstrap/Core/PreviewDetector.hpp"
+#include "Expstrap/Core/Remote/RemoteVfs.hpp"
+#include "Expstrap/Core/Rename/MultiRename.hpp"
+#include "Expstrap/Core/SettingsCatalog.hpp"
 
 #include <atomic>
 #include <functional>
@@ -71,10 +76,46 @@ enum class ActiveOverlay {
     None,
     FirstRunSetup,
     CommandPalette,
+    SettingsWindow,
+    MultiRenameDialog,
+    QuickViewPopup,
+    CustomizeModeOverlay,
     ThemeEditor,
     ContextMenuEditor,
     PropertiesDialog,
     ProgressDialog
+};
+
+struct QuickViewState {
+    bool open = false;
+    std::string target_path;
+    core::PreviewData data;
+    float pos_x = 240.0f;
+    float pos_y = 110.0f;
+    float width = 540.0f;
+    float height = 420.0f;
+    float image_zoom = 1.0f;
+    float image_pan_x = 0.0f;
+    float image_pan_y = 0.0f;
+    float video_scrub_ratio = 0.0f;
+    bool video_playing = true;
+    int text_scroll_line = 0;
+};
+
+struct MultiRenameState {
+    core::rename::MultiRenameSpec spec;
+    std::vector<core::rename::MultiRenamePreviewRow> plan;
+    std::string regex_error;
+    int active_field = 0; // 0=find_pattern, 1=replace_template
+};
+
+struct SettingsUiState {
+    size_t section_index = 0; // index into SettingsCatalog::sections() (0..11)
+    std::string search_query;
+    bool search_focused = false;
+    float scroll_y = 0.0f;
+    core::integration::IntegrationStatusCard integration_status;
+    std::string banner_note;
 };
 
 class MainViewModel {
@@ -165,9 +206,34 @@ public:
     const std::vector<shell::QuickLink>& quick_links() const noexcept { return quick_links_; }
     void rebuild_sidebar();
 
-    // Preview Pane
+    // Preview Pane & Middle-Click Quick View (§2.5 + User Request)
     const core::PreviewData& current_preview() const noexcept { return preview_; }
     void refresh_preview();
+
+    QuickViewState& quick_view() noexcept { return quick_view_; }
+    const QuickViewState& quick_view() const noexcept { return quick_view_; }
+    void open_quick_view_for_index(size_t index, int anchor_x = -1, int anchor_y = -1);
+    void open_quick_view_for_path(std::string_view file_path, int anchor_x = -1, int anchor_y = -1);
+    void close_quick_view() noexcept { quick_view_.open = false; }
+
+    // Multi-Rename Dialog (`Ctrl+Shift+R`, §3.1)
+    MultiRenameState& multi_rename() noexcept { return multi_rename_; }
+    const MultiRenameState& multi_rename() const noexcept { return multi_rename_; }
+    void open_multi_rename();
+    void rebuild_multi_rename_plan();
+    void apply_multi_rename();
+
+    // Settings Window (`Ctrl+,`, §2.2 & §2.8)
+    SettingsUiState& settings_ui() noexcept { return settings_ui_; }
+    const SettingsUiState& settings_ui() const noexcept { return settings_ui_; }
+    void open_settings(size_t initial_section_idx = 0);
+    void refresh_integration_status();
+    void toggle_explorer_integration(bool enable);
+    void restore_windows_explorer_defaults();
+
+    // Customize Mode (§3.4)
+    bool is_customize_mode() const noexcept { return customize_mode_; }
+    void toggle_customize_mode() noexcept { customize_mode_ = !customize_mode_; }
 
     // Context Menu
     const shell::BuiltContextMenu& open_context_menu_model() const noexcept { return context_menu_model_; }
@@ -234,6 +300,12 @@ private:
     shell::BuiltContextMenu context_menu_model_;
 
     ActiveOverlay overlay_ = ActiveOverlay::None;
+    QuickViewState quick_view_;
+    MultiRenameState multi_rename_;
+    SettingsUiState settings_ui_;
+    bool customize_mode_ = false;
+    core::remote::RemoteVirtualFs remote_vfs_;
+    core::integration::ExplorerReplacementManager integration_mgr_;
     std::string palette_query_;
     std::vector<core::ScoredCommand> palette_results_;
     size_t palette_selected_ = 0;

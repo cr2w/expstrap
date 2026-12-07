@@ -1,0 +1,52 @@
+{
+  "author": "expstrap",
+  "colors": {
+    "accent": "#B85D3B",
+    "accentHover": "#D06E49",
+    "background": "#FAF6EE",
+    "bevelLight": "#FFFFFF00",
+    "bevelShadow": "#00000000",
+    "border": "#D8CEBE",
+    "danger": "#EB5757",
+    "hoverBg": "#2E261E10",
+    "menuBg": "#FAF6EEF8",
+    "menuHover": "#B85D3B30",
+    "selectionBg": "#B85D3B33",
+    "sidebar": "#F0E9DC",
+    "success": "#44CC88",
+    "surface": "#F2ECE1",
+    "surfaceAlt": "#EAE2D3",
+    "tabActive": "#FAF6EE",
+    "tabInactive": "#E6DEC8",
+    "textMuted": "#8C7F70",
+    "textPrimary": "#2A241E",
+    "textSecondary": "#5E5347",
+    "toolbar": "#F4EFE5"
+  },
+  "effects": {
+    "classicBevels": false,
+    "glassBlur": false,
+    "scanlines": false,
+    "trafficLights": false,
+    "wallpaperOpacity": 0,
+    "wallpaperPath": ""
+  },
+  "fontFamily": "Georgia",
+  "iconSet": "fluent",
+  "id": "paper",
+  "isDark": false,
+  "metrics": {
+    "borderWidth": 1,
+    "buttonRadius": 5,
+    "cornerRadius": 6,
+    "fontSize": 13,
+    "menuRadius": 8,
+    "monoFontSize": 12,
+    "padding": 8,
+    "previewWidth": 290,
+    "rowHeight": 28,
+    "sidebarWidth": 225
+  },
+  "monoFont": "Consolas",
+  "name": "Warm Paper"
+}

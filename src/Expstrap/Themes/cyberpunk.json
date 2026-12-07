@@ -1,0 +1,52 @@
+{
+  "author": "expstrap",
+  "colors": {
+    "accent": "#00F0FF",
+    "accentHover": "#FF007F",
+    "background": "#0B0716",
+    "bevelLight": "#FFFFFF00",
+    "bevelShadow": "#00000000",
+    "border": "#FF007F88",
+    "danger": "#EB5757",
+    "hoverBg": "#00F0FF22",
+    "menuBg": "#140B28F4",
+    "menuHover": "#FF007F55",
+    "selectionBg": "#FF007F45",
+    "sidebar": "#0E081C",
+    "success": "#44CC88",
+    "surface": "#130C24",
+    "surfaceAlt": "#1D1236",
+    "tabActive": "#251545",
+    "tabInactive": "#0E081C",
+    "textMuted": "#8C6BB1",
+    "textPrimary": "#F4EEFF",
+    "textSecondary": "#00F0FF",
+    "toolbar": "#150D29"
+  },
+  "effects": {
+    "classicBevels": false,
+    "glassBlur": false,
+    "scanlines": true,
+    "trafficLights": false,
+    "wallpaperOpacity": 0,
+    "wallpaperPath": ""
+  },
+  "fontFamily": "Consolas",
+  "iconSet": "fluent",
+  "id": "cyberpunk",
+  "isDark": true,
+  "metrics": {
+    "borderWidth": 1,
+    "buttonRadius": 5,
+    "cornerRadius": 2,
+    "fontSize": 13,
+    "menuRadius": 8,
+    "monoFontSize": 12,
+    "padding": 8,
+    "previewWidth": 290,
+    "rowHeight": 28,
+    "sidebarWidth": 225
+  },
+  "monoFont": "Consolas",
+  "name": "Cyberpunk 2099"
+}

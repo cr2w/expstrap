@@ -1,0 +1,52 @@
+{
+  "author": "expstrap",
+  "colors": {
+    "accent": "#000080",
+    "accentHover": "#1084D0",
+    "background": "#FFFFFF",
+    "bevelLight": "#FFFFFF",
+    "bevelShadow": "#404040",
+    "border": "#808080",
+    "danger": "#EB5757",
+    "hoverBg": "#00008022",
+    "menuBg": "#C0C0C0",
+    "menuHover": "#000080",
+    "selectionBg": "#00008055",
+    "sidebar": "#C0C0C0",
+    "success": "#44CC88",
+    "surface": "#C0C0C0",
+    "surfaceAlt": "#DFDFDF",
+    "tabActive": "#DFDFDF",
+    "tabInactive": "#A8A8A8",
+    "textMuted": "#505050",
+    "textPrimary": "#000000",
+    "textSecondary": "#202020",
+    "toolbar": "#C0C0C0"
+  },
+  "effects": {
+    "classicBevels": true,
+    "glassBlur": false,
+    "scanlines": false,
+    "trafficLights": false,
+    "wallpaperOpacity": 0,
+    "wallpaperPath": ""
+  },
+  "fontFamily": "MS Sans Serif",
+  "iconSet": "classic-98",
+  "id": "windows-98",
+  "isDark": false,
+  "metrics": {
+    "borderWidth": 1,
+    "buttonRadius": 0,
+    "cornerRadius": 0,
+    "fontSize": 13,
+    "menuRadius": 0,
+    "monoFontSize": 12,
+    "padding": 8,
+    "previewWidth": 290,
+    "rowHeight": 22,
+    "sidebarWidth": 225
+  },
+  "monoFont": "Consolas",
+  "name": "Windows 98 Classic"
+}

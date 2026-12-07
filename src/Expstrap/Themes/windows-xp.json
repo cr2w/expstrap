@@ -1,0 +1,52 @@
+{
+  "author": "expstrap",
+  "colors": {
+    "accent": "#0054E3",
+    "accentHover": "#2874F0",
+    "background": "#FFFFFF",
+    "bevelLight": "#FFFFFF",
+    "bevelShadow": "#ACA899",
+    "border": "#7F9DB9",
+    "danger": "#EB5757",
+    "hoverBg": "#316AC520",
+    "menuBg": "#FFFFFF",
+    "menuHover": "#316AC5",
+    "selectionBg": "#316AC545",
+    "sidebar": "#D6DFF7",
+    "success": "#44CC88",
+    "surface": "#ECE9D8",
+    "surfaceAlt": "#F5F4EA",
+    "tabActive": "#FFFFFF",
+    "tabInactive": "#D8D4C0",
+    "textMuted": "#6B6A63",
+    "textPrimary": "#000000",
+    "textSecondary": "#2B3E63",
+    "toolbar": "#ECE9D8"
+  },
+  "effects": {
+    "classicBevels": true,
+    "glassBlur": false,
+    "scanlines": false,
+    "trafficLights": false,
+    "wallpaperOpacity": 0,
+    "wallpaperPath": ""
+  },
+  "fontFamily": "Tahoma",
+  "iconSet": "classic-xp",
+  "id": "windows-xp",
+  "isDark": false,
+  "metrics": {
+    "borderWidth": 1,
+    "buttonRadius": 3,
+    "cornerRadius": 3,
+    "fontSize": 13,
+    "menuRadius": 0,
+    "monoFontSize": 12,
+    "padding": 8,
+    "previewWidth": 290,
+    "rowHeight": 24,
+    "sidebarWidth": 225
+  },
+  "monoFont": "Consolas",
+  "name": "Windows XP (Luna Blue)"
+}

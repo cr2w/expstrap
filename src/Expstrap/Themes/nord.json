@@ -1,0 +1,52 @@
+{
+  "author": "expstrap",
+  "colors": {
+    "accent": "#88C0D0",
+    "accentHover": "#8FBCBB",
+    "background": "#2E3440",
+    "bevelLight": "#FFFFFF00",
+    "bevelShadow": "#00000000",
+    "border": "#4C566A",
+    "danger": "#EB5757",
+    "hoverBg": "#FFFFFF10",
+    "menuBg": "#3B4252F5",
+    "menuHover": "#88C0D044",
+    "selectionBg": "#88C0D03D",
+    "sidebar": "#292E39",
+    "success": "#44CC88",
+    "surface": "#3B4252",
+    "surfaceAlt": "#434C5E",
+    "tabActive": "#434C5E",
+    "tabInactive": "#2E3440",
+    "textMuted": "#81A1C1",
+    "textPrimary": "#ECEFF4",
+    "textSecondary": "#D8DEE9",
+    "toolbar": "#333A47"
+  },
+  "effects": {
+    "classicBevels": false,
+    "glassBlur": false,
+    "scanlines": false,
+    "trafficLights": false,
+    "wallpaperOpacity": 0,
+    "wallpaperPath": ""
+  },
+  "fontFamily": "Segoe UI",
+  "iconSet": "fluent",
+  "id": "nord",
+  "isDark": true,
+  "metrics": {
+    "borderWidth": 1,
+    "buttonRadius": 5,
+    "cornerRadius": 6,
+    "fontSize": 13,
+    "menuRadius": 8,
+    "monoFontSize": 12,
+    "padding": 8,
+    "previewWidth": 290,
+    "rowHeight": 28,
+    "sidebarWidth": 225
+  },
+  "monoFont": "Consolas",
+  "name": "Nord Frost"
+}

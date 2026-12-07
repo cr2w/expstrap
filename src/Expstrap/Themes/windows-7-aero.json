@@ -1,0 +1,52 @@
+{
+  "author": "expstrap",
+  "colors": {
+    "accent": "#1E88E5",
+    "accentHover": "#42A5F5",
+    "background": "#FCFDFF",
+    "bevelLight": "#FFFFFF00",
+    "bevelShadow": "#00000000",
+    "border": "#9CC2E6",
+    "danger": "#EB5757",
+    "hoverBg": "#3399FF1C",
+    "menuBg": "#F2F7FDE8",
+    "menuHover": "#3399FF44",
+    "selectionBg": "#3399FF38",
+    "sidebar": "#F1F6FC",
+    "success": "#44CC88",
+    "surface": "#EAF3FBE8",
+    "surfaceAlt": "#DCEBFA",
+    "tabActive": "#FFFFFF",
+    "tabInactive": "#CFE4FA",
+    "textMuted": "#6E829C",
+    "textPrimary": "#1A2332",
+    "textSecondary": "#3F536E",
+    "toolbar": "#D9ECFFDC"
+  },
+  "effects": {
+    "classicBevels": false,
+    "glassBlur": true,
+    "scanlines": false,
+    "trafficLights": false,
+    "wallpaperOpacity": 0,
+    "wallpaperPath": ""
+  },
+  "fontFamily": "Segoe UI",
+  "iconSet": "fluent",
+  "id": "windows-7-aero",
+  "isDark": false,
+  "metrics": {
+    "borderWidth": 1,
+    "buttonRadius": 5,
+    "cornerRadius": 6,
+    "fontSize": 13,
+    "menuRadius": 8,
+    "monoFontSize": 12,
+    "padding": 8,
+    "previewWidth": 290,
+    "rowHeight": 28,
+    "sidebarWidth": 225
+  },
+  "monoFont": "Consolas",
+  "name": "Windows 7 Aero"
+}

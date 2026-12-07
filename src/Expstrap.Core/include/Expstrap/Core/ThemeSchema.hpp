@@ -96,7 +96,7 @@ struct ThemeDefinition {
     std::string name           = "Ember";
     std::string mood           = "a desk at dusk, lit by a single warm lamp";
     std::string palette_source = "expstrap original warm charcoal & amber";
-    std::string author         = "cr2w";
+    std::string author         = "shipri";
     bool is_dark               = true;
     std::string density_preset = "cozy"; // "compact", "cozy", "spacious"
     std::string font_family    = "Inter";

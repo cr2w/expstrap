@@ -8,11 +8,11 @@ BEGIN
   BEGIN
     BLOCK "040904E4"
     BEGIN
-      VALUE "CompanyName", "cr2w"
+      VALUE "CompanyName", "shipri"
       VALUE "FileDescription", "expstrap - EXPERIMENTAL system-wide Open/Save file dialog interceptor (dialog replacement payload)"
       VALUE "FileVersion", "0.0.3"
       VALUE "InternalName", "expstrap-fdt"
-      VALUE "LegalCopyright", "MIT License (c) 2026 cr2w"
+      VALUE "LegalCopyright", "MIT License (c) 2026 shipri"
       VALUE "OriginalFilename", "expstrap-fdt.dll"
       VALUE "ProductName", "expstrap"
       VALUE "ProductVersion", "0.0.3"

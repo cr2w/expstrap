@@ -90,7 +90,7 @@ bool ThemeDefinition::from_json(const JsonValue& root, ThemeDefinition& out, std
     t.name           = name;
     t.mood           = root.get_string("mood");
     t.palette_source = root.get_string("paletteSource");
-    t.author         = root.get_string("author", "cr2w");
+    t.author         = root.get_string("author", "shipri");
     t.is_dark        = root.get_bool("isDark", true);
     t.density_preset = root.get_string("densityPreset", "cozy");
     t.font_family    = root.get_string("fontFamily", "Segoe UI");

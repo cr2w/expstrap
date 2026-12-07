@@ -436,7 +436,7 @@ const std::vector<SettingDescriptor>& SettingsCatalog::all_descriptors() {
 
         // 12. About (2)
         {"about.version",               "About", "expstrap Version",                 "0.0.3 (Portable x64 + ARM64)", SettingControlKind::Action, {}},
-        {"about.license",               "About", "Open-Source License",              "MIT License — Copyright (c) 2026 cr2w (Zero Telemetry)", SettingControlKind::Action, {}},
+        {"about.license",               "About", "Open-Source License",              "MIT License — Copyright (c) 2026 shipri (Zero Telemetry)", SettingControlKind::Action, {}},
     };
     return kAll;
 }

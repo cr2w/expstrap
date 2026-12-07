@@ -10,11 +10,11 @@ BEGIN
   BEGIN
     BLOCK "040904E4"
     BEGIN
-      VALUE "CompanyName", "cr2w"
+      VALUE "CompanyName", "shipri"
       VALUE "FileDescription", "expstrap - Fast Portable Windows File Explorer"
       VALUE "FileVersion", "0.0.3"
       VALUE "InternalName", "expstrap"
-      VALUE "LegalCopyright", "MIT License (c) 2026 cr2w"
+      VALUE "LegalCopyright", "MIT License (c) 2026 shipri"
       VALUE "OriginalFilename", "expstrap.exe"
       VALUE "ProductName", "expstrap"
       VALUE "ProductVersion", "0.0.3"

@@ -158,7 +158,7 @@ Key Shortcuts:
   F2                    Inline rename
   Ctrl+Z / Ctrl+Y       Undo / Redo file & batch-rename operations
 
-License: MIT — https://github.com/cr2w/expstrap
+License: MIT — https://github.com/shipri/expstrap
 """
 
 

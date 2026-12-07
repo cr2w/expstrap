@@ -98,15 +98,17 @@ size_t LocalSearchIndex::index_directory(
     const std::function<bool()>& is_cancelled) {
     const auto t0 = std::chrono::steady_clock::now();
     std::error_code ec;
-    if (!std::filesystem::exists(root_dir, ec) || !std::filesystem::is_directory(root_dir, ec)) {
+    const std::string root_utf8 = PathUtils::to_utf8(root_dir);
+    const std::string root_key  = norm_scope_prefix(root_utf8);
+    // Enumerate through extended-length (\\?\) paths so >260-char (§1.8) entries are enumerable
+    // on Windows regardless of the process manifest / LongPathsEnabled policy (no-op for short/POSIX paths).
+    const std::filesystem::path root_fs = PathUtils::from_utf8(PathUtils::to_extended_long_path(root_utf8));
+    if (!std::filesystem::exists(root_fs, ec) || !std::filesystem::is_directory(root_fs, ec)) {
         return 0;
     }
 
-    const std::string root_utf8 = PathUtils::to_utf8(root_dir);
-    const std::string root_key  = norm_scope_prefix(root_utf8);
-
     int64_t root_mtime = 0;
-    const auto rft = std::filesystem::last_write_time(root_dir, ec);
+    const auto rft = std::filesystem::last_write_time(root_fs, ec);
     if (!ec) root_mtime = fs_time_to_epoch(rft);
 
     // Stage into temporary buffers outside the write lock so concurrent queries never block!
@@ -116,7 +118,7 @@ size_t LocalSearchIndex::index_directory(
     staged.records_.reserve(4096);
 
     std::filesystem::recursive_directory_iterator it(
-        root_dir, std::filesystem::directory_options::skip_permission_denied, ec);
+        root_fs, std::filesystem::directory_options::skip_permission_denied, ec);
     const std::filesystem::recursive_directory_iterator end;
     size_t count = 0;
     while (!ec && it != end) {
@@ -131,7 +133,9 @@ size_t LocalSearchIndex::index_directory(
                 it.disable_recursion_pending();
             }
             const bool is_dir = std::filesystem::is_directory(st);
-            const std::string full_u8 = PathUtils::to_utf8(it->path());
+            // Store plain (prefix-free) paths so display and scope matching stay clean;
+            // normalize_windows_path strips extended prefixes at query time anyway.
+            const std::string full_u8 = PathUtils::strip_extended_prefix(PathUtils::to_utf8(it->path()));
             const std::string_view leaf = PathUtils::file_name(full_u8);
             const bool is_dot_hidden = (!leaf.empty() && leaf.front() == '.');
             if (include_hidden || !is_dot_hidden) {

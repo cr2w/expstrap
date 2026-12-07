@@ -556,8 +556,10 @@ void test_unicode_russian_emoji_search_and_fuzz() {
 
     const auto write_dummy = [](const std::filesystem::path& p, std::string_view body) {
         std::error_code lec;
-        std::filesystem::create_directories(p.parent_path(), lec);
-        std::ofstream ofs(p, std::ios::binary);
+        // Route writes through extended-length paths so the >260-char fixture is creatable on Windows too.
+        const auto longp = PathUtils::from_utf8(PathUtils::to_extended_long_path(PathUtils::to_utf8(p)));
+        std::filesystem::create_directories(longp.parent_path(), lec);
+        std::ofstream ofs(longp, std::ios::binary);
         ofs.write(body.data(), static_cast<std::streamsize>(body.size()));
     };
 

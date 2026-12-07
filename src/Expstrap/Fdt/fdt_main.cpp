@@ -524,7 +524,7 @@ HRESULT STDMETHODCALLTYPE ProxySave_SetProperties(IFileDialog* This, IPropertySt
     if (!s->real_save) return E_NOTIMPL;
     return s->real_save->SetProperties( pStore);
 }
-HRESULT STDMETHODCALLTYPE ProxySave_SetCollectedProperties(IFileDialog* This, IPropertyDescriptionList* pList, WINBOOL fAppendDefault) {
+HRESULT STDMETHODCALLTYPE ProxySave_SetCollectedProperties(IFileDialog* This, IPropertyDescriptionList* pList, BOOL fAppendDefault) {
     DialogProxy* s = self_of(This);
     if (!s->real_save) return E_NOTIMPL;
     return s->real_save->SetCollectedProperties( pList, fAppendDefault);
@@ -605,7 +605,7 @@ struct FileSaveDialogVtbl {
     HRESULT (STDMETHODCALLTYPE* SetFilter)(IFileDialog*, IShellItemFilter*);
     HRESULT (STDMETHODCALLTYPE* SetSaveAsItem)(IFileDialog*, IShellItem*);
     HRESULT (STDMETHODCALLTYPE* SetProperties)(IFileDialog*, IPropertyStore*);
-    HRESULT (STDMETHODCALLTYPE* SetCollectedProperties)(IFileDialog*, IPropertyDescriptionList*, WINBOOL);
+    HRESULT (STDMETHODCALLTYPE* SetCollectedProperties)(IFileDialog*, IPropertyDescriptionList*, BOOL);
     HRESULT (STDMETHODCALLTYPE* GetProperties)(IFileDialog*, IPropertyStore**);
     HRESULT (STDMETHODCALLTYPE* ApplyProperties)(IFileDialog*, IShellItem*, IPropertyStore*, HWND, IFileOperationProgressSink*);
 };

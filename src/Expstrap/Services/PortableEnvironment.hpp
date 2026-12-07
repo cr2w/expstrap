@@ -90,6 +90,7 @@ public:
     const core::ContextMenuConfig& context_menu() const noexcept { return context_menu_; }
     void reload_context_menu();
     void save_context_menu();
+    const std::string& context_menu_parse_error() const noexcept { return context_menu_parse_error_; }
 
     const std::vector<core::ThemeDefinition>& themes() const noexcept { return themes_; }
     const core::ThemeDefinition& active_theme() const noexcept { return active_theme_; }
@@ -119,6 +120,7 @@ private:
     std::filesystem::path icons_dir_;
     std::filesystem::path settings_path_;
     std::filesystem::path context_menu_path_;
+    std::string context_menu_parse_error_;
     std::filesystem::path sidebar_path_;
     std::filesystem::path tags_path_;
     std::filesystem::path named_sessions_path_;

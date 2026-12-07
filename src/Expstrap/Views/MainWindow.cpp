@@ -2228,6 +2228,42 @@ void MainWindow::render_settings_window(ID2D1SolidColorBrush* br, float win_w, f
 
     // Special rich cards for Appearance (Theme Gallery), Integration (Status + Restore Windows Defaults), and About!
     if (sui.search_query.empty() && active_sec_name == "Appearance") {
+        const D2D1_RECT_F sb_card{body.left, cy, body.right - 8.0f, cy + 26.0f};
+        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, "Sidebar Groups (visibility & order)",
+                       {sb_card.left, sb_card.top, sb_card.right, sb_card.bottom});
+        cy += 28.0f;
+        {
+            auto& scfg = vm_.env().sidebar();
+            for (size_t gi = 0; gi < scfg.groups.size(); ++gi) {
+                auto& g = scfg.groups[gi];
+                const D2D1_RECT_F row{body.left, cy, body.right - 8.0f, cy + 24.0f};
+                const bool vis = g.visible;
+                draw_rect_themed(rt_, br, th, row, 3.0f, vis ? th.colors.surface : th.colors.background, &th.colors.border);
+                draw_utf8_text(rt_, fmt_small_, br, vis ? th.colors.text_primary : th.colors.text_muted,
+                               g.title + (g.is_dynamic_drives ? "  (drives)" : g.is_dynamic_network ? "  (network)" : ""),
+                               {row.left + 10.0f, row.top, row.right - 158.0f, row.bottom});
+                // visibility toggle
+                const D2D1_RECT_F vis_b{row.right - 120.0f, row.top + 2.0f, row.right - 88.0f, row.bottom - 2.0f};
+                draw_rect_themed(rt_, br, th, vis_b, 3.0f, vis ? th.colors.accent : th.colors.surface_alt, &th.colors.border);
+                draw_utf8_text(rt_, fmt_small_, br, vis ? core::RgbaColor{255,255,255,255} : th.colors.text_muted,
+                               vis ? "shown" : "hidden", {vis_b.left + 3.0f, vis_b.top, vis_b.right, vis_b.bottom});
+                hit_zones_.push_back({HitZone::Kind::SidebarGroupToggleVis, vis_b.left, vis_b.top, vis_b.right - vis_b.left, vis_b.bottom - vis_b.top, gi, {}, false, 0});
+                // up / down reorder
+                const D2D1_RECT_F up_b{row.right - 78.0f, row.top + 2.0f, row.right - 48.0f, row.bottom - 2.0f};
+                const D2D1_RECT_F dn_b{row.right - 40.0f, row.top + 2.0f, row.right - 10.0f, row.bottom - 2.0f};
+                draw_rect_themed(rt_, br, th, up_b, 3.0f, th.colors.surface_alt, &th.colors.border);
+                draw_rect_themed(rt_, br, th, dn_b, 3.0f, th.colors.surface_alt, &th.colors.border);
+                draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, " ^ ", {up_b.left, up_b.top, up_b.right, up_b.bottom});
+                draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, " v ", {dn_b.left, dn_b.top, dn_b.right, dn_b.bottom});
+                hit_zones_.push_back({HitZone::Kind::SidebarGroupMoveUp,   up_b.left, up_b.top, 30.0f, 20.0f, gi, {}, false, 0});
+                hit_zones_.push_back({HitZone::Kind::SidebarGroupMoveDown, dn_b.left, dn_b.top, 30.0f, 20.0f, gi, {}, false, 0});
+                cy += 28.0f;
+            }
+        }
+        draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted,
+                       "Tip: edit expstrap/data/sidebar.json for full pin/rename/reorder control (pinned folders + home tiles).",
+                       {body.left, cy + 2.0f, body.right - 8.0f, cy + 20.0f});
+        cy += 26.0f;
         const D2D1_RECT_F te_card{body.left, cy, body.right - 8.0f, cy + 56.0f};
         draw_rect_themed(rt_, br, th, te_card, 5.0f, th.colors.surface_alt, &th.colors.accent);
         draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary,
@@ -2244,6 +2280,19 @@ void MainWindow::render_settings_window(ID2D1SolidColorBrush* br, float win_w, f
         cy += 64.0f;
         draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, "Hand-Crafted Theme Gallery (16 Built-in Themes + Adaptive)", {body.left, cy, body.right, cy + 24.0f});
         cy += 28.0f;
+        // Adaptive (OKLCH) card: one picked color drives the whole palette
+        {
+            const bool adaptive_sel = (th.id == "adaptive");
+            const D2D1_RECT_F ac{body.left, cy, body.left + 166.0f, cy + 44.0f};
+            core::RgbaColor seed{217, 119, 6, 255};
+            core::RgbaColor::parse_hex(vm_.env().settings().adaptive_seed_hex, seed);
+            draw_rect_themed(rt_, br, th, ac, 4.0f, th.colors.surface, adaptive_sel ? &th.colors.accent : &th.colors.border);
+            draw_rect_themed(rt_, br, th, {ac.left + 8.0f, ac.top + 10.0f, ac.left + 16.0f, ac.bottom - 10.0f}, 2.0f, seed);
+            draw_utf8_text(rt_, adaptive_sel ? fmt_bold_ : fmt_small_, br, th.colors.text_primary, "Adaptive",
+                           {ac.left + 22.0f, ac.top + 4.0f, ac.right - 6.0f, ac.bottom - 4.0f});
+            hit_zones_.push_back({HitZone::Kind::SetupThemeChip, ac.left, ac.top, 166.0f, 44.0f, 0, "adaptive", false, 0});
+            cy += 52.0f;
+        }
         float gx = body.left;
         for (const auto& t : vm_.env().themes()) {
             const float cw = 166.0f, ch = 44.0f;
@@ -2623,6 +2672,16 @@ void MainWindow::render_active_overlay(float win_w, float win_h) {
                        {px + 20.0f, py + 14.0f, px + 520.0f, py + 44.0f});
 
         float cy = py + 54.0f;
+        // §context-menu-fix: surface contextmenu.json parse problems instead of silently
+        // falling back to built-in items (this is why custom entries "didn't appear").
+        if (!vm_.env().context_menu_parse_error().empty()) {
+            const D2D1_RECT_F warn{px + 20.0f, cy, px + pw - 20.0f, cy + 40.0f};
+            draw_rect_themed(rt_, br, th, warn, 4.0f, core::RgbaColor{214, 158, 46, 28}, &core::RgbaColor{214, 158, 46, 255});
+            draw_utf8_text(rt_, fmt_small_, br, core::RgbaColor{240, 200, 110, 255},
+                           "contextmenu.json issue: " + vm_.env().context_menu_parse_error().substr(0, 130),
+                           {warn.left + 10.0f, warn.top + 2.0f, warn.right - 10.0f, warn.bottom - 2.0f});
+            cy += 46.0f;
+        }
         for (size_t i = 0; i < vm_.env().context_menu().items.size() && cy + 28.0f < py + ph - 90.0f; ++i) {
             const auto& ci = vm_.env().context_menu().items[i];
             const D2D1_RECT_F r{px + 20.0f, cy, px + pw - 20.0f, cy + 26.0f};
@@ -2851,6 +2910,33 @@ void MainWindow::on_left_click(float px, float py, bool double_click, bool ctrl,
             case HitZone::Kind::QuickViewZoomOut:
                 vm_.quick_view().image_zoom = std::clamp(vm_.quick_view().image_zoom - 0.25f, 0.25f, 5.0f);
                 return;
+            case HitZone::Kind::SidebarGroupToggleVis: {
+                auto& scfg = vm_.env().sidebar();
+                if (it->index < scfg.groups.size()) {
+                    scfg.groups[it->index].visible = !scfg.groups[it->index].visible;
+                    vm_.env().save_sidebar();
+                    vm_.rebuild_sidebar();
+                }
+                return;
+            }
+            case HitZone::Kind::SidebarGroupMoveUp: {
+                auto& scfg = vm_.env().sidebar();
+                if (it->index < scfg.groups.size() && it->index > 0) {
+                    std::swap(scfg.groups[it->index], scfg.groups[it->index - 1]);
+                    vm_.env().save_sidebar();
+                    vm_.rebuild_sidebar();
+                }
+                return;
+            }
+            case HitZone::Kind::SidebarGroupMoveDown: {
+                auto& scfg = vm_.env().sidebar();
+                if (it->index + 1 < scfg.groups.size()) {
+                    std::swap(scfg.groups[it->index], scfg.groups[it->index + 1]);
+                    vm_.env().save_sidebar();
+                    vm_.rebuild_sidebar();
+                }
+                return;
+            }
             case HitZone::Kind::QuickViewBlocker:
                 return; // §7: swallow clicks inside the popup so the file list behind never sees them
             case HitZone::Kind::QuickViewPlayPause:

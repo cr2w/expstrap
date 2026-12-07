@@ -1,6 +1,10 @@
-# expstrap
+<p align="center">
+  <img src="docs/assets/expstrap-logo.png" width="96" height="96" alt="expstrap — orange folder logo" />
+</p>
 
-fast, lightweight, portable windows explorer replacement (`0.0.4`).
+<h1 align="center">expstrap</h1>
+
+<p align="center">fast, lightweight, portable windows explorer replacement (`0.0.4`).</p>
 
 ## what it is
 
@@ -14,8 +18,10 @@ fast, lightweight, portable windows explorer replacement (`0.0.4`).
 - **full settings window (`ctrl+,`)** — 72+ searchable settings, keybinding editor with conflict detection, opt-in reversible explorer replacement (`hkcu` + one-click restore)
 - **batch multi-rename (`ctrl+shift+r`)** — live preview, regex capture groups, conflict guard, full `ctrl+z` undo
 - **virtual archive & remote browsing** — open `.zip`, `.7z`, `.tar`, `.tar.gz`, `.rar` inline; `sftp://` and `mtp://` device folders
-- **rich preview & quick view (`spacebar`)** — zoomable images, video frame + scrubber, audio waveform, pdf, fonts, archives
-- **14 hand-crafted themes** — ember, deep-sea, paper, terminal, windows-xp, windows-98, windows-7-aero, macos-classic, nord, gruvbox-dark, catppuccin-mocha, solarized-dark, tokyonight, amoled
+- **rich preview & quick view (`spacebar`)** — playing audio/video via windows mci, zoomable images, audio waveform, pdf, fonts, archives
+- **16 hand-crafted themes + adaptive oklch theme** — ember, deep-sea, paper, terminal, windows-xp, windows-98, windows-7-aero, macos-classic, nord, gruvbox-dark, catppuccin-mocha, solarized-dark, tokyonight, amoled, workbench, dusk — plus a one-color oklch adaptive theme and an in-app theme editor
+- **drag & drop both ways** — drop files into the open folder (hdrop + cid@7-zip/shell pidl arrays), drag files out to explorer/7-zip/browsers
+- **type-to-search** — just start typing in the file list to filter instantly
 
 ## run portable
 

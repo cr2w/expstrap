@@ -219,14 +219,30 @@ void PortableEnvironment::save_settings() {
 
 void PortableEnvironment::reload_context_menu() {
     const std::string raw = read_file_utf8(context_menu_path_);
+    context_menu_parse_error_.clear();
     core::ContextMenuConfig parsed;
     std::string err;
     if (!raw.empty() && core::ContextMenuConfig::from_json_string(raw, parsed, &err)) {
         context_menu_ = std::move(parsed);
-    } else {
-        if (!err.empty()) logger_.log("WARN", "ContextMenu", "Failed parsing contextmenu.json: " + err);
-        context_menu_ = core::ContextMenuConfig::seeded_defaults();
+        return;
     }
+    // §context-menu-fix: strict parse failed — salvage every valid entry instead of silently
+    // dropping the user's custom items (e.g. "Edit in Notepad++").
+    size_t skipped = 0;
+    std::string lenient_err;
+    core::ContextMenuConfig salvaged;
+    if (!raw.empty() && core::ContextMenuConfig::from_json_string_lenient(raw, salvaged, &lenient_err, &skipped)
+        && (!salvaged.items.empty() || skipped == 0)) {
+        context_menu_ = std::move(salvaged);
+        context_menu_parse_error_ = lenient_err.empty()
+            ? ("contextmenu.json had " + std::to_string(skipped) + " invalid entr" + (skipped == 1 ? "y" : "ies") + " (skipped)")
+            : lenient_err;
+        logger_.log("WARN", "ContextMenu", context_menu_parse_error_);
+        return;
+    }
+    if (!err.empty()) logger_.log("WARN", "ContextMenu", "Failed parsing contextmenu.json: " + err);
+    context_menu_parse_error_ = err.empty() ? "contextmenu.json could not be parsed (showing built-in items only)" : err;
+    context_menu_ = core::ContextMenuConfig::seeded_defaults();
 }
 
 void PortableEnvironment::save_context_menu() {

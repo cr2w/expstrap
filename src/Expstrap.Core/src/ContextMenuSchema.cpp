@@ -184,6 +184,57 @@ bool ContextMenuConfig::from_json_string(std::string_view json_text, ContextMenu
     return from_json(root, out, error_out);
 }
 
+bool ContextMenuConfig::from_json_lenient(
+    const JsonValue& root,
+    ContextMenuConfig& out,
+    std::string* error_out,
+    size_t* skipped_out) {
+    // §context-menu-fix: never let one malformed entry silently nuke the user's whole menu.
+    if (!root.is_object()) {
+        if (error_out) *error_out = "contextmenu.json root must be a JSON object";
+        return false;
+    }
+    if (!root.contains("items") || !root.get("items").is_array()) {
+        if (error_out) *error_out = "contextmenu.json must contain an 'items' array";
+        return false;
+    }
+    ContextMenuConfig cfg;
+    cfg.schema_version = static_cast<int>(root.get_int64("schemaVersion", 2));
+    const auto& arr = root.get("items").as_array();
+    size_t skipped = 0;
+    std::string first_err;
+    for (size_t i = 0; i < arr.size(); ++i) {
+        CustomMenuItem item;
+        std::string item_err;
+        if (!parse_custom_item_recursive(arr[i], i, item, &item_err, 0)) {
+            ++skipped;
+            if (first_err.empty()) first_err = item_err;
+            continue;
+        }
+        cfg.items.push_back(std::move(item));
+    }
+    out = std::move(cfg);
+    if (skipped > 0) {
+        if (error_out) *error_out = "skipped " + std::to_string(skipped) + " invalid context menu entr" + (skipped == 1 ? "y" : "ies") + ": " + first_err;
+        if (skipped_out) *skipped_out = skipped;
+        return true; // partial success: caller keeps what parsed
+    }
+    if (skipped_out) *skipped_out = 0;
+    return true;
+}
+
+bool ContextMenuConfig::from_json_string_lenient(
+    std::string_view json_text,
+    ContextMenuConfig& out,
+    std::string* error_out,
+    size_t* skipped_out) {
+    JsonValue root;
+    if (!JsonValue::parse(json_text, root, error_out)) {
+        return false;
+    }
+    return from_json_lenient(root, out, error_out, skipped_out);
+}
+
 JsonValue ContextMenuConfig::to_json() const {
     JsonValue root = JsonValue::Object{};
     root["schemaVersion"] = schema_version;

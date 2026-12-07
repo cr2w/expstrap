@@ -62,6 +62,9 @@ public:
 
     static bool from_json(const JsonValue& root, ContextMenuConfig& out, std::string* error_out = nullptr);
     static bool from_json_string(std::string_view json_text, ContextMenuConfig& out, std::string* error_out = nullptr);
+    /// Tolerant loader: parses every valid item, skips invalid ones (reports count/error via out-params).
+    static bool from_json_lenient(const JsonValue& root, ContextMenuConfig& out, std::string* error_out = nullptr, size_t* skipped_out = nullptr);
+    static bool from_json_string_lenient(std::string_view json_text, ContextMenuConfig& out, std::string* error_out = nullptr, size_t* skipped_out = nullptr);
     JsonValue to_json() const;
     std::string to_json_string(int indent = 2) const;
 

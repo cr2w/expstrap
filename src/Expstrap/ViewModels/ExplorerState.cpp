@@ -37,7 +37,10 @@ MainViewModel::MainViewModel(services::PortableEnvironment& env, void* hwnd)
         [this](std::string_view txt) { shell::Win32ShellFileOperation::clipboard_set_text(hwnd_, txt); }
     );
     // §2.1: pre-warm HKCR static verbs so the first right-click paints in < 5 ms.
-    menu_extractor_.prewarm_common_verbs_async();
+    // §perf: gated by the `perf.startup_prewarm` setting — users who disable it pay for verbs on first right-click.
+    if (env.settings().startup_prewarm) {
+        menu_extractor_.prewarm_common_verbs_async();
+    }
 }
 
 MainViewModel::~MainViewModel() {
@@ -1271,6 +1274,9 @@ void MainViewModel::rebuild_sidebar() {
     // §3.7: sidebar is driven by `sidebar.json` (user-customizable groups, collapse, pins).
     for (const auto& gspec : cfg.groups) {
         if (!gspec.visible) continue;
+        // §3.7: the Appearance toggles are a hard override, even when sidebar.json enables a group
+        if (gspec.id == "system"  && !env_.settings().show_sidebar_system) continue;
+        if (gspec.id == "network" && !env_.settings().show_sidebar_network) continue;
         SidebarGroup grp{gspec.id, gspec.title, gspec.collapsed, {}};
         for (const auto& item : gspec.items) {
             if (!item.visible) continue;

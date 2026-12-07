@@ -728,6 +728,26 @@ void test_settings_matrix_adaptive_theme_and_security() {
     CHECK_TRUE(scrubbed.find("bob_private") == std::string::npos);
     CHECK_TRUE(scrubbed.find("<user>") != std::string::npos);
 
+    // 5b. §context-menu-fix: one malformed item must not nuke the user's custom entries
+    {
+        ContextMenuConfig lenient_cfg;
+        std::string lenient_err;
+        size_t skipped = 0;
+        const bool ok = ContextMenuConfig::from_json_string_lenient(
+            R"({"schemaVersion":2,"items":[{"id":"good_notepad","label":"Edit in Notepad++","command":"notepad++.exe","args":"\"{path}\""},{"id":"broken_entry","label":""},{"id":"good_ps","label":"Open PowerShell","command":"powershell.exe","args":"Set-Location '{dir}'"}]})",
+            lenient_cfg, &lenient_err, &skipped);
+        CHECK_TRUE(ok);
+        CHECK_EQ(static_cast<int>(skipped), 1);
+        CHECK_EQ(static_cast<int>(lenient_cfg.items.size()), 2);
+        CHECK_EQ(lenient_cfg.items[0].id, std::string("good_notepad"));
+        CHECK_EQ(lenient_cfg.items[1].id, std::string("good_ps"));
+        // Strict mode still rejects the whole file (tests the failure path callers see)
+        ContextMenuConfig strict_cfg;
+        CHECK_TRUE(!ContextMenuConfig::from_json_string(
+            R"({"schemaVersion":2,"items":[{"id":"broken_entry","label":""}]})",
+            strict_cfg));
+    }
+
     // 6. §3.7 SidebarConfig + TagDatabase + SessionRegistry JSON round-trips
     SidebarConfig sb = SidebarConfig::seeded_defaults();
     sb.pin_folder("D:\\Work\\\xD0\x9F\xD1\x80\xD0\xBE\xD0\xB5\xD0\xBA\xD1\x82\xD1\x8B", "\xD0\x9F\xD1\x80\xD0\xBE\xD0\xB5\xD0\xBA\xD1\x82\xD1\x8B");

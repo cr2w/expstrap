@@ -135,9 +135,13 @@ On **cancel**, Method 1 sends `WM_CLOSE` to the hidden dialog (host cancels); Me
 - **Dialog restoration.** If launching the picker fails (e.g., `expstrap.exe` was moved), the native dialog is
   un-hidden (`SW_SHOW`) — you never lose a dialog to a failed hand-off. Method 2 additionally falls back to the
   fully native dialog whenever its own launch path fails.
-- **Foreign processes we never touch:** our own process (the hook uses `WINEVENT_SKIPOWNPROCESS` / name check),
-  elevated processes when we are not elevated (UIPI), anything under `System32`/`SysWOW64`, Explorer, Session-0
-  services.
+- **Foreign processes we never touch:** our own process (name check), Session-0 services, Explorer, and a fixed
+  name-based denylist of critical/shell/security processes (`dwm`, `winlogon`, `lsass`, `csrss`, `smss`, `services`,
+  `fontdrvhost`, `sihost`, `msmpeng`, `searchindexer`, `startmenuexperiencehost`, `applicationframehost`, …).
+  Notepad, mspaint, wordpad and other stock **apps** under `System32` *are* intercepted. Elevated apps are
+  additionally unhookable by construction (UIPI: the OS will not map this DLL into a higher-integrity process).
+- **Folder-picking dialogs stay native.** COM dialogs created with `FOS_PICKFOLDERS` (e.g. shell "Move To...")
+  are always answered by the real native dialog until the picker supports folder selection.
 - **Filter detection is best effort.** The "Files of type" combo is read heuristically from descendant `ComboBox`
   controls (Method 1) or from the captured `COMDLG_FILTERSPEC`/`OPENFILENAMEW` filter (Method 2); if nothing
   matches, `All files (*.*)` is used and no filtering is lost.

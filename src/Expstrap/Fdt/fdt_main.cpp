@@ -428,6 +428,10 @@ HRESULT STDMETHODCALLTYPE Proxy_Show(IFileDialog* This, HWND hwndOwner) {
         // Scope selector excludes this kind: native dialog path (ultimate fail-safe).
         return s->real->Show( hwndOwner);
     }
+    if (s->options & FOS_PICKFOLDERS) {
+        // Folder-picking dialogs (e.g. shell "Move To...") stay native until the picker supports them.
+        return s->real->Show( hwndOwner);
+    }
     // Build "Name (*.ext;*.ext2)" filter text for the picker from the captured specs
     wchar_t filter_w[1024]{};
     UINT idx = s->file_type_index > 0 ? s->file_type_index - 1 : 0;
@@ -895,11 +899,28 @@ bool target_process_excluded() {
     // Session 0 (services) — no UI there anyway, but stay conservative
     DWORD session = 0;
     if (ProcessIdToSessionId(GetCurrentProcessId(), &session) && session == 0) return true;
-    // System processes by name
+    // Critical / shell / security processes by file name (case-insensitive). Notepad, mspaint,
+    // wordpad and other stock *apps* under System32 ARE intercepted — only the processes that must
+    // never be touched are excluded. Elevated apps are additionally protected by UIPI (the OS will
+    // not load this DLL into higher-integrity processes at all).
     wchar_t path[32768]{};
     if (GetModuleFileNameW(nullptr, path, 32768) > 0) {
-        if (wcsstr(path, L"\\system32\\") || wcsstr(path, L"\\syswow64\\")) return true;
-        if (wcsstr(path, L"\\Windows\\explorer.exe")) return true; // keep shell/Explorer stock
+        const wchar_t* name = wcsrchr(path, L'\\');
+        name = name ? name + 1 : path;
+        static const wchar_t* const kExcluded[] = {
+            L"system", L"registry", L"memcompression",
+            L"smss.exe", L"csrss.exe", L"wininit.exe", L"winlogon.exe", L"services.exe",
+            L"lsass.exe", L"lsaiso.exe", L"fontdrvhost.exe", L"dwm.exe", L"sihost.exe",
+            L"msmpeng.exe", L"nisrv.exe", L"sgrmbroker.exe", L"spoolsv.exe", L"wmiprvse.exe",
+            L"searchindexer.exe", L"searchprotocolhost.exe", L"searchfilterhost.exe",
+            L"runtimebroker.exe", L"conhost.exe", L"ctfmon.exe", L"securityhealthservice.exe",
+            L"securityhealthsystray.exe", L"startmenuexperiencehost.exe", L"shellexperiencehost.exe",
+            L"textinputhost.exe", L"applicationframehost.exe", L"searchapp.exe", L"searchhost.exe",
+            L"explorer.exe", // keep shell/Explorer stock
+        };
+        for (const wchar_t* e : kExcluded) {
+            if (_wcsicmp(name, e) == 0) return true;
+        }
     }
     return false;
 }

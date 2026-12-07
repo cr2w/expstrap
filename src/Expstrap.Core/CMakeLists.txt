@@ -2,6 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 
 add_library(ExpstrapCore STATIC
     src/Json.cpp
+    src/UnicodeText.cpp
     src/PathUtils.cpp
     src/ThemeSchema.cpp
     src/ContextMenuSchema.cpp
@@ -9,6 +10,8 @@ add_library(ExpstrapCore STATIC
     src/FileOperations.cpp
     src/PreviewDetector.cpp
     src/SettingsCatalog.cpp
+    src/SidebarSchema.cpp
+    src/SearchIndex.cpp
     src/Crash/CrashGuard.cpp
     src/Rename/MultiRename.cpp
     src/Archive/ArchiveVfs.cpp

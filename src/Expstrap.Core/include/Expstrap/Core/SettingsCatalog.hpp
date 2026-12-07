@@ -121,6 +121,9 @@ public:
     /// @summary Cycle/toggle `setting_id` in `s` when clicked in Settings UI.
     static void cycle_or_toggle(AppSettings& s, std::string_view setting_id);
 
+    /// @summary Directly set `setting_id` in `s` to `value` (used by dropdowns, text/color/folder inputs, and matrix tests).
+    static bool set_value(AppSettings& s, std::string_view setting_id, std::string_view value);
+
     /// @summary Reset a single setting back to its factory default ("Reset to default" per-setting §2.2).
     static void reset_single_to_default(AppSettings& s, std::string_view setting_id);
 };

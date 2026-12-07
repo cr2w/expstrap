@@ -125,6 +125,8 @@ public:
 
     bool can_undo() const noexcept { return !undo_stack_.empty(); }
     bool can_redo() const noexcept { return !redo_stack_.empty(); }
+    const std::vector<UndoRecord>& undo_history() const noexcept { return undo_stack_; }
+    const std::vector<UndoRecord>& redo_history() const noexcept { return redo_stack_; }
     FileOpResult undo();
     FileOpResult redo();
 
@@ -191,7 +193,19 @@ public:
     void set_enabled(bool enabled) noexcept { enabled_ = enabled; }
     bool is_enabled() const noexcept { return enabled_; }
 
+    /// Redact user home directories (`C:\Users\<name>` / `/home/<name>`) so logs are safe to paste into bug reports.
+    static std::string redact_paths(std::string_view text);
+
+    /// Daily operations log helper (`logs/ops-YYYYMMDD.log`).
+    static std::filesystem::path daily_ops_log_path(const std::filesystem::path& logs_dir);
+
     void log(std::string_view level, std::string_view component, std::string_view message);
+    void log_file_op(
+        std::string_view op_name,
+        const std::vector<std::string>& sources,
+        std::string_view destination,
+        uint32_t win32_or_hr_code,
+        std::string_view detail);
 
 private:
     std::filesystem::path log_path_;
@@ -229,9 +243,11 @@ struct AppSettings {
     int preview_width_px              = 295;
     std::string font_override         = "";
     int font_size_override            = 0;           // 0 = theme default
-    std::string icon_set              = "fluent";    // "system", "fluent", "minimal"
+    std::string icon_set              = "fluent";    // "system", "fluent", "minimal-outline", "minimal-filled", "duotone", "flat-solid"
     std::string backdrop_mode         = "solid";     // "solid", "mica", "acrylic"
     bool show_sidebar                 = true;
+    bool show_sidebar_system          = true;        // §3.7 hide System / Drives independently
+    bool show_sidebar_network         = true;        // §3.7 hide Network / Remote independently
     bool show_status_bar              = true;
     bool show_toolbar                 = true;
     bool custom_window_chrome         = true;
@@ -243,6 +259,8 @@ struct AppSettings {
     bool terminal_scanlines           = false;
     bool terminal_blinking_cursor     = false;
     std::string accent_color_override = "";
+    std::string adaptive_seed_hex     = "#D97706";   // §3.3 OKLCH adaptive theme seed color
+    std::string adaptive_preset       = "dark";      // "dark", "light", "high-contrast"
 
     // 3. Behavior
     bool folders_first                = true;
@@ -256,11 +274,16 @@ struct AppSettings {
     bool ask_before_permanent_delete  = true;
     int multi_delete_confirm_threshold = 5;
     bool tree_auto_expand             = true;
-    bool middle_click_quick_view      = true;  // User request: Middle-click Quick View modal!
+    bool middle_click_quick_view      = true;        // Middle-click Quick View modal!
     bool spacebar_quick_view          = true;
+    std::string spacebar_action       = "toggle-info"; // §1.4 & §4.5: "toggle-info" (Space toggles right Info/Preview pane), "quick-view", "off"
+    std::string default_open_filter   = "all";       // §3.8: "all", "files", "folders", "images", "videos", "audio", "documents", "archives"
+    bool remember_last_filter         = true;        // §3.8 remember last filter per folder
+    bool type_to_search               = true;        // §3.1 typing in folder starts search
 
     // 4. File Operations
     std::string default_conflict_policy = "keep-both"; // "keep-both", "replace", "skip"
+    bool use_windows_file_dialogs     = false;       // §3.2: false = expstrap own themed progress + error dialogs; true = native Windows IFileOperation UI
     bool copy_on_drag_same_drive      = false;
     int undo_history_limit            = 50;
     bool verify_copy_checksum         = false;
@@ -271,6 +294,7 @@ struct AppSettings {
     bool run_shell_extensions_out_of_proc = true; // §0.3 & §7 mandatory default ON!
     std::string submenu_open_mode     = "hover-and-click"; // "hover-and-click", "click-only"
     int submenu_hover_delay_ms        = 150;
+    int context_menu_max_width_px     = 480;         // §1.7 auto-size menu up to max width (default 480 px), then ellipsize + hover tooltip
     bool show_shell_menu_icons        = true;
 
     // 6. Preview & Quick View
@@ -286,6 +310,7 @@ struct AppSettings {
     bool out_of_proc_preview_service  = true;
 
     // 7. Search
+    bool use_everything_search        = true;        // §3.1 Voidtools Everything integration when installed/running
     bool use_windows_search_index     = true;
     std::string default_search_scope  = "subfolders"; // "current", "subfolders"
     std::string default_search_filter = "";
@@ -295,6 +320,8 @@ struct AppSettings {
     int thumbnail_cache_size_mb       = 256;
     bool thumbnail_pregeneration      = true;
     bool folder_composite_thumbnails  = true;
+    bool lazy_folder_sizes            = true;        // §3.9 calculate folder sizes asynchronously in background
+    bool show_home_drive_sizes        = true;
     std::string cache_location_mode   = "portable"; // "portable", "localappdata"
     bool startup_prewarm              = true;
 
@@ -319,10 +346,13 @@ struct AppSettings {
     std::string log_level             = "INFO"; // "DEBUG", "INFO", "WARN", "ERROR"
     bool customize_mode_overlay       = false;
 
-    // User collections
+    // User collections & per-folder customizations
     std::vector<std::string> pinned_folders;
     std::vector<std::string> recent_folders;
     std::vector<std::string> hidden_context_verbs;
+    std::unordered_map<std::string, std::string> approved_plugin_hashes; // §5 plugin_id -> sha256 hex approved by user
+    std::unordered_map<std::string, std::string> per_folder_filters;    // §3.8 normalized folder -> last filter
+    std::unordered_map<std::string, std::string> folder_icon_overrides; // §3.5 normalized folder -> tint hex or icon preset
     std::vector<ToolbarButtonSpec> toolbar_buttons = ToolbarButtonSpec::default_toolbar();
     std::vector<KeybindingSpec> keybindings        = KeybindingSpec::default_keybindings();
     std::vector<remote::SftpProfile> sftp_profiles;

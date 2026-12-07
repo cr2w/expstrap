@@ -1,7 +1,9 @@
 #pragma once
 /// @file ExplorerState.hpp
-/// @brief ViewModels for Tabs, Panes, Sidebar Tree, Home Page, Search, Preview, Command Palette,
-///        First-Run Setup Overlay, Context Menu Editor, Theme Editor, and Properties Dialog.
+/// @brief ViewModels for Tabs (groups, pinning, custom labels, Ctrl+Shift+T reopen), Dual-Pane Split View,
+///        Customizable Sidebar & Home (`sidebar.json`), 3-Tier Search + Auto Type-to-Search, Filter Dropdown,
+///        Lazy Folder Sizes, Duplicate Finder, Checksum Inspector, Undo/Redo History Viewer,
+///        Themed File-Op Progress & Error Dialogs, Performance Diagnostics, and Security Trust Prompts.
 
 #include "../Services/PluginHost.hpp"
 #include "../Services/PortableEnvironment.hpp"
@@ -17,7 +19,9 @@
 #include "Expstrap/Core/PreviewDetector.hpp"
 #include "Expstrap/Core/Remote/RemoteVfs.hpp"
 #include "Expstrap/Core/Rename/MultiRename.hpp"
+#include "Expstrap/Core/SearchIndex.hpp"
 #include "Expstrap/Core/SettingsCatalog.hpp"
+#include "Expstrap/Core/SidebarSchema.hpp"
 
 #include <atomic>
 #include <functional>
@@ -33,10 +37,16 @@ namespace expstrap::vm {
 
 struct TabState {
     std::string title = "Home";
+    std::string custom_title;     // §4.1 user-renamed tab title
+    std::string group_name;       // §4.1 tab group label (e.g. "Work", "Media")
+    std::string group_color_hex;  // §4.1 tab group color stripe
+    bool pinned = false;          // §4.1 pinned tab (compact, protected from accidental close)
+
     std::string current_path = "shell:Home";
     std::vector<std::string> back_stack;
     std::vector<std::string> forward_stack;
-    std::vector<core::FileEntry> items;
+    std::vector<core::FileEntry> all_items; // Unfiltered items enumerated in folder/search
+    std::vector<core::FileEntry> items;     // Visible items after quick filter (`active_filter`)
     std::unordered_set<size_t> selected_indices;
     size_t anchor_index = 0;
     size_t focused_index = 0;
@@ -44,10 +54,15 @@ struct TabState {
     core::ViewMode view_mode = core::ViewMode::Details;
     core::SortSpec sort_spec{};
     std::vector<core::ColumnState> columns = core::ColumnState::default_columns();
+    std::string active_filter = "all"; // §3.8: "all", "files", "folders", "images", "videos", "audio", "documents", "archives"
+    bool folder_sizes_view = false;    // §3.9: sort & visualize proportional folder size bars
     float scroll_y = 0.0f;
 
     bool in_search_mode = false;
+    bool type_to_search_active = false; // §3.1: inline auto-opened search bar when typing in folder
     std::string search_query_text;
+    core::SearchTier last_search_tier = core::SearchTier::LocalIndex;
+    double last_search_ms = 0.0;
     double last_enum_ms = 0.0;
 
     // Inline F2 rename state
@@ -55,6 +70,7 @@ struct TabState {
     size_t rename_index = 0;
     std::string rename_buffer;
 
+    std::string effective_title() const { return custom_title.empty() ? title : custom_title; }
     bool is_home() const noexcept { return current_path.empty() || current_path == "shell:Home"; }
 };
 
@@ -68,6 +84,7 @@ struct SidebarGroup {
         std::string target_path;
         double used_ratio = -1.0; // >=0 for drive free-space meter
         std::string subtext;
+        std::string color_hex;
     };
     std::vector<Node> nodes;
 };
@@ -83,23 +100,92 @@ enum class ActiveOverlay {
     ThemeEditor,
     ContextMenuEditor,
     PropertiesDialog,
-    ProgressDialog
+    ProgressDialog,
+    FileOpErrorDialog,      // §3.2 expstrap's own human-readable file operation error dialog (Retry / Skip / Cancel)
+    UntrustedCommandPrompt, // §5 security prompt before running untrusted contextmenu.json command
+    DuplicateFinderDialog,  // §4.7 streaming duplicate file finder
+    UndoHistoryDialog,      // §4.9 visual undo/redo stack inspector
+    PerformancePanel,       // §2.5 live Performance & Diagnostics panel
+    SessionsDialog          // §4.2 save / switch named tab & split-view sessions
 };
 
 struct QuickViewState {
     bool open = false;
     std::string target_path;
     core::PreviewData data;
-    float pos_x = 240.0f;
-    float pos_y = 110.0f;
-    float width = 540.0f;
-    float height = 420.0f;
+    float pos_x = 220.0f;
+    float pos_y = 92.0f;
+    float width = 620.0f;
+    float height = 470.0f;
     float image_zoom = 1.0f;
     float image_pan_x = 0.0f;
     float image_pan_y = 0.0f;
-    float video_scrub_ratio = 0.0f;
+    float media_position_sec = 0.0f;
+    float media_duration_sec = 0.0f;
+    float media_volume = 0.85f; // 0.0 .. 1.0
+    bool media_muted = false;
     bool video_playing = true;
+    float video_scrub_ratio = 0.0f;
+    std::string codec_notice; // Non-empty when codec is unsupported cleanly (§1.1)
     int text_scroll_line = 0;
+};
+
+struct FileOpDialogState {
+    bool active = false;
+    std::string title;
+    std::string current_item;
+    size_t completed_items = 0;
+    size_t total_items = 0;
+    double speed_mbps = 0.0;
+    std::atomic<bool> cancel_requested{false};
+
+    // Error dialog state (§3.2)
+    std::string error_title;
+    std::string error_detail;
+    std::vector<std::string> retry_sources;
+    std::string retry_dest;
+    bool retry_is_move = false;
+};
+
+struct UntrustedPromptState {
+    core::CustomMenuItem item;
+    core::ExpandedCommand expanded;
+};
+
+struct DuplicateUiState {
+    bool scanning = false;
+    std::string root_folder;
+    std::vector<core::DuplicateGroup> groups;
+    float scroll_y = 0.0f;
+};
+
+struct ChecksumUiState {
+    std::string target_path;
+    core::ChecksumSet hashes;
+    bool ready = false;
+};
+
+struct PerfMetricsState {
+    double cold_start_ms        = 0.0;
+    double last_frame_ms        = 0.0;
+    double last_menu_ms         = 0.0;
+    double last_search_ms       = 0.0;
+    double last_enum_ms         = 0.0;
+    uint64_t working_set_bytes  = 0;
+    size_t open_tabs_count      = 0;
+    size_t thumb_queue_depth    = 0;
+    uint64_t thumbs_decoded     = 0;
+    size_t indexed_files_count  = 0;
+    uint32_t worker_restarts    = 0;
+};
+
+struct DropIndicatorState {
+    bool active = false;
+    std::string target_folder;
+    size_t item_count = 0;
+    bool is_virtual_archive = false;
+    int hover_x = 0;
+    int hover_y = 0;
 };
 
 struct MultiRenameState {
@@ -114,6 +200,10 @@ struct SettingsUiState {
     std::string search_query;
     bool search_focused = false;
     float scroll_y = 0.0f;
+    std::string open_choice_setting_id; // §1.5 inline dropdown open for Choice/Number setting
+    bool editing_text_setting = false;  // §1.5 inline text/color/path input
+    std::string editing_setting_id;
+    std::string editing_buffer;
     core::integration::IntegrationStatusCard integration_status;
     std::string banner_note;
 };
@@ -125,8 +215,9 @@ public:
 
     void set_window_handle(void* hwnd, std::function<void()> request_repaint);
     void initialize_startup(std::string_view cli_folder = {});
+    void set_cold_start_ms(double ms) noexcept { perf_metrics_.cold_start_ms = ms; }
 
-    // Tabs & Navigation
+    // Tabs & Navigation (§4.1: groups, pin, rename, Ctrl+Shift+T reopen closed tab)
     std::vector<TabState>& tabs() noexcept { return tabs_; }
     const std::vector<TabState>& tabs() const noexcept { return tabs_; }
     size_t active_tab_index() const noexcept { return active_tab_; }
@@ -134,17 +225,30 @@ public:
     const TabState& active_tab() const;
 
     void new_tab(std::string_view path = "shell:Home");
+    void reopen_closed_tab();
     void duplicate_tab(size_t index);
     void close_tab(size_t index);
+    void close_other_tabs(size_t keep_index);
+    void close_tabs_to_right(size_t index);
+    void toggle_pin_tab(size_t index);
+    void rename_tab(size_t index, std::string_view custom_title);
+    void set_tab_group(size_t index, std::string_view group_name, std::string_view color_hex);
     void select_tab(size_t index);
     void reorder_tab(size_t from_idx, size_t to_idx);
     void cycle_tab(bool forward = true);
 
-    // Dual-pane support (F3)
+    // Named Sessions (§4.2)
+    void save_current_as_named_session(std::string_view session_name);
+    bool load_named_session(std::string_view session_name);
+
+    // Dual-pane support (F3 + synchronized navigation §4.3)
     bool is_dual_pane() const noexcept { return dual_pane_; }
+    bool is_sync_navigation() const noexcept { return sync_dual_nav_; }
+    void toggle_sync_navigation() noexcept { sync_dual_nav_ = !sync_dual_nav_; }
     bool is_right_pane_focused() const noexcept { return right_pane_focused_; }
     void set_right_pane_focused(bool right) noexcept { right_pane_focused_ = right; }
     void toggle_dual_pane();
+    void copy_or_move_across_panes(bool move_items);
     TabState& focused_pane();
     const TabState& focused_pane() const;
     TabState& right_pane() noexcept { return secondary_pane_; }
@@ -157,6 +261,12 @@ public:
     void go_home();
     void refresh_current();
 
+    // Filter Dropdown & Folder Sizes (§3.8 & §3.9)
+    void set_active_filter(std::string_view filter_mode);
+    void reapply_filter_and_sort(TabState& pane);
+    void toggle_folder_sizes_view();
+    void request_lazy_folder_sizes(TabState& pane);
+
     // Selection & item activation
     void select_single(size_t index, bool extend_shift, bool toggle_ctrl, bool defer_preview = false);
     void select_all();
@@ -164,6 +274,10 @@ public:
     void activate_item(size_t index, bool in_new_tab = false);
     std::vector<std::string> selected_paths() const;
     uint64_t selected_total_bytes() const;
+
+    // Tags / Color Labels (§4.10)
+    void apply_tag_to_selection(std::string_view label, std::string_view color_hex);
+    void clear_tag_on_selection();
 
     // Inline rename (F2)
     void begin_inline_rename();
@@ -175,7 +289,7 @@ public:
     void toggle_column_visibility(std::string_view col_id);
     void reorder_column(size_t from_idx, size_t to_idx);
 
-    // File Operations
+    // File Operations & Drag-and-Drop (§1.9, §1.10, §3.2)
     void cmd_new_folder();
     void cmd_new_file();
     void cmd_copy_selection(bool is_cut);
@@ -186,27 +300,51 @@ public:
     void cmd_compress_zip();
     void cmd_extract_zip();
     void cmd_copy_sha256();
+    void cmd_compute_all_checksums();
     void cmd_copy_path(bool with_quotes, bool name_only = false);
     void cmd_open_properties();
+    void handle_dropped_files(const std::vector<std::string>& paths, std::string_view dest_folder, bool force_copy);
+    void retry_failed_file_op();
 
-    // Search
+    const core::FileOperationCoordinator& coordinator() const noexcept { return coordinator_; }
+    FileOpDialogState& file_op_dialog() noexcept { return file_op_dialog_; }
+    const FileOpDialogState& file_op_dialog() const noexcept { return file_op_dialog_; }
+    DropIndicatorState& drop_indicator() noexcept { return drop_indicator_; }
+    const DropIndicatorState& drop_indicator() const noexcept { return drop_indicator_; }
+
+    // 3-Tier Search & Type-to-Search (§3.1)
     void run_search(std::string_view query_text);
+    void append_type_to_search_utf8(std::string_view utf8_chars);
+    void backspace_type_to_search();
+    void clear_search_bar();
     void cancel_search();
 
+    // Duplicate Finder & Checksums (§4.7 & §4.8)
+    void open_duplicate_finder();
+    DuplicateUiState& duplicate_ui() noexcept { return duplicate_ui_; }
+    const DuplicateUiState& duplicate_ui() const noexcept { return duplicate_ui_; }
+    const ChecksumUiState& checksum_ui() const noexcept { return checksum_ui_; }
+
     // Address bar state
+    bool is_any_text_input_focused() const noexcept;
     bool address_edit_mode() const noexcept { return address_edit_mode_; }
     void set_address_edit_mode(bool edit);
     std::string& address_buffer() noexcept { return address_buffer_; }
     const std::vector<std::string>& autocomplete_items() const noexcept { return autocomplete_items_; }
     void update_autocomplete();
 
-    // Sidebar & Home data
+    // Sidebar & Home data (§3.7)
     const std::vector<SidebarGroup>& sidebar_groups() const noexcept { return sidebar_groups_; }
     const std::vector<shell::DriveInfo>& drives() const noexcept { return drives_; }
     const std::vector<shell::QuickLink>& quick_links() const noexcept { return quick_links_; }
     void rebuild_sidebar();
+    void toggle_sidebar_visibility();
 
-    // Preview Pane & Middle-Click Quick View (§2.5 + User Request)
+    // Right Info / Preview Pane (§1.3 & §1.4: strict user-controlled state!)
+    bool is_right_panel_visible() const noexcept { return env_.settings().show_preview_pane; }
+    void set_right_panel_visible(bool visible);
+    void toggle_right_panel();
+    void handle_spacebar_shortcut();
     const core::PreviewData& current_preview() const noexcept { return preview_; }
     void refresh_preview();
 
@@ -214,7 +352,7 @@ public:
     const QuickViewState& quick_view() const noexcept { return quick_view_; }
     void open_quick_view_for_index(size_t index, int anchor_x = -1, int anchor_y = -1);
     void open_quick_view_for_path(std::string_view file_path, int anchor_x = -1, int anchor_y = -1);
-    void close_quick_view() noexcept { quick_view_.open = false; }
+    void close_quick_view() noexcept;
 
     // Multi-Rename Dialog (`Ctrl+Shift+R`, §3.1)
     MultiRenameState& multi_rename() noexcept { return multi_rename_; }
@@ -223,10 +361,11 @@ public:
     void rebuild_multi_rename_plan();
     void apply_multi_rename();
 
-    // Settings Window (`Ctrl+,`, §2.2 & §2.8)
+    // Settings Window (`Ctrl+,`, §1.5, §1.6)
     SettingsUiState& settings_ui() noexcept { return settings_ui_; }
     const SettingsUiState& settings_ui() const noexcept { return settings_ui_; }
     void open_settings(size_t initial_section_idx = 0);
+    void apply_setting_mutation(std::string_view setting_id);
     void refresh_integration_status();
     void toggle_explorer_integration(bool enable);
     void apply_integration_setting_change(std::string_view setting_id);
@@ -238,18 +377,26 @@ public:
     bool is_customize_mode() const noexcept { return customize_mode_; }
     void toggle_customize_mode() noexcept { customize_mode_ = !customize_mode_; }
 
-    // Context Menu
+    // Context Menu (§1.7, §2.1, §5)
+    shell::BuiltContextMenu& open_context_menu_model() noexcept { return context_menu_model_; }
     const shell::BuiltContextMenu& open_context_menu_model() const noexcept { return context_menu_model_; }
+    shell::ShellContextMenuExtractor& menu_extractor() noexcept { return menu_extractor_; }
     bool is_context_menu_open() const noexcept { return context_menu_open_; }
     int context_menu_x() const noexcept { return context_menu_x_; }
     int context_menu_y() const noexcept { return context_menu_y_; }
     void open_context_menu_at(int client_x, int client_y, bool background_only);
     void close_context_menu() noexcept { context_menu_open_ = false; }
     void invoke_context_menu_entry(const shell::UnifiedMenuItem& entry, int screen_x, int screen_y);
+    const UntrustedPromptState& untrusted_prompt() const noexcept { return untrusted_prompt_; }
+    void confirm_untrusted_command(bool trust_permanently);
 
-    // Command Palette & Overlays
+    // Command Palette, Overlays & Live Performance Metrics (§2.5)
     ActiveOverlay active_overlay() const noexcept { return overlay_; }
     void set_overlay(ActiveOverlay ov);
+    PerfMetricsState& perf_metrics() noexcept { return perf_metrics_; }
+    const PerfMetricsState& perf_metrics() const noexcept { return perf_metrics_; }
+    void refresh_perf_metrics();
+
     std::string& palette_query() noexcept { return palette_query_; }
     const std::vector<core::ScoredCommand>& palette_results() const noexcept { return palette_results_; }
     size_t palette_selected() const noexcept { return palette_selected_; }
@@ -281,8 +428,10 @@ private:
     shell::DirectoryWatcher watcher_;
 
     std::vector<TabState> tabs_;
+    std::vector<core::SavedTabSpec> closed_tabs_; // §4.1 Ctrl+Shift+T stack
     size_t active_tab_ = 0;
     bool dual_pane_ = false;
+    bool sync_dual_nav_ = false;
     bool right_pane_focused_ = false;
     TabState secondary_pane_;
 
@@ -304,6 +453,12 @@ private:
 
     ActiveOverlay overlay_ = ActiveOverlay::None;
     QuickViewState quick_view_;
+    FileOpDialogState file_op_dialog_;
+    UntrustedPromptState untrusted_prompt_;
+    DuplicateUiState duplicate_ui_;
+    ChecksumUiState checksum_ui_;
+    PerfMetricsState perf_metrics_;
+    DropIndicatorState drop_indicator_;
     MultiRenameState multi_rename_;
     SettingsUiState settings_ui_;
     bool customize_mode_ = false;
@@ -317,9 +472,13 @@ private:
     std::thread search_thread_;
     std::mutex search_mutex_;
 
+    std::atomic<uint64_t> folder_size_gen_{0};
+    std::atomic<bool> shutting_down_{false};
+
     std::string status_message_ = "Ready";
 
     void load_pane_directory(TabState& pane);
+    core::ConflictResolution active_conflict_policy() const noexcept;
     core::MenuTargetContext build_menu_context(bool force_background) const;
     std::vector<core::CommandItem> collect_all_commands() const;
 };

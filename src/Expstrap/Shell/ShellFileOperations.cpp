@@ -156,9 +156,13 @@ IShellItem* create_shell_item(std::string_view utf8_path) {
     return item;
 }
 
-DWORD build_fof_flags(core::ConflictResolution policy, bool allow_undo) noexcept {
-    // Use FOF_NO_UI because expstrap displays its own themed progress & conflict resolution UI
-    DWORD flags = FOF_NO_UI | FOFX_EARLYFAILURE;
+DWORD build_fof_flags(core::ConflictResolution policy, bool allow_undo, bool use_windows_dialogs) noexcept {
+    // §3.2: By default `use_windows_dialogs` is FALSE so expstrap shows its own themed progress & error dialogs (`FOF_NO_UI`).
+    // When the user explicitly toggles "Use Windows Native Progress Dialogs" ON in Settings, omit `FOF_NO_UI`!
+    DWORD flags = FOFX_EARLYFAILURE;
+    if (!use_windows_dialogs) {
+        flags |= FOF_NO_UI;
+    }
     if (allow_undo) {
         flags |= FOFX_ADDUNDORECORD | FOF_ALLOWUNDO;
     }
@@ -173,6 +177,35 @@ DWORD build_fof_flags(core::ConflictResolution policy, bool allow_undo) noexcept
 } // namespace
 #endif
 
+std::string Win32ShellFileOperation::describe_hresult_human(long hr) {
+    const unsigned long uhr = static_cast<unsigned long>(hr);
+    char code[24];
+    std::snprintf(code, sizeof(code), "0x%08lX", uhr);
+    std::string reason;
+    if (uhr == 0x80070005ul)      reason = "Access denied — check folder permissions or administrator rights.";
+    else if (uhr == 0x80070020ul) reason = "The file is currently open or locked by another application.";
+    else if (uhr == 0x80070070ul) reason = "Not enough free disk space on the destination drive.";
+    else if (uhr == 0x800700CEul) reason = "The file path or name exceeds filesystem limits.";
+    else if (uhr == 0x80070002ul || uhr == 0x80070003ul) reason = "The source file or folder no longer exists.";
+    else if (uhr == 0x80070050ul || uhr == 0x800700B7ul) reason = "An item with the same name already exists at the destination.";
+    else {
+#if defined(_WIN32)
+        wchar_t msg[512]{};
+        const DWORD n = FormatMessageW(
+            FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+            nullptr, static_cast<DWORD>(hr), 0, msg, 511, nullptr);
+        if (n > 0) {
+            reason = win::wide_to_utf8(std::wstring_view(msg, n));
+            while (!reason.empty() && (reason.back() == '\r' || reason.back() == '\n' || reason.back() == ' ')) {
+                reason.pop_back();
+            }
+        }
+#endif
+        if (reason.empty()) reason = "The operation could not be completed by the filesystem.";
+    }
+    return reason + " (" + code + ")";
+}
+
 core::FileOpResult Win32ShellFileOperation::copy_items(
     const std::vector<std::string>& sources,
     std::string_view destination_dir,
@@ -183,7 +216,7 @@ core::FileOpResult Win32ShellFileOperation::copy_items(
     if (SUCCEEDED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&pfo))) && pfo) {
         core::FileOpResult res;
         if (owner_hwnd_) pfo->SetOwnerWindow(static_cast<HWND>(owner_hwnd_));
-        pfo->SetOperationFlags(build_fof_flags(conflict_policy, true));
+        pfo->SetOperationFlags(build_fof_flags(conflict_policy, true, use_windows_dialogs_));
 
         auto* sink = new ProgressSink("Copying Items", std::move(progress), res.produced_paths);
         DWORD cookie = 0;
@@ -194,7 +227,9 @@ core::FileOpResult Win32ShellFileOperation::copy_items(
             pfo->Unadvise(cookie);
             sink->Release();
             pfo->Release();
-            return fallback_.copy_items(sources, destination_dir, conflict_policy, nullptr);
+            auto fb = fallback_.copy_items(sources, destination_dir, conflict_policy, nullptr);
+            if (ops_logger_) ops_logger_->log_file_op("copy", sources, destination_dir, fb.success ? 0u : 1u, fb.error_message);
+            return fb;
         }
 
         for (const auto& s : sources) {
@@ -209,9 +244,10 @@ core::FileOpResult Win32ShellFileOperation::copy_items(
         res.aborted = aborted || sink->was_cancelled();
         res.success = SUCCEEDED(hr) && !res.aborted;
         if (!res.success && !res.aborted) {
-            char buf[64];
-            std::snprintf(buf, sizeof(buf), "IFileOperation::CopyItem failed (0x%08lX)", static_cast<unsigned long>(hr));
-            res.error_message = buf;
+            res.error_message = describe_hresult_human(hr);
+        }
+        if (ops_logger_) {
+            ops_logger_->log_file_op("copy", sources, destination_dir, res.success ? 0u : static_cast<uint32_t>(hr), res.error_message);
         }
 
         dst_item->Release();
@@ -221,7 +257,9 @@ core::FileOpResult Win32ShellFileOperation::copy_items(
         return res;
     }
 #endif
-    return fallback_.copy_items(sources, destination_dir, conflict_policy, std::move(progress));
+    auto fb = fallback_.copy_items(sources, destination_dir, conflict_policy, std::move(progress));
+    if (ops_logger_) ops_logger_->log_file_op("copy", sources, destination_dir, fb.success ? 0u : 1u, fb.error_message);
+    return fb;
 }
 
 core::FileOpResult Win32ShellFileOperation::move_items(
@@ -234,7 +272,7 @@ core::FileOpResult Win32ShellFileOperation::move_items(
     if (SUCCEEDED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&pfo))) && pfo) {
         core::FileOpResult res;
         if (owner_hwnd_) pfo->SetOwnerWindow(static_cast<HWND>(owner_hwnd_));
-        pfo->SetOperationFlags(build_fof_flags(conflict_policy, true));
+        pfo->SetOperationFlags(build_fof_flags(conflict_policy, true, use_windows_dialogs_));
 
         auto* sink = new ProgressSink("Moving Items", std::move(progress), res.produced_paths);
         DWORD cookie = 0;
@@ -245,7 +283,9 @@ core::FileOpResult Win32ShellFileOperation::move_items(
             pfo->Unadvise(cookie);
             sink->Release();
             pfo->Release();
-            return fallback_.move_items(sources, destination_dir, conflict_policy, nullptr);
+            auto fb = fallback_.move_items(sources, destination_dir, conflict_policy, nullptr);
+            if (ops_logger_) ops_logger_->log_file_op("move", sources, destination_dir, fb.success ? 0u : 1u, fb.error_message);
+            return fb;
         }
 
         for (const auto& s : sources) {
@@ -260,9 +300,10 @@ core::FileOpResult Win32ShellFileOperation::move_items(
         res.aborted = aborted || sink->was_cancelled();
         res.success = SUCCEEDED(hr) && !res.aborted;
         if (!res.success && !res.aborted) {
-            char buf[64];
-            std::snprintf(buf, sizeof(buf), "IFileOperation::MoveItem failed (0x%08lX)", static_cast<unsigned long>(hr));
-            res.error_message = buf;
+            res.error_message = describe_hresult_human(hr);
+        }
+        if (ops_logger_) {
+            ops_logger_->log_file_op("move", sources, destination_dir, res.success ? 0u : static_cast<uint32_t>(hr), res.error_message);
         }
 
         dst_item->Release();
@@ -272,7 +313,9 @@ core::FileOpResult Win32ShellFileOperation::move_items(
         return res;
     }
 #endif
-    return fallback_.move_items(sources, destination_dir, conflict_policy, std::move(progress));
+    auto fb = fallback_.move_items(sources, destination_dir, conflict_policy, std::move(progress));
+    if (ops_logger_) ops_logger_->log_file_op("move", sources, destination_dir, fb.success ? 0u : 1u, fb.error_message);
+    return fb;
 }
 
 core::FileOpResult Win32ShellFileOperation::delete_items(
@@ -284,7 +327,7 @@ core::FileOpResult Win32ShellFileOperation::delete_items(
     if (SUCCEEDED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&pfo))) && pfo) {
         core::FileOpResult res;
         if (owner_hwnd_) pfo->SetOwnerWindow(static_cast<HWND>(owner_hwnd_));
-        DWORD flags = FOF_NO_UI | FOF_NOCONFIRMATION;
+        DWORD flags = (use_windows_dialogs_ ? 0u : FOF_NO_UI) | FOF_NOCONFIRMATION;
         if (recycle_bin) {
             flags |= FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD;
         }
@@ -305,6 +348,12 @@ core::FileOpResult Win32ShellFileOperation::delete_items(
         pfo->GetAnyOperationsAborted(&aborted);
         res.aborted = aborted || sink->was_cancelled();
         res.success = SUCCEEDED(hr) && !res.aborted;
+        if (!res.success && !res.aborted) {
+            res.error_message = describe_hresult_human(hr);
+        }
+        if (ops_logger_) {
+            ops_logger_->log_file_op(recycle_bin ? "recycle" : "delete", targets, "", res.success ? 0u : static_cast<uint32_t>(hr), res.error_message);
+        }
 
         pfo->Unadvise(cookie);
         sink->Release();
@@ -312,7 +361,9 @@ core::FileOpResult Win32ShellFileOperation::delete_items(
         return res;
     }
 #endif
-    return fallback_.delete_items(targets, recycle_bin, std::move(progress));
+    auto fb = fallback_.delete_items(targets, recycle_bin, std::move(progress));
+    if (ops_logger_) ops_logger_->log_file_op("delete", targets, "", fb.success ? 0u : 1u, fb.error_message);
+    return fb;
 }
 
 core::FileOpResult Win32ShellFileOperation::rename_item(
@@ -603,6 +654,271 @@ bool Win32ShellFileOperation::compute_file_sha256(std::string_view path, std::st
     }
 #endif
     return core::Sha256::hash_file_hex(core::PathUtils::from_utf8(path), out_hex, error_out);
+}
+
+#if defined(_WIN32)
+namespace {
+
+class ExpstrapOleDropTarget final : public IDropTarget {
+public:
+    ExpstrapOleDropTarget(
+        HWND hwnd,
+        Win32ShellFileOperation::DropHoverCallback on_hover,
+        Win32ShellFileOperation::DropLeaveCallback on_leave,
+        Win32ShellFileOperation::DropFilesCallback on_drop)
+        : hwnd_(hwnd),
+          on_hover_(std::move(on_hover)),
+          on_leave_(std::move(on_leave)),
+          on_drop_(std::move(on_drop)) {
+        cf_fdesc_w_ = static_cast<CLIPFORMAT>(RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW));
+        cf_fdesc_a_ = static_cast<CLIPFORMAT>(RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORA));
+        cf_fcont_   = static_cast<CLIPFORMAT>(RegisterClipboardFormatW(CFSTR_FILECONTENTS));
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IDropTarget) {
+            *ppv = static_cast<IDropTarget*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG r = --refs_;
+        if (r == 0) delete this;
+        return r;
+    }
+
+    HRESULT STDMETHODCALLTYPE DragEnter(IDataObject* pDataObj, DWORD grfKeyState, POINTL pt, DWORD* pdwEffect) override {
+        has_hdrop_   = false;
+        has_virtual_ = false;
+        item_count_  = 0;
+        if (pDataObj) {
+            FORMATETC fe_hdrop{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+            if (SUCCEEDED(pDataObj->QueryGetData(&fe_hdrop))) {
+                has_hdrop_ = true;
+                STGMEDIUM stg{};
+                if (SUCCEEDED(pDataObj->GetData(&fe_hdrop, &stg))) {
+                    item_count_ = DragQueryFileW(static_cast<HDROP>(stg.hGlobal), 0xFFFFFFFF, nullptr, 0);
+                    ReleaseStgMedium(&stg);
+                }
+            }
+            if (!has_hdrop_) {
+                FORMATETC fe_w{cf_fdesc_w_, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+                FORMATETC fe_a{cf_fdesc_a_, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+                if (SUCCEEDED(pDataObj->QueryGetData(&fe_w)) || SUCCEEDED(pDataObj->QueryGetData(&fe_a))) {
+                    has_virtual_ = true;
+                    item_count_  = 1;
+                }
+            }
+        }
+        return DragOver(grfKeyState, pt, pdwEffect);
+    }
+
+    HRESULT STDMETHODCALLTYPE DragOver(DWORD grfKeyState, POINTL pt, DWORD* pdwEffect) override {
+        if (!pdwEffect) return E_POINTER;
+        if (!has_hdrop_ && !has_virtual_) {
+            *pdwEffect = DROPEFFECT_NONE;
+            return S_OK;
+        }
+        POINT cpt{pt.x, pt.y};
+        ScreenToClient(hwnd_, &cpt);
+        std::string target_dir;
+        if (on_hover_) {
+            target_dir = on_hover_({cpt.x, cpt.y, has_virtual_, item_count_});
+        }
+        if (target_dir.empty() || target_dir.rfind("shell:", 0) == 0 || target_dir.find("://") != std::string::npos) {
+            *pdwEffect = DROPEFFECT_NONE;
+            return S_OK;
+        }
+        if (has_virtual_ || (grfKeyState & MK_CONTROL) != 0) {
+            *pdwEffect = DROPEFFECT_COPY;
+        } else if ((grfKeyState & MK_SHIFT) != 0) {
+            *pdwEffect = DROPEFFECT_MOVE;
+        } else {
+            *pdwEffect = (*pdwEffect & DROPEFFECT_COPY) ? DROPEFFECT_COPY : DROPEFFECT_MOVE;
+        }
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE DragLeave() override {
+        if (on_leave_) on_leave_();
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE Drop(IDataObject* pDataObj, DWORD grfKeyState, POINTL pt, DWORD* pdwEffect) override {
+        if (!pdwEffect) return E_POINTER;
+        POINT cpt{pt.x, pt.y};
+        ScreenToClient(hwnd_, &cpt);
+        std::string dest_dir;
+        if (on_hover_) dest_dir = on_hover_({cpt.x, cpt.y, has_virtual_, item_count_});
+        if (on_leave_) on_leave_();
+
+        if (!pDataObj || dest_dir.empty() || dest_dir.rfind("shell:", 0) == 0 || dest_dir.find("://") != std::string::npos) {
+            *pdwEffect = DROPEFFECT_NONE;
+            return S_OK;
+        }
+
+        // Case 1: Standard filesystem CF_HDROP (Explorer, 7-Zip temp-extracted files, browsers, etc.)
+        FORMATETC fe_hdrop{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+        STGMEDIUM stg{};
+        if (SUCCEEDED(pDataObj->GetData(&fe_hdrop, &stg))) {
+            std::vector<std::string> dropped;
+            const UINT count = DragQueryFileW(static_cast<HDROP>(stg.hGlobal), 0xFFFFFFFF, nullptr, 0);
+            for (UINT i = 0; i < count; ++i) {
+                const UINT len = DragQueryFileW(static_cast<HDROP>(stg.hGlobal), i, nullptr, 0);
+                std::wstring wbuf(len + 1, L'\0');
+                DragQueryFileW(static_cast<HDROP>(stg.hGlobal), i, wbuf.data(), len + 1);
+                wbuf.resize(len);
+                dropped.push_back(core::PathUtils::normalize_windows_path(win::wide_to_utf8(wbuf)));
+            }
+            ReleaseStgMedium(&stg);
+            const bool force_copy = (grfKeyState & MK_CONTROL) != 0;
+            if (!dropped.empty() && on_drop_) {
+                on_drop_(dropped, dest_dir, force_copy);
+            }
+            *pdwEffect = force_copy ? DROPEFFECT_COPY : DROPEFFECT_MOVE;
+            return S_OK;
+        }
+
+        // Case 2: Virtual stream drop (`CFSTR_FILEDESCRIPTORW`/`A` + `CFSTR_FILECONTENTS` — 7-Zip, WinRAR, Outlook) (§1.9)
+        auto sanitize_rel = [](std::string rel) -> std::string {
+            for (char& c : rel) if (c == '/') c = '\\';
+            // Prevent zip-slip `..` traversal!
+            while (rel.find("..\\") != std::string::npos) {
+                rel.erase(rel.find("..\\"), 3);
+            }
+            while (!rel.empty() && (rel.front() == '\\' || rel.front() == ':')) rel.erase(rel.begin());
+            return rel;
+        };
+
+        auto write_virtual_item = [&](LONG idx, const std::string& rel_path, DWORD file_attrs) {
+            if (rel_path.empty()) return;
+            const std::string full_target = core::PathUtils::join(dest_dir, sanitize_rel(rel_path));
+            if ((file_attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                std::error_code ec;
+                std::filesystem::create_directories(core::PathUtils::from_utf8(full_target), ec);
+                return;
+            }
+            std::error_code ec;
+            std::filesystem::create_directories(core::PathUtils::from_utf8(core::PathUtils::parent_path(full_target)), ec);
+
+            FORMATETC fe_content{cf_fcont_, nullptr, DVASPECT_CONTENT, idx, TYMED_ISTREAM | TYMED_HGLOBAL};
+            STGMEDIUM cstg{};
+            if (FAILED(pDataObj->GetData(&fe_content, &cstg))) return;
+
+            const std::wstring wout = win::utf8_to_wide(core::PathUtils::to_extended_long_path(full_target));
+            HANDLE hOut = CreateFileW(wout.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hOut != INVALID_HANDLE_VALUE) {
+                if (cstg.tymed == TYMED_ISTREAM && cstg.pstm) {
+                    std::vector<uint8_t> buf(64 * 1024);
+                    ULONG got = 0;
+                    while (SUCCEEDED(cstg.pstm->Read(buf.data(), static_cast<ULONG>(buf.size()), &got)) && got > 0) {
+                        DWORD wr = 0;
+                        WriteFile(hOut, buf.data(), got, &wr, nullptr);
+                    }
+                } else if (cstg.tymed == TYMED_HGLOBAL && cstg.hGlobal) {
+                    const SIZE_T sz = GlobalSize(cstg.hGlobal);
+                    if (const void* p = GlobalLock(cstg.hGlobal)) {
+                        DWORD wr = 0;
+                        WriteFile(hOut, p, static_cast<DWORD>(sz), &wr, nullptr);
+                        GlobalUnlock(cstg.hGlobal);
+                    }
+                }
+                CloseHandle(hOut);
+            }
+            ReleaseStgMedium(&cstg);
+        };
+
+        FORMATETC fe_w{cf_fdesc_w_, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+        if (SUCCEEDED(pDataObj->GetData(&fe_w, &stg))) {
+            if (const auto* fgd = static_cast<const FILEGROUPDESCRIPTORW*>(GlobalLock(stg.hGlobal))) {
+                std::vector<std::string> extracted_Dummy;
+                for (UINT i = 0; i < fgd->cItems; ++i) {
+                    const auto& fd = fgd->fgd[i];
+                    const DWORD attrs = (fd.dwFlags & FD_ATTRIBUTES) ? fd.dwFileAttributes : 0;
+                    write_virtual_item(static_cast<LONG>(i), win::wide_to_utf8(fd.cFileName), attrs);
+                }
+                GlobalUnlock(stg.hGlobal);
+            }
+            ReleaseStgMedium(&stg);
+            if (on_drop_) on_drop_({}, dest_dir, true); // trigger folder refresh!
+            *pdwEffect = DROPEFFECT_COPY;
+            return S_OK;
+        }
+
+        FORMATETC fe_a{cf_fdesc_a_, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+        if (SUCCEEDED(pDataObj->GetData(&fe_a, &stg))) {
+            if (const auto* fgd = static_cast<const FILEGROUPDESCRIPTORA*>(GlobalLock(stg.hGlobal))) {
+                for (UINT i = 0; i < fgd->cItems; ++i) {
+                    const auto& fd = fgd->fgd[i];
+                    const DWORD attrs = (fd.dwFlags & FD_ATTRIBUTES) ? fd.dwFileAttributes : 0;
+                    int wlen = MultiByteToWideChar(CP_ACP, 0, fd.cFileName, -1, nullptr, 0);
+                    std::wstring wname(std::max(0, wlen - 1), L'\0');
+                    if (wlen > 1) MultiByteToWideChar(CP_ACP, 0, fd.cFileName, -1, wname.data(), wlen);
+                    write_virtual_item(static_cast<LONG>(i), win::wide_to_utf8(wname), attrs);
+                }
+                GlobalUnlock(stg.hGlobal);
+            }
+            ReleaseStgMedium(&stg);
+            if (on_drop_) on_drop_({}, dest_dir, true);
+            *pdwEffect = DROPEFFECT_COPY;
+            return S_OK;
+        }
+
+        *pdwEffect = DROPEFFECT_NONE;
+        return S_OK;
+    }
+
+private:
+    std::atomic<ULONG> refs_{1};
+    HWND hwnd_ = nullptr;
+    Win32ShellFileOperation::DropHoverCallback on_hover_;
+    Win32ShellFileOperation::DropLeaveCallback on_leave_;
+    Win32ShellFileOperation::DropFilesCallback on_drop_;
+    CLIPFORMAT cf_fdesc_w_ = 0;
+    CLIPFORMAT cf_fdesc_a_ = 0;
+    CLIPFORMAT cf_fcont_   = 0;
+    bool has_hdrop_   = false;
+    bool has_virtual_ = false;
+    size_t item_count_ = 0;
+};
+
+} // namespace
+#endif
+
+void* Win32ShellFileOperation::register_ole_drop_target(
+    void* hwnd,
+    DropHoverCallback on_hover,
+    DropLeaveCallback on_leave,
+    DropFilesCallback on_drop) {
+#if defined(_WIN32)
+    if (!hwnd) return nullptr;
+    OleInitialize(nullptr);
+    auto* target = new ExpstrapOleDropTarget(
+        static_cast<HWND>(hwnd), std::move(on_hover), std::move(on_leave), std::move(on_drop));
+    if (SUCCEEDED(RegisterDragDrop(static_cast<HWND>(hwnd), target))) {
+        return target;
+    }
+    target->Release();
+#else
+    (void)hwnd; (void)on_hover; (void)on_leave; (void)on_drop;
+#endif
+    return nullptr;
+}
+
+void Win32ShellFileOperation::revoke_ole_drop_target(void* hwnd, void* drop_target_token) {
+#if defined(_WIN32)
+    if (hwnd) RevokeDragDrop(static_cast<HWND>(hwnd));
+    if (drop_target_token) {
+        static_cast<ExpstrapOleDropTarget*>(drop_target_token)->Release();
+    }
+#else
+    (void)hwnd; (void)drop_target_token;
+#endif
 }
 
 } // namespace expstrap::shell

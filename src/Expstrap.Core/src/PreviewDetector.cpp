@@ -407,9 +407,13 @@ PreviewData PreviewInspector::inspect_path(const std::filesystem::path& path, si
     }
 
     // 3. Audio / Video (pure bounded header parser — NEVER touches broken DirectShow/MediaFoundation shell codecs in-process)
-    if (ext == ".mp3" || ext == ".wav" || ext == ".flac" || ext == ".ogg" || ext == ".m4a" ||
-        ext == ".mp4" || ext == ".mkv" || ext == ".webm" || ext == ".avi" || ext == ".mov") {
-        out.type = PreviewType::AudioVideo;
+    const bool is_video_ext = (ext == ".mp4" || ext == ".mkv" || ext == ".webm" || ext == ".avi" || ext == ".mov" || ext == ".wmv" || ext == ".m4v");
+    const bool is_audio_ext = (ext == ".mp3" || ext == ".wav" || ext == ".flac" || ext == ".ogg" || ext == ".m4a" || ext == ".aac" || ext == ".opus" || ext == ".wma");
+    if (is_video_ext || is_audio_ext) {
+        out.type = is_video_ext ? PreviewType::Video : PreviewType::Audio;
+        if (is_video_ext) {
+            out.image_path = full_u8; // Out-of-proc `expstrap-thumbsvc.exe` decodes video poster frame!
+        }
         out.metadata_kv.push_back({"Container", ext.substr(1)});
         out.metadata_kv.push_back({"Size", FileEntry::format_bytes(out.total_bytes)});
 
@@ -427,18 +431,34 @@ PreviewData PreviewInspector::inspect_path(const std::filesystem::path& path, si
                                          (uint32_t(hdr[26]) << 16) | (uint32_t(hdr[27]) << 24);
             const uint16_t bits = uint16_t(hdr[34] | (hdr[35] << 8));
             out.media_codec = std::to_string(bits) + "-bit PCM";
+            if (sample_rate > 0 && channels > 0 && bits >= 8 && out.total_bytes > 44) {
+                const double bytes_per_sec = static_cast<double>(sample_rate) * channels * (bits / 8.0);
+                if (bytes_per_sec > 0.0) out.duration_sec = static_cast<double>(out.total_bytes - 44) / bytes_per_sec;
+            }
             out.metadata_kv.push_back({"Codec", out.media_codec});
             out.metadata_kv.push_back({"Channels", std::to_string(channels)});
             out.metadata_kv.push_back({"Sample Rate", std::to_string(sample_rate) + " Hz"});
+        } else if (hdr.size() >= 4 && std::memcmp(hdr.data(), "fLaC", 4) == 0) {
+            out.media_codec = "FLAC Lossless";
+            out.metadata_kv.push_back({"Codec", out.media_codec});
+        } else if (hdr.size() >= 4 && std::memcmp(hdr.data(), "OggS", 4) == 0) {
+            out.media_codec = "Ogg Container";
+            out.metadata_kv.push_back({"Codec", out.media_codec});
         } else if (hdr.size() >= 10 && std::memcmp(hdr.data(), "ID3", 3) == 0) {
             out.media_codec = "MP3 / ID3v2." + std::to_string(hdr[3]);
+            out.metadata_kv.push_back({"Codec", out.media_codec});
+        } else if (hdr.size() >= 4 && std::memcmp(hdr.data(), "\x1A\x45\xDF\xA3", 4) == 0) {
+            out.media_codec = (ext == ".webm") ? "WebM / Matroska" : "Matroska (MKV)";
+            out.metadata_kv.push_back({"Codec", out.media_codec});
+        } else if (hdr.size() >= 12 && std::memcmp(hdr.data(), "RIFF", 4) == 0 && std::memcmp(hdr.data() + 8, "AVI ", 4) == 0) {
+            out.media_codec = "AVI Container";
             out.metadata_kv.push_back({"Codec", out.media_codec});
         } else if (hdr.size() >= 12 && std::memcmp(hdr.data() + 4, "ftyp", 4) == 0) {
             sniff_mp4_boxes(hdr.data(), hdr.size(), out);
             if (!out.media_codec.empty()) {
                 out.metadata_kv.push_back({"Codec", out.media_codec});
             } else {
-                out.metadata_kv.push_back({"Codec", "Unknown / Proprietary MP4 Stream (Safe Mode)"});
+                out.metadata_kv.push_back({"Codec", is_video_ext ? "ISO-BMFF Video Stream" : "AAC / ALAC Audio"});
             }
             if (out.video_width > 0 && out.video_height > 0) {
                 out.metadata_kv.push_back({"Resolution", std::to_string(out.video_width) + " x " + std::to_string(out.video_height)});
@@ -452,24 +472,39 @@ PreviewData PreviewInspector::inspect_path(const std::filesystem::path& path, si
             out.metadata_kv.push_back({"Codec", "Unrecognized / Damaged Media Header (Safe Fallback)"});
         }
 
-        // Compute deterministic 48-bar visual waveform envelope from sampled payload bytes
-        out.audio_waveform.assign(48, 0.15f);
-        if (hdr.size() > 64) {
-            const size_t payload_start = 44;
-            const size_t span = hdr.size() - payload_start;
-            for (size_t b = 0; b < 48; ++b) {
-                const size_t s0 = payload_start + (b * span) / 48;
-                const size_t s1 = std::min(hdr.size(), payload_start + ((b + 1) * span) / 48);
-                float accum = 0.0f;
-                size_t cnt = 0;
-                for (size_t k = s0; k < s1; ++k) {
-                    const float centered = std::fabs(static_cast<float>(int(hdr[k]) - 128)) / 128.0f;
-                    accum += centered;
-                    ++cnt;
+        // CRITICAL §1.1 FIX: NEVER populate `audio_waveform` for video files!
+        // Videos ALWAYS render video frames/player, NEVER an audio-only waveform diagram.
+        if (is_audio_ext) {
+            out.audio_waveform.assign(48, 0.15f);
+            if (hdr.size() > 64) {
+                const size_t payload_start = 44;
+                const size_t span = hdr.size() - payload_start;
+                for (size_t b = 0; b < 48; ++b) {
+                    const size_t s0 = payload_start + (b * span) / 48;
+                    const size_t s1 = std::min(hdr.size(), payload_start + ((b + 1) * span) / 48);
+                    float accum = 0.0f;
+                    size_t cnt = 0;
+                    for (size_t k = s0; k < s1; ++k) {
+                        const float centered = std::fabs(static_cast<float>(int(hdr[k]) - 128)) / 128.0f;
+                        accum += centered;
+                        ++cnt;
+                    }
+                    out.audio_waveform[b] = std::clamp(cnt ? (accum / static_cast<float>(cnt)) * 1.45f : 0.2f, 0.08f, 1.0f);
                 }
-                out.audio_waveform[b] = std::clamp(cnt ? (accum / static_cast<float>(cnt)) * 1.45f : 0.2f, 0.08f, 1.0f);
             }
         }
+        return out;
+    }
+
+    // 4. Font specimen preview (`.ttf`, `.otf`, `.woff`, `.woff2`) per §4.21
+    if (ext == ".ttf" || ext == ".otf" || ext == ".woff" || ext == ".woff2") {
+        out.type = PreviewType::Font;
+        out.image_path = full_u8;
+        out.text_body = "The quick brown fox jumps over the lazy dog.\n"
+                        "0123456789  !@#$%^&*()_+-=[]{}|;':\",./<>?\n"
+                        "\xD0\xA1\xD1\x8A\xD0\xB5\xD1\x88\xD1\x8C \xD0\xB5\xD1\x89\xD1\x91 \xD1\x8D\xD1\x82\xD0\xB8\xD1\x85 \xD0\xBC\xD1\x8F\xD0\xB3\xD0\xBA\xD0\xB8\xD1\x85 \xD1\x84\xD1\x80\xD0\xB0\xD0\xBD\xD1\x86\xD1\x83\xD0\xB7\xD1\x81\xD0\xBA\xD0\xB8\xD1\x85 \xD0\xB1\xD1\x83\xD0\xBB\xD0\xBE\xD0\xBA.";
+        out.metadata_kv.push_back({"Format", ext.substr(1)});
+        out.metadata_kv.push_back({"Size", FileEntry::format_bytes(out.total_bytes)});
         return out;
     }
 

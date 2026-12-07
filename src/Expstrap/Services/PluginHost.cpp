@@ -1,5 +1,6 @@
 #include "PluginHost.hpp"
 #include "../Shell/WinUtils.hpp"
+#include "../Shell/ShellFileOperations.hpp"
 #include "Expstrap/Core/PathUtils.hpp"
 
 #include <chrono>
@@ -89,6 +90,17 @@ int32_t PluginHost::host_set_clipboard(void* handle, const char* utf8_text) {
 }
 
 void PluginHost::load_all() {
+    pending_approvals_.clear();
+    if (!env_.settings().plugins_enabled) {
+        env_.logger().log("INFO", "PluginHost", "Plugins are disabled (plugins.enabled = false); skipping scan.");
+        return;
+    }
+
+    // §5 supply-chain guard: only load assemblies whose SHA-256 the user explicitly
+    // approved (or when plugin developer mode is enabled for local ABI experiments).
+    const bool dev_mode = env_.settings().plugin_developer_mode;
+    const auto& approved = env_.settings().approved_plugin_hashes;
+
     std::error_code ec;
     if (!std::filesystem::exists(env_.plugins_dir(), ec)) return;
 
@@ -112,6 +124,52 @@ void PluginHost::load_all() {
 
         const auto dll_full = subdir.path() / core::PathUtils::from_utf8(entry_dll);
         if (!std::filesystem::exists(dll_full, ec)) continue;
+
+        const std::string manifest_id = manifest.get_string("id", core::PathUtils::to_utf8(subdir.path().filename()));
+
+        // --- SHA-256 allowlist gate (§5) -------------------------------------
+        std::string assembly_sha256;
+        const bool hash_ok = shell::Win32ShellFileOperation::compute_file_sha256(
+            core::PathUtils::to_utf8(dll_full), assembly_sha256);
+        if (!hash_ok) {
+            env_.logger().log("ERROR", "PluginHost",
+                "Failed to hash plugin assembly " + core::PathUtils::to_utf8(dll_full) + " — refusing to load.");
+            PendingPluginApproval blocked;
+            blocked.plugin_id  = manifest_id;
+            blocked.plugin_dir = core::PathUtils::to_utf8(subdir.path());
+            blocked.assembly   = entry_dll;
+            blocked.reason     = "assembly could not be hashed";
+            pending_approvals_.push_back(std::move(blocked));
+            continue;
+        }
+        bool approved_found = false;
+        if (const auto it = approved.find(manifest_id); it != approved.end()) {
+            approved_found = (it->second == assembly_sha256);
+        }
+        if (!approved_found) {
+            for (const auto& [k, v] : approved) {
+                if (v == assembly_sha256) { approved_found = true; break; }
+            }
+        }
+        if (!approved_found && !dev_mode) {
+            env_.logger().log("WARN", "PluginHost",
+                "Blocked unapproved plugin \"" + manifest_id + "\" (sha256 " + assembly_sha256.substr(0, 12) +
+                "…) in " + core::PathUtils::to_utf8(subdir.path()) + ". Approve it in Settings -> Plugins to load.");
+            PendingPluginApproval blocked;
+            blocked.plugin_id  = manifest_id;
+            blocked.plugin_dir = core::PathUtils::to_utf8(subdir.path());
+            blocked.assembly   = entry_dll;
+            blocked.sha256_hex = assembly_sha256;
+            blocked.reason     = "assembly hash not in approved_plugin_hashes";
+            pending_approvals_.push_back(std::move(blocked));
+            continue;
+        }
+        if (dev_mode && !approved_found) {
+            env_.logger().log("WARN", "PluginHost",
+                "Plugin developer mode: loading UNAPPROVED plugin \"" + manifest_id + "\" (sha256 " +
+                assembly_sha256.substr(0, 12) + "…). Do not use in production.");
+        }
+        // ----------------------------------------------------------------------
 
         void* mod = nullptr;
         ExpstrapPluginQueryFn query_fn = nullptr;
@@ -175,6 +233,19 @@ void PluginHost::load_all() {
             env_.logger().log("ERROR", "PluginHost", "Exception loading plugin " + core::PathUtils::to_utf8(dll_full));
         }
     }
+}
+
+bool PluginHost::approve_pending_plugin(size_t index) {
+    if (index >= pending_approvals_.size()) return false;
+    PendingPluginApproval& pending = pending_approvals_[index];
+    if (pending.sha256_hex.empty() || pending.plugin_id.empty()) return false;
+    env_.settings().approved_plugin_hashes[pending.plugin_id] = pending.sha256_hex;
+    env_.save_settings();
+    env_.logger().log("INFO", "PluginHost",
+        "Approved plugin \"" + pending.plugin_id + "\" (sha256 " + pending.sha256_hex.substr(0, 12) +
+        "…) — loads on next startup.");
+    pending_approvals_.erase(pending_approvals_.begin() + static_cast<std::ptrdiff_t>(index));
+    return true;
 }
 
 bool PluginHost::register_descriptor(const ExpstrapPluginDescriptor* desc) {

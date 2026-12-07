@@ -113,8 +113,16 @@ struct ThemeDefinition {
     JsonValue to_json() const;
     std::string to_json_string(int indent = 2) const;
 
-    /// @summary Return all 14 hand-crafted shipped themes (zero generic AI gradients).
+    /// @summary Return all 16 hand-crafted shipped themes (zero generic AI gradients).
     static std::vector<ThemeDefinition> builtin_themes();
+
+    /// @summary Generate a harmonious Adaptive Theme from a single user-picked accent color (`seed_accent`)
+    ///          using perceptual OKLCH lightness/chroma derivation (`preset`: `"dark"`, `"light"`, or `"high-contrast"`).
+    static ThemeDefinition generate_adaptive_theme(
+        const RgbaColor& seed_accent,
+        std::string_view preset = "dark",
+        std::string_view custom_id = "adaptive-custom",
+        std::string_view custom_name = "Adaptive Custom");
 };
 
 } // namespace expstrap::core

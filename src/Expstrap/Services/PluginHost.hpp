@@ -27,6 +27,16 @@ struct LoadedPlugin {
     bool healthy = true;
 };
 
+/// @summary Record of a plugin assembly that was blocked by the SHA-256 allowlist.
+/// The Settings -> Plugins page renders these with a one-click "Approve & Load" action.
+struct PendingPluginApproval {
+    std::string plugin_id;   // from plugin.json "id" (or folder name)
+    std::string plugin_dir;  // absolute path of the plugin folder
+    std::string assembly;    // assembly file name within the folder
+    std::string sha256_hex;  // lowercase hex SHA-256 of the assembly file
+    std::string reason;      // human-readable block reason
+};
+
 class PluginHost {
 public:
     using NavigateCallback = std::function<void(std::string_view)>;
@@ -38,7 +48,21 @@ public:
     void set_callbacks(NavigateCallback on_nav, ClipboardCallback on_clip);
 
     /// @summary Scan `expstrap/data/plugins/` and initialize enabled plugins.
+    /// Assemblies whose SHA-256 is not present in `AppSettings.approved_plugin_hashes`
+    /// are refused unless `plugin_developer_mode` is enabled (logged loudly). Blocked
+    /// plugins are recorded in `pending_approvals()` for the Settings -> Plugins page.
     void load_all();
+
+    /// @summary Plugins blocked by the SHA-256 allowlist during the last `load_all()`.
+    const std::vector<PendingPluginApproval>& pending_approvals() const noexcept { return pending_approvals_; }
+
+    /// @summary Approve one pending plugin: stores its SHA-256 in `approved_plugin_hashes`
+    /// (under its plugin id), persists settings, and removes it from the pending list.
+    /// Returns false if `index` is out of range or hashing is unavailable.
+    bool approve_pending_plugin(size_t index);
+
+    /// @summary Clear the pending-approval list without approving anything.
+    void clear_pending_approvals() noexcept { pending_approvals_.clear(); }
 
     /// @summary Register an in-memory descriptor directly (used by unit tests & built-in bridges).
     bool register_descriptor(const ExpstrapPluginDescriptor* desc);
@@ -79,6 +103,7 @@ private:
     NavigateCallback on_navigate_;
     ClipboardCallback on_clipboard_;
     std::vector<LoadedPlugin> plugins_;
+    std::vector<PendingPluginApproval> pending_approvals_;
 
     static void host_log(void* handle, ExpstrapLogLevel level, const char* plugin_id, const char* msg);
     static int32_t host_register_theme(void* handle, const char* plugin_id, const char* theme_json);

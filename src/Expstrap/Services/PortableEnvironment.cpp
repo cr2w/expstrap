@@ -36,14 +36,20 @@ PortableEnvironment::PortableEnvironment(std::filesystem::path base_exe_dir)
       plugins_dir_(data_dir_ / "plugins"),
       logs_dir_(data_dir_ / "logs"),
       cache_dir_(data_dir_ / "cache"),
+      index_dir_(data_dir_ / "index"),
       icons_dir_(data_dir_ / "icons"),
       settings_path_(data_dir_ / "settings.json"),
       context_menu_path_(data_dir_ / "contextmenu.json"),
+      sidebar_path_(data_dir_ / "sidebar.json"),
+      tags_path_(data_dir_ / "tags.json"),
+      named_sessions_path_(data_dir_ / "sessions.json"),
+      search_index_path_(index_dir_ / "search.idx"),
       keybindings_path_(data_dir_ / "keybindings.json"),
       folder_templates_path_(data_dir_ / "folder-templates.json"),
       sftp_profiles_path_(data_dir_ / "sftp-profiles.json"),
       session_path_(data_dir_ / "session.json"),
-      logger_(logs_dir_ / "expstrap.log", 2 * 1024 * 1024, 3, true) {}
+      logger_(logs_dir_ / "expstrap.log", 2 * 1024 * 1024, 3, true),
+      ops_logger_(core::RotatingLogger::daily_ops_log_path(logs_dir_), 4 * 1024 * 1024, 5, true) {}
 
 void PortableEnvironment::initialize() {
     std::error_code ec;
@@ -52,6 +58,7 @@ void PortableEnvironment::initialize() {
     std::filesystem::create_directories(logs_dir_, ec);
     std::filesystem::create_directories(cache_dir_ / "thumbs", ec);
     std::filesystem::create_directories(cache_dir_ / "archive", ec);
+    std::filesystem::create_directories(index_dir_, ec);
     std::filesystem::create_directories(icons_dir_, ec);
 
     // Load or seed settings.json
@@ -64,6 +71,7 @@ void PortableEnvironment::initialize() {
         save_settings();
     }
     logger_.set_enabled(settings_.logging_enabled);
+    ops_logger_.set_enabled(settings_.logging_enabled);
 
     // Seed built-in JSON themes into expstrap/data/themes/ if missing so users can inspect/customize them
     for (const auto& builtin : core::ThemeDefinition::builtin_themes()) {
@@ -83,6 +91,28 @@ void PortableEnvironment::initialize() {
         reload_context_menu();
     }
 
+    // Seed or load sidebar.json (§3.7)
+    if (!std::filesystem::exists(sidebar_path_, ec)) {
+        sidebar_ = core::SidebarConfig::seeded_defaults();
+        for (const auto& legacy_pin : settings_.pinned_folders) {
+            sidebar_.pin_folder(legacy_pin);
+        }
+        save_sidebar();
+    } else {
+        reload_sidebar();
+    }
+
+    // Load tags.json (§4.10) & named sessions.json (§4.2) & local search.idx (§3.1)
+    if (std::filesystem::exists(tags_path_, ec)) {
+        tags_.from_json_string(read_file_utf8(tags_path_));
+    }
+    if (std::filesystem::exists(named_sessions_path_, ec)) {
+        named_sessions_.from_json_string(read_file_utf8(named_sessions_path_));
+    }
+    if (std::filesystem::exists(search_index_path_, ec)) {
+        search_index_.load_from_file(search_index_path_);
+    }
+
     // Seed or load keybindings.json (§2.7)
     if (!std::filesystem::exists(keybindings_path_, ec)) {
         keybindings_ = core::KeybindingSpec::default_keybindings();
@@ -98,6 +128,13 @@ void PortableEnvironment::initialize() {
                 ks.chord         = el.get_string("chord");
                 ks.default_chord = el.get_string("defaultChord", ks.chord);
                 if (!ks.command_id.empty()) keybindings_.push_back(std::move(ks));
+            }
+            // Ensure new v0.0.3 keybindings (Ctrl+Shift+B, Ctrl+Shift+T, view:toggle_info) exist
+            for (const auto& def_kb : core::KeybindingSpec::default_keybindings()) {
+                const bool exists = std::any_of(keybindings_.begin(), keybindings_.end(), [&](const auto& k) {
+                    return k.command_id == def_kb.command_id;
+                });
+                if (!exists) keybindings_.push_back(def_kb);
             }
         } else {
             keybindings_ = core::KeybindingSpec::default_keybindings();
@@ -122,6 +159,32 @@ void PortableEnvironment::initialize() {
             }
         }
     }
+}
+
+void PortableEnvironment::reload_sidebar() {
+    core::SidebarConfig parsed;
+    std::string err;
+    if (core::SidebarConfig::from_json_string(read_file_utf8(sidebar_path_), parsed, &err)) {
+        sidebar_ = std::move(parsed);
+    } else {
+        sidebar_ = core::SidebarConfig::seeded_defaults();
+    }
+}
+
+void PortableEnvironment::save_sidebar() {
+    write_file_utf8(sidebar_path_, sidebar_.to_json_string(2) + "\n");
+}
+
+void PortableEnvironment::save_tags() {
+    write_file_utf8(tags_path_, tags_.to_json_string(2) + "\n");
+}
+
+void PortableEnvironment::save_named_sessions() {
+    write_file_utf8(named_sessions_path_, named_sessions_.to_json_string(2) + "\n");
+}
+
+void PortableEnvironment::save_search_index() {
+    search_index_.save_to_file(search_index_path_);
 }
 
 void PortableEnvironment::save_keybindings() {
@@ -149,6 +212,8 @@ void PortableEnvironment::save_sftp_profiles() {
 
 void PortableEnvironment::save_settings() {
     logger_.set_enabled(settings_.logging_enabled);
+    ops_logger_.set_enabled(settings_.logging_enabled);
+    refresh_active_theme();
     write_file_utf8(settings_path_, settings_.to_json_string(2) + "\n");
 }
 
@@ -180,11 +245,55 @@ void PortableEnvironment::reload_themes() {
     }
 }
 
+void PortableEnvironment::refresh_active_theme() {
+    if (settings_.theme_id == "adaptive") {
+        core::RgbaColor seed{217, 119, 6, 255};
+        core::RgbaColor::parse_hex(settings_.adaptive_seed_hex, seed);
+        active_theme_ = core::ThemeDefinition::generate_adaptive_theme(
+            seed, settings_.adaptive_preset, "adaptive", "Adaptive (" + settings_.adaptive_preset + ")");
+    } else {
+        bool matched = false;
+        for (const auto& t : themes_) {
+            if (t.id == settings_.theme_id) {
+                active_theme_ = t;
+                matched = true;
+                break;
+            }
+        }
+        if (!matched && !themes_.empty()) {
+            active_theme_ = themes_.front();
+        }
+    }
+
+    // Apply optional custom accent color, font family, and font size overrides (§1.5 Appearance matrix!)
+    if (!settings_.accent_color_override.empty()) {
+        core::RgbaColor custom_acc;
+        if (core::RgbaColor::parse_hex(settings_.accent_color_override, custom_acc)) {
+            active_theme_.colors.accent       = custom_acc;
+            active_theme_.colors.accent_hover = custom_acc;
+            active_theme_.colors.selection_bg = {custom_acc.r, custom_acc.g, custom_acc.b, 48};
+            active_theme_.colors.menu_hover   = {custom_acc.r, custom_acc.g, custom_acc.b, 48};
+        }
+    }
+    if (!settings_.font_override.empty()) {
+        active_theme_.font_family = settings_.font_override;
+    }
+    if (settings_.font_size_override > 0) {
+        active_theme_.metrics.font_size      = static_cast<float>(settings_.font_size_override);
+        active_theme_.metrics.mono_font_size = static_cast<float>(std::max(10, settings_.font_size_override - 1));
+    }
+}
+
 bool PortableEnvironment::set_active_theme(std::string_view theme_id) {
+    if (theme_id == "adaptive") {
+        settings_.theme_id = "adaptive";
+        refresh_active_theme();
+        return true;
+    }
     for (const auto& t : themes_) {
         if (t.id == theme_id) {
-            active_theme_ = t;
             settings_.theme_id = t.id;
+            refresh_active_theme();
             return true;
         }
     }
@@ -206,8 +315,8 @@ void PortableEnvironment::register_or_update_theme(const core::ThemeDefinition& 
     if (!found) {
         themes_.push_back(theme);
     }
-    if (active_theme_.id == theme.id) {
-        active_theme_ = theme;
+    if (settings_.theme_id == theme.id) {
+        refresh_active_theme();
     }
     if (persist_to_disk) {
         write_file_utf8(themes_dir_ / (theme.id + ".json"), theme.to_json_string(2) + "\n");
@@ -222,7 +331,20 @@ SessionState PortableEnvironment::load_session() const {
     if (!core::JsonValue::parse(raw, root) || !root.is_object()) return st;
 
     for (const auto& v : root.get("tabs").as_array()) {
-        if (v.is_string()) st.tab_paths.push_back(v.as_string());
+        if (v.is_string()) {
+            st.tab_paths.push_back(v.as_string());
+        } else if (v.is_object()) {
+            core::SavedTabSpec rt;
+            rt.path            = v.get_string("path", "shell:Home");
+            rt.custom_title    = v.get_string("customTitle");
+            rt.group_name      = v.get_string("groupName");
+            rt.group_color_hex = v.get_string("groupColorHex");
+            rt.pinned          = v.get_bool("pinned", false);
+            rt.view_mode       = static_cast<core::ViewMode>(std::clamp<int64_t>(v.get_int64("viewMode", 0), 0, 3));
+            rt.active_filter   = v.get_string("activeFilter", "all");
+            st.tab_paths.push_back(rt.path);
+            st.rich_tabs.push_back(std::move(rt));
+        }
     }
     st.active_tab = static_cast<size_t>(std::max<int64_t>(0, root.get_int64("activeTab", 0)));
     st.secondary_pane_path = root.get_string("secondaryPanePath", "shell:Home");
@@ -249,7 +371,21 @@ SessionState PortableEnvironment::load_session() const {
 void PortableEnvironment::save_session(const SessionState& session) const {
     core::JsonValue root = core::JsonValue::Object{};
     core::JsonValue::Array tabs;
-    for (const auto& p : session.tab_paths) tabs.emplace_back(p);
+    if (!session.rich_tabs.empty()) {
+        for (const auto& rt : session.rich_tabs) {
+            core::JsonValue tj = core::JsonValue::Object{};
+            tj["path"]          = rt.path;
+            tj["customTitle"]   = rt.custom_title;
+            tj["groupName"]     = rt.group_name;
+            tj["groupColorHex"] = rt.group_color_hex;
+            tj["pinned"]        = rt.pinned;
+            tj["viewMode"]      = static_cast<int64_t>(rt.view_mode);
+            tj["activeFilter"]  = rt.active_filter;
+            tabs.push_back(std::move(tj));
+        }
+    } else {
+        for (const auto& p : session.tab_paths) tabs.emplace_back(p);
+    }
     root["tabs"]              = std::move(tabs);
     root["activeTab"]         = static_cast<int64_t>(session.active_tab);
     root["secondaryPanePath"] = session.secondary_pane_path;
@@ -289,14 +425,18 @@ void PortableEnvironment::toggle_pinned_folder(std::string_view folder_path) {
     const auto it = std::find(pin.begin(), pin.end(), norm);
     if (it != pin.end()) {
         pin.erase(it);
+        sidebar_.unpin_folder(norm);
     } else {
         pin.push_back(norm);
+        sidebar_.pin_folder(norm);
     }
+    save_sidebar();
     save_settings();
 }
 
 bool PortableEnvironment::is_pinned(std::string_view folder_path) const {
     const std::string norm = core::PathUtils::normalize_windows_path(folder_path);
+    if (sidebar_.is_pinned(norm)) return true;
     return std::find(settings_.pinned_folders.begin(), settings_.pinned_folders.end(), norm) != settings_.pinned_folders.end();
 }
 

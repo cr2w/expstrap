@@ -19,6 +19,8 @@ enum class PreviewType {
     Text,
     LyricsLrc,
     AudioVideo,
+    Video,
+    Audio,
     Archive,
     Pdf,
     Font,

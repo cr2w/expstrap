@@ -1,5 +1,7 @@
 #include "Expstrap/Core/ThemeSchema.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 
 namespace expstrap::core {
@@ -813,7 +815,265 @@ std::vector<ThemeDefinition> ThemeDefinition::builtin_themes() {
         list.push_back(t);
     }
 
+    // 15. dusk — Muted plum background, warm parchment text, single coral focus ring, serif labels (§6)
+    {
+        ThemeDefinition t;
+        t.id             = "dusk";
+        t.name           = "Dusk";
+        t.mood           = "dusk: muted plum evening shadow, warm parchment ink, and a single coral focus mark";
+        t.palette_source = "Hand-crafted muted plum (#231C26 / #2C2330) with warm parchment (#F2EAE1) and coral (#E06C58)";
+        t.is_dark        = true;
+        t.font_family    = "Georgia";
+        t.filename_font  = "Georgia";
+        t.mono_font      = "Cascadia Mono";
+        t.colors.background      = c("#231C26");
+        t.colors.surface         = c("#2C2330");
+        t.colors.surface_alt     = c("#362B3B");
+        t.colors.chrome_bg       = c("#1C161F");
+        t.colors.chrome_bg_end   = c("#1C161F");
+        t.colors.chrome_text     = c("#F2EAE1");
+        t.colors.sidebar         = c("#1E1821");
+        t.colors.toolbar         = c("#271F2B");
+        t.colors.tab_active      = c("#2C2330");
+        t.colors.tab_inactive    = c("#1C161F");
+        t.colors.input_bg        = c("#1B151E");
+        t.colors.menu_bg         = c("#29212DFA");
+        t.colors.menu_hover      = c("#E06C5830");
+        t.colors.accent          = c("#E06C58");
+        t.colors.accent_hover    = c("#EB8472");
+        t.colors.selection_bg    = c("#E06C582B");
+        t.colors.hover_bg        = c("#F2EAE112");
+        t.colors.text_primary    = c("#F2EAE1");
+        t.colors.text_secondary  = c("#C2B5AC");
+        t.colors.text_muted      = c("#8A7B7C");
+        t.colors.border          = c("#423548");
+        t.colors.warning         = c("#D99B4E");
+        t.colors.danger          = c("#D95353");
+        t.colors.success         = c("#6BAE82");
+        t.metrics.corner_radius  = 4.0f;
+        t.metrics.menu_radius    = 4.0f;
+        t.metrics.button_radius  = 3.0f;
+        list.push_back(t);
+    }
+
+    // 16. workbench — Off-white drafting table paper, black ink, thin blueprint hairline, monospace filenames (§6)
+    {
+        ThemeDefinition t;
+        t.id             = "workbench";
+        t.name           = "Workbench";
+        t.mood           = "workbench: off-white drafting vellum, India ink, thin blueprint rules, and monospace filenames";
+        t.palette_source = "Drafting-table vellum (#F6F5F0), black ink (#141517), blueprint rule (#1D5AA6)";
+        t.is_dark        = false;
+        t.font_family    = "Segoe UI";
+        t.filename_font  = "Consolas";
+        t.mono_font      = "Consolas";
+        t.colors.background      = c("#F6F5F0");
+        t.colors.surface         = c("#ECEAE2");
+        t.colors.surface_alt     = c("#E1DFD5");
+        t.colors.chrome_bg       = c("#E5E3DA");
+        t.colors.chrome_bg_end   = c("#E5E3DA");
+        t.colors.chrome_text     = c("#141517");
+        t.colors.sidebar         = c("#EAE8DF");
+        t.colors.toolbar         = c("#EFECE4");
+        t.colors.tab_active      = c("#F6F5F0");
+        t.colors.tab_inactive    = c("#E5E3DA");
+        t.colors.input_bg        = c("#FFFFFF");
+        t.colors.menu_bg         = c("#F9F8F4FC");
+        t.colors.menu_hover      = c("#1D5AA622");
+        t.colors.accent          = c("#1D5AA6");
+        t.colors.accent_hover    = c("#286EC4");
+        t.colors.selection_bg    = c("#1D5AA620");
+        t.colors.hover_bg        = c("#1415170D");
+        t.colors.text_primary    = c("#141517");
+        t.colors.text_secondary  = c("#4A4D52");
+        t.colors.text_muted      = c("#767A82");
+        t.colors.border          = c("#C8C5BA");
+        t.colors.warning         = c("#B45309");
+        t.colors.danger          = c("#B91C1C");
+        t.colors.success         = c("#15803D");
+        t.metrics.corner_radius  = 2.0f;
+        t.metrics.menu_radius    = 2.0f;
+        t.metrics.button_radius  = 2.0f;
+        t.metrics.border_width   = 1.0f;
+        list.push_back(t);
+    }
+
     return list;
+}
+
+namespace {
+
+// Björn Ottosson's perceptual Oklab / OKLCH <-> sRGB conversion (§3.3 mandate: never HSB-naive!)
+struct Oklch {
+    double L = 0.5; // [0..1] perceptual lightness
+    double C = 0.1; // [0..0.4] chroma
+    double h = 0.0; // hue angle in radians
+};
+
+double srgb_to_linear(uint8_t u) noexcept {
+    const double c = static_cast<double>(u) / 255.0;
+    return (c <= 0.04045) ? (c / 12.92) : std::pow((c + 0.055) / 1.055, 2.4);
+}
+
+uint8_t linear_to_srgb(double c) noexcept {
+    c = std::clamp(c, 0.0, 1.0);
+    const double s = (c <= 0.0031308) ? (12.92 * c) : (1.055 * std::pow(c, 1.0 / 2.4) - 0.055);
+    return static_cast<uint8_t>(std::clamp(std::lround(s * 255.0), 0L, 255L));
+}
+
+Oklch rgba_to_oklch(const RgbaColor& col) noexcept {
+    const double r = srgb_to_linear(col.r);
+    const double g = srgb_to_linear(col.g);
+    const double b = srgb_to_linear(col.b);
+
+    const double l = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b;
+    const double m = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b;
+    const double s = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b;
+
+    const double l_ = std::cbrt(std::max(0.0, l));
+    const double m_ = std::cbrt(std::max(0.0, m));
+    const double s_ = std::cbrt(std::max(0.0, s));
+
+    const double ok_L = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_;
+    const double ok_a = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_;
+    const double ok_b = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_;
+
+    const double C = std::sqrt(ok_a * ok_a + ok_b * ok_b);
+    const double h = (C < 1e-6) ? 0.0 : std::atan2(ok_b, ok_a);
+    return {ok_L, C, h};
+}
+
+RgbaColor oklch_to_rgba(double L, double C, double h, uint8_t alpha = 255) noexcept {
+    L = std::clamp(L, 0.0, 1.0);
+    C = std::max(0.0, C);
+    // Gamut-softening for extreme lightness/chroma combinations so channels never clip harshly
+    auto to_lin = [&](double c_try) {
+        const double ok_a = c_try * std::cos(h);
+        const double ok_b = c_try * std::sin(h);
+        const double l_ = L + 0.3963377774 * ok_a + 0.2158037573 * ok_b;
+        const double m_ = L - 0.1055613458 * ok_a - 0.0638541728 * ok_b;
+        const double s_ = L - 0.0894841775 * ok_a - 1.2914855480 * ok_b;
+        const double l = l_ * l_ * l_;
+        const double m = m_ * m_ * m_;
+        const double s = s_ * s_ * s_;
+        struct Lin { double r, g, b; };
+        return Lin{
+            +4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+            -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+            -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+        };
+    };
+
+    double lo = 0.0, hi = C;
+    auto res = to_lin(C);
+    if (res.r < 0.0 || res.r > 1.0 || res.g < 0.0 || res.g > 1.0 || res.b < 0.0 || res.b > 1.0) {
+        for (int iter = 0; iter < 12; ++iter) {
+            const double mid = 0.5 * (lo + hi);
+            const auto mlin = to_lin(mid);
+            if (mlin.r >= -0.001 && mlin.r <= 1.001 &&
+                mlin.g >= -0.001 && mlin.g <= 1.001 &&
+                mlin.b >= -0.001 && mlin.b <= 1.001) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        res = to_lin(lo);
+    }
+    return {linear_to_srgb(res.r), linear_to_srgb(res.g), linear_to_srgb(res.b), alpha};
+}
+
+} // namespace
+
+ThemeDefinition ThemeDefinition::generate_adaptive_theme(
+    const RgbaColor& seed_accent,
+    std::string_view preset,
+    std::string_view custom_id,
+    std::string_view custom_name) {
+    const Oklch seed = rgba_to_oklch(seed_accent);
+    const double h = seed.h;
+    const double acc_L = (preset == "light")
+        ? std::clamp(seed.L, 0.42, 0.58)
+        : (preset == "high-contrast" ? std::clamp(seed.L, 0.72, 0.86) : std::clamp(seed.L, 0.62, 0.78));
+    const double acc_C = std::clamp(seed.C, 0.09, 0.22);
+
+    ThemeDefinition t;
+    t.id             = custom_id.empty() ? "adaptive-custom" : std::string(custom_id);
+    t.name           = custom_name.empty() ? "Adaptive Custom" : std::string(custom_name);
+    t.mood           = "adaptive: OKLCH harmonious surface scale derived from " + seed_accent.to_hex() + " (" + std::string(preset) + ")";
+    t.palette_source = "OKLCH perceptual derivation from seed " + seed_accent.to_hex();
+    t.is_dark        = (preset != "light");
+
+    const RgbaColor accent = oklch_to_rgba(acc_L, acc_C, h, 255);
+    const RgbaColor accent_hov = oklch_to_rgba(std::clamp(acc_L + (t.is_dark ? 0.07 : -0.06), 0.15, 0.92), acc_C, h, 255);
+
+    if (preset == "high-contrast") {
+        t.colors.background      = {0, 0, 0, 255};
+        t.colors.surface         = oklch_to_rgba(0.14, 0.012, h, 255);
+        t.colors.surface_alt     = oklch_to_rgba(0.20, 0.018, h, 255);
+        t.colors.chrome_bg       = {0, 0, 0, 255};
+        t.colors.chrome_bg_end   = {0, 0, 0, 255};
+        t.colors.chrome_text     = {255, 255, 255, 255};
+        t.colors.sidebar         = {4, 4, 6, 255};
+        t.colors.toolbar         = oklch_to_rgba(0.12, 0.010, h, 255);
+        t.colors.tab_active      = t.colors.surface;
+        t.colors.tab_inactive    = {0, 0, 0, 255};
+        t.colors.input_bg        = {0, 0, 0, 255};
+        t.colors.menu_bg         = oklch_to_rgba(0.15, 0.014, h, 252);
+        t.colors.text_primary    = {255, 255, 255, 255};
+        t.colors.text_secondary  = oklch_to_rgba(0.88, 0.012, h, 255);
+        t.colors.text_muted      = oklch_to_rgba(0.72, 0.014, h, 255);
+        t.colors.border          = oklch_to_rgba(0.55, 0.045, h, 255);
+        t.metrics.border_width   = 1.5f;
+        t.metrics.corner_radius  = 2.0f;
+    } else if (preset == "light") {
+        t.colors.background      = oklch_to_rgba(0.975, 0.008, h, 255);
+        t.colors.surface         = oklch_to_rgba(0.945, 0.012, h, 255);
+        t.colors.surface_alt     = oklch_to_rgba(0.910, 0.016, h, 255);
+        t.colors.chrome_bg       = oklch_to_rgba(0.925, 0.014, h, 255);
+        t.colors.chrome_bg_end   = t.colors.chrome_bg;
+        t.colors.chrome_text     = oklch_to_rgba(0.20, 0.018, h, 255);
+        t.colors.sidebar         = oklch_to_rgba(0.935, 0.013, h, 255);
+        t.colors.toolbar         = oklch_to_rgba(0.955, 0.010, h, 255);
+        t.colors.tab_active      = t.colors.background;
+        t.colors.tab_inactive    = t.colors.chrome_bg;
+        t.colors.input_bg        = {255, 255, 255, 255};
+        t.colors.menu_bg         = oklch_to_rgba(0.985, 0.006, h, 252);
+        t.colors.text_primary    = oklch_to_rgba(0.19, 0.018, h, 255);
+        t.colors.text_secondary  = oklch_to_rgba(0.38, 0.020, h, 255);
+        t.colors.text_muted      = oklch_to_rgba(0.54, 0.018, h, 255);
+        t.colors.border          = oklch_to_rgba(0.82, 0.022, h, 255);
+        t.colors.hover_bg        = {20, 20, 24, 14};
+        t.metrics.corner_radius  = 4.0f;
+    } else {
+        // Default Adaptive Dark — warm/cool-tinted neutral surfaces harmonized in OKLCH
+        const double surf_c = std::min(0.024, seed.C * 0.16);
+        t.colors.background      = oklch_to_rgba(0.205, surf_c, h, 255);
+        t.colors.surface         = oklch_to_rgba(0.245, surf_c * 1.1, h, 255);
+        t.colors.surface_alt     = oklch_to_rgba(0.285, surf_c * 1.2, h, 255);
+        t.colors.chrome_bg       = oklch_to_rgba(0.175, surf_c * 0.9, h, 255);
+        t.colors.chrome_bg_end   = t.colors.chrome_bg;
+        t.colors.chrome_text     = oklch_to_rgba(0.935, 0.010, h, 255);
+        t.colors.sidebar         = oklch_to_rgba(0.185, surf_c, h, 255);
+        t.colors.toolbar         = oklch_to_rgba(0.225, surf_c, h, 255);
+        t.colors.tab_active      = t.colors.surface;
+        t.colors.tab_inactive    = t.colors.chrome_bg;
+        t.colors.input_bg        = oklch_to_rgba(0.165, surf_c * 0.8, h, 255);
+        t.colors.menu_bg         = oklch_to_rgba(0.235, surf_c, h, 252);
+        t.colors.text_primary    = oklch_to_rgba(0.940, 0.010, h, 255);
+        t.colors.text_secondary  = oklch_to_rgba(0.760, 0.014, h, 255);
+        t.colors.text_muted      = oklch_to_rgba(0.570, 0.016, h, 255);
+        t.colors.border          = oklch_to_rgba(0.340, surf_c * 1.35, h, 255);
+        t.colors.hover_bg        = {255, 255, 255, 14};
+        t.metrics.corner_radius  = 4.0f;
+    }
+
+    t.colors.accent       = accent;
+    t.colors.accent_hover = accent_hov;
+    t.colors.selection_bg = {accent.r, accent.g, accent.b, static_cast<uint8_t>(preset == "high-contrast" ? 76 : 46)};
+    t.colors.menu_hover   = {accent.r, accent.g, accent.b, static_cast<uint8_t>(preset == "high-contrast" ? 80 : 48)};
+    t.colors.scrollbar_thumb = oklch_to_rgba(t.is_dark ? 0.45 : 0.65, 0.015, h, 180);
+    return t;
 }
 
 } // namespace expstrap::core

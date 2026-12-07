@@ -1,5 +1,6 @@
 #include "Expstrap/Core/ContextMenuSchema.hpp"
 #include "Expstrap/Core/PathUtils.hpp"
+#include "Expstrap/Core/UnicodeText.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -7,15 +8,6 @@
 namespace expstrap::core {
 
 namespace {
-
-std::string lower_ascii(std::string_view sv) {
-    std::string s(sv.size(), '\0');
-    for (size_t i = 0; i < sv.size(); ++i) {
-        const char c = sv[i];
-        s[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
-    }
-    return s;
-}
 
 void replace_all(std::string& target, std::string_view token, std::string_view replacement) {
     if (token.empty()) return;
@@ -40,6 +32,11 @@ std::string quote_if_needed(std::string_view path) {
 
 } // namespace
 
+bool CustomMenuItem::is_builtin_or_submenu() const noexcept {
+    if (!items.empty() && command.empty()) return true;
+    return command.rfind("builtin:", 0) == 0;
+}
+
 bool CustomMenuItem::matches(
     const MenuTargetContext& ctx,
     std::function<bool(std::string_view)> binary_exists) const {
@@ -48,12 +45,11 @@ bool CustomMenuItem::matches(
         return false;
     }
 
-    const std::string m = lower_ascii(match);
+    const std::string m = UnicodeText::fold_case(match);
     if (m.empty() || m == "*" || m == "any" || m == "all") {
         return true;
     }
 
-    // Comma or pipe separated rule tokens
     size_t pos = 0;
     while (pos <= m.size()) {
         const size_t sep = m.find_first_of(";|,", pos);
@@ -108,6 +104,7 @@ bool parse_custom_item_recursive(const JsonValue& elem, size_t idx, CustomMenuIt
     item.match           = elem.get_string("match", "*");
     item.detect_path     = elem.get_string("detectPath");
     item.run_as_admin    = elem.get_bool("runAsAdmin", elem.get_bool("run_as_admin", false));
+    item.trusted         = elem.get_bool("trusted", false); // §5: arbitrary shell commands default to untrusted
     item.enabled         = elem.get_bool("enabled", true);
     item.separator_after = elem.get_bool("separatorAfter", false);
 
@@ -140,6 +137,7 @@ JsonValue dump_custom_item_recursive(const CustomMenuItem& item) {
     obj["match"]          = item.match;
     if (!item.detect_path.empty()) obj["detectPath"] = item.detect_path;
     obj["runAsAdmin"]     = item.run_as_admin;
+    obj["trusted"]        = item.trusted;
     obj["enabled"]        = item.enabled;
     obj["separatorAfter"] = item.separator_after;
     if (!item.items.empty()) {
@@ -242,12 +240,13 @@ ExpandedCommand ContextMenuConfig::prepare_invocation(const CustomMenuItem& item
         expand_placeholders(item.working_dir.empty() ? "{dir}" : item.working_dir, ctx));
     out.run_as_admin      = item.run_as_admin;
     out.is_builtin_action = (out.executable.rfind("builtin:", 0) == 0);
+    out.trusted           = item.trusted || out.is_builtin_action;
     return out;
 }
 
 ContextMenuConfig ContextMenuConfig::seeded_defaults() {
     ContextMenuConfig cfg;
-    cfg.schema_version = 1;
+    cfg.schema_version = 2;
 
     cfg.items.push_back({
         "notepadpp",
@@ -259,6 +258,7 @@ ContextMenuConfig ContextMenuConfig::seeded_defaults() {
         "file",
         "C:\\Program Files\\Notepad++\\notepad++.exe",
         false,
+        false, // §5: untrusted until user approves or flips trusted=true
         true,
         false,
         {}
@@ -273,6 +273,7 @@ ContextMenuConfig ContextMenuConfig::seeded_defaults() {
         "{dir}",
         "folder;background",
         "",
+        false,
         false,
         true,
         false,
@@ -289,25 +290,26 @@ ContextMenuConfig ContextMenuConfig::seeded_defaults() {
         "file;folder;background",
         "",
         false,
+        false,
         true,
         true,
         {}
     });
 
-    // Seed a built-in cascading submenu ("Developer & Checksums") demonstrating arbitrary-depth JSON submenus (§2.6)!
     CustomMenuItem dev_sub;
-    dev_sub.id    = "dev_tools_submenu";
-    dev_sub.label = "Developer & Checksums";
-    dev_sub.icon  = "code";
-    dev_sub.match = "file;folder;background";
+    dev_sub.id      = "dev_tools_submenu";
+    dev_sub.label   = "Developer & Checksums";
+    dev_sub.icon    = "code";
+    dev_sub.match   = "file;folder;background";
+    dev_sub.trusted = true;
     dev_sub.items.push_back({
-        "copy_sha256", "Copy SHA-256", "hash", "builtin:copy_sha256", "{path}", "{dir}", "file", "", false, true, false, {}
+        "copy_sha256", "Copy SHA-256", "hash", "builtin:copy_sha256", "{path}", "{dir}", "file", "", false, true, true, false, {}
     });
     dev_sub.items.push_back({
-        "copy_path", "Copy Path", "copy", "builtin:copy_path", "{path}", "{dir}", "file;folder;background", "", false, true, false, {}
+        "copy_path", "Copy Path", "copy", "builtin:copy_path", "{path}", "{dir}", "file;folder;background", "", false, true, true, false, {}
     });
     dev_sub.items.push_back({
-        "open_ps_here", "Open PowerShell Here", "terminal", "powershell.exe", "-NoExit -Command \"Set-Location '{dir}'\"", "{dir}", "file;folder;background", "", false, true, false, {}
+        "open_ps_here", "Open PowerShell Here", "terminal", "powershell.exe", "-NoExit -Command \"Set-Location '{dir}'\"", "{dir}", "file;folder;background", "", false, false, true, false, {}
     });
     cfg.items.push_back(std::move(dev_sub));
 
@@ -320,6 +322,7 @@ ContextMenuConfig ContextMenuConfig::seeded_defaults() {
         "{dir}",
         "file;folder;background",
         "",
+        false,
         false,
         true,
         false,

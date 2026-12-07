@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -43,6 +44,8 @@ struct UnifiedMenuItem {
     std::string plugin_id;
     bool is_default = false;
     bool disabled   = false;
+    bool has_lazy_submenu  = false;   // §2.1: true when native HMENU has a popup child not yet expanded
+    uintptr_t native_sub_hmenu = 0;   // HMENU handle inside active_session_ for lazy <40ms hover expansion
     RgbaIconBitmap icon_bitmap;
     std::vector<UnifiedMenuItem> children;
 };
@@ -50,6 +53,7 @@ struct UnifiedMenuItem {
 struct BuiltContextMenu {
     std::vector<UnifiedMenuItem> items;
     double extraction_time_ms = 0.0;
+    bool shell_verbs_pending  = false; // §2.1: true when first-paint menu returned immediately and COM shell verbs will stream in
 };
 
 /// @summary Abstraction over Windows Registry reading so `HKCR` static-verb extraction can be unit-tested deterministically.
@@ -77,6 +81,19 @@ public:
         const core::MenuTargetContext& ctx,
         const IRegistryReader& reg);
 
+    /// @summary Pre-warm `HKCR` static verbs (`*`, `Directory`, `Directory\Background`) in background so right-click is < 5 ms!
+    void prewarm_common_verbs_async();
+
+    /// @summary Ultra-fast first-paint menu (< 5 ms): built-in actions + pre-cached registry verbs + `contextmenu.json` + plugins.
+    BuiltContextMenu build_fast_first_paint_menu(
+        const core::MenuTargetContext& ctx,
+        const core::ContextMenuConfig& custom_cfg,
+        bool include_native_shell_extensions,
+        const std::vector<UnifiedMenuItem>& plugin_items = {});
+
+    /// @summary Lazily expand a native `IContextMenu` popup child on hover (< 40 ms §2.1).
+    bool expand_lazy_submenu(UnifiedMenuItem& parent_item);
+
     /// @summary Build complete two-layer menu (Layer A native `IContextMenu` / registry + Layer B `contextmenu.json` + plugins).
     BuiltContextMenu build_menu(
         void* owner_hwnd,
@@ -102,6 +119,14 @@ public:
 private:
     struct NativeSession;
     std::unique_ptr<NativeSession> active_session_;
+
+    struct CachedVerbSet {
+        std::vector<UnifiedMenuItem> file_verbs;
+        std::vector<UnifiedMenuItem> folder_verbs;
+        std::vector<UnifiedMenuItem> bg_verbs;
+        bool ready = false;
+    };
+    std::shared_ptr<std::pair<std::mutex, CachedVerbSet>> verb_cache_;
 };
 
 } // namespace expstrap::shell

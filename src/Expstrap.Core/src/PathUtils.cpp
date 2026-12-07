@@ -1,4 +1,5 @@
 #include "Expstrap/Core/PathUtils.hpp"
+#include "Expstrap/Core/UnicodeText.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -73,29 +74,6 @@ std::string_view trim_sv(std::string_view sv) noexcept {
         sv.remove_suffix(1);
     }
     return sv;
-}
-
-bool glob_single(std::string_view pat, std::string_view str) noexcept {
-    size_t p = 0, s = 0;
-    size_t star_p = std::string_view::npos;
-    size_t match_s = 0;
-
-    while (s < str.size()) {
-        if (p < pat.size() && (pat[p] == '?' || ascii_lower(pat[p]) == ascii_lower(str[s]))) {
-            ++p;
-            ++s;
-        } else if (p < pat.size() && pat[p] == '*') {
-            star_p = p++;
-            match_s = s;
-        } else if (star_p != std::string_view::npos) {
-            p = star_p + 1;
-            s = ++match_s;
-        } else {
-            return false;
-        }
-    }
-    while (p < pat.size() && pat[p] == '*') ++p;
-    return p == pat.size();
 }
 
 } // namespace
@@ -404,22 +382,16 @@ std::string PathUtils::extension_lower(std::string_view path) {
     if (dot == std::string::npos || dot == 0 || dot + 1 == leaf.size()) {
         return {};
     }
-    return to_lower_ascii(std::string_view(leaf).substr(dot));
+    return UnicodeText::case_fold_utf8(std::string_view(leaf).substr(dot));
 }
 
 bool PathUtils::glob_match(std::string_view pattern_list, std::string_view candidate) {
-    size_t pos = 0;
-    while (pos <= pattern_list.size()) {
-        const size_t semi = pattern_list.find_first_of(";|,", pos);
-        const std::string_view pat = trim_sv(
-            semi == std::string_view::npos ? pattern_list.substr(pos) : pattern_list.substr(pos, semi - pos));
-        if (!pat.empty() && glob_single(pat, candidate)) {
-            return true;
-        }
-        if (semi == std::string_view::npos) break;
-        pos = semi + 1;
+    std::string normalized;
+    normalized.reserve(pattern_list.size());
+    for (char ch : pattern_list) {
+        normalized.push_back((ch == '|' || ch == ',') ? ';' : ch);
     }
-    return false;
+    return UnicodeText::glob_match_utf8(normalized, candidate);
 }
 
 std::vector<std::string> PathUtils::suggest_completions(
@@ -434,12 +406,12 @@ std::vector<std::string> PathUtils::suggest_completions(
     for (char& c : norm_prefix) {
         if (c == '/') c = '\\';
     }
-    const std::string lower_prefix = to_lower_ascii(norm_prefix);
+    const std::string lower_prefix = UnicodeText::case_fold_utf8(norm_prefix);
 
     std::unordered_set<std::string> seen;
     auto try_add = [&](const std::string& item) {
         if (out.size() >= max_results) return;
-        const std::string lower_item = to_lower_ascii(item);
+        const std::string lower_item = UnicodeText::case_fold_utf8(item);
         if (lower_item.rfind(lower_prefix, 0) == 0 && seen.insert(lower_item).second) {
             out.push_back(item);
         }
@@ -452,7 +424,7 @@ std::vector<std::string> PathUtils::suggest_completions(
     if (out.size() < max_results) {
         for (const auto& h : history_entries) {
             if (out.size() >= max_results) break;
-            const std::string lower_item = to_lower_ascii(h);
+            const std::string lower_item = UnicodeText::case_fold_utf8(h);
             if (lower_item.find(lower_prefix) != std::string::npos && seen.insert(lower_item).second) {
                 out.push_back(h);
             }

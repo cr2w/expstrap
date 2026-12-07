@@ -26,8 +26,11 @@
 #include "Expstrap/Core/PreviewDetector.hpp"
 #include "Expstrap/Core/Remote/RemoteVfs.hpp"
 #include "Expstrap/Core/Rename/MultiRename.hpp"
+#include "Expstrap/Core/SearchIndex.hpp"
 #include "Expstrap/Core/SettingsCatalog.hpp"
+#include "Expstrap/Core/SidebarSchema.hpp"
 #include "Expstrap/Core/ThemeSchema.hpp"
+#include "Expstrap/Core/UnicodeText.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -265,7 +268,8 @@ void test_crash_guard_lrc_mp4_and_ipc() {
 
     for (const char* mname : {"vid_h264.mp4", "vid_hevc.mp4", "vid_av1.mp4", "vid_vp9.mp4", "vid_corrupt.mp4"}) {
         const auto mpv = PreviewInspector::inspect_path(tmp / mname);
-        CHECK_TRUE(mpv.type == PreviewType::AudioVideo || mpv.type == PreviewType::BinarySummary);
+        CHECK_TRUE(mpv.type == PreviewType::Video || mpv.type == PreviewType::BinarySummary);
+        CHECK_TRUE(mpv.audio_waveform.empty()); // §1.1: video must NEVER be treated as audio waveform!
     }
 
     // 6. Named-pipe IPC `"EXTH"` binary+JSON framing + backoff schedule (`1s/2s/5s/10s/30s`)
@@ -313,13 +317,15 @@ void test_recursive_context_menu_and_14_themes() {
     CHECK_TRUE(ContextMenuConfig::from_json_string(deep_cfg.to_json_string(2), deep_rt, &err));
     CHECK_EQ(deep_rt.items[0].items[0].items[0].items[0].id, "lvl4_leaf");
 
-    // 2. All 14 hand-crafted themes round-trip + Terminal scanlines OFF by default (§2.4 & §11)
+    // 2. All 16 hand-crafted themes round-trip + Terminal scanlines OFF by default (§2.4 & §6)
     const auto builtins = ThemeDefinition::builtin_themes();
-    CHECK_EQ(builtins.size(), size_t(14));
+    CHECK_EQ(builtins.size(), size_t(16));
 
-    bool has_ember = false, has_deep_sea = false, has_paper = false, has_terminal = false, has_xp = false, has_macos = false;
+    bool has_ember = false, has_dusk = false, has_workbench = false, has_deep_sea = false, has_paper = false, has_terminal = false, has_xp = false, has_macos = false;
     for (const auto& t : builtins) {
         if (t.id == "ember")         has_ember = true;
+        if (t.id == "dusk")          has_dusk = true;
+        if (t.id == "workbench")     has_workbench = true;
         if (t.id == "deep-sea")      has_deep_sea = true;
         if (t.id == "paper")         has_paper = true;
         if (t.id == "windows-xp")    has_xp = true;
@@ -334,7 +340,7 @@ void test_recursive_context_menu_and_14_themes() {
         CHECK_EQ(rt.id, t.id);
         CHECK_EQ(rt.colors.accent.to_hex(), t.colors.accent.to_hex());
     }
-    CHECK_TRUE(has_ember && has_deep_sea && has_paper && has_terminal && has_xp && has_macos);
+    CHECK_TRUE(has_ember && has_dusk && has_workbench && has_deep_sea && has_paper && has_terminal && has_xp && has_macos);
 
     // Verify v0.0.1 legacy theme ID migration in AppSettings Schema v1 -> v2!
     AppSettings migrated;
@@ -499,6 +505,241 @@ void test_virtualization_and_perf_and_sha256() {
     CHECK_EQ(
         Sha256::hash_string_hex("abc"),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+    // §2.2 Scroll clamping regression: overscrolling past end-of-folder must clamp strictly with zero jitter
+    const float clamped_end = FileListEngine::clamp_scroll_y(25, 99999.0f, 300.0f, 28.0f, 1);
+    CHECK_EQ(clamped_end, 400.0f); // 25 * 28 - 300 = 400
+    const float clamped_short = FileListEngine::clamp_scroll_y(3, 500.0f, 300.0f, 28.0f, 1);
+    CHECK_EQ(clamped_short, 0.0f); // content < viewport -> locked at 0
+    const float clamped_neg = FileListEngine::clamp_scroll_y(25, -120.0f, 300.0f, 28.0f, 1);
+    CHECK_EQ(clamped_neg, 0.0f);
+}
+
+void test_unicode_russian_emoji_search_and_fuzz() {
+    // 1. Russian / Ukrainian / Greek / Emoji case-folding, globbing, natural sort & backspace (§1.8 & §3.1)
+    CHECK_TRUE(UnicodeText::equals_ci(
+        "\xD0\x9F\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82_\xD0\x81\xD0\xBB\xD0\xBA\xD0\xB0", // Привет_Ёлка
+        "\xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82_\xD1\x91\xD0\xBB\xD0\xBA\xD0\xB0")); // привет_ёлка
+    CHECK_TRUE(UnicodeText::equals_ci(
+        "\xD0\x87\xD0\xB6\xD0\xB0\xD1\x87\xD0\xBE\xD0\xBA_\xD0\x84\xD0\xB2\xD1\x80\xD0\xBE\xD0\xBF\xD0\xB0", // Їжачок_Європа
+        "\xD1\x97\xD0\xB6\xD0\xB0\xD1\x87\xD0\xBE\xD0\xBA_\xD1\x94\xD0\xB2\xD1\x80\xD0\xBE\xD0\xBF\xD0\xB0")); // їжачок_європа
+    CHECK_TRUE(UnicodeText::contains_ci(
+        "\xD0\x9E\xD1\x82\xD1\x87\xD1\x91\xD1\x82_2026_\xF0\x9F\x9A\x80.pdf", // Отчёт_2026_🚀.pdf
+        "\xD0\x9E\xD0\xA2\xD0\xA7\xD0\x81\xD0\xA2")); // ОТЧЁТ
+
+    // Emoji '?' wildcard matches 1 codepoint (4 UTF-8 bytes), NOT 1 byte!
+    CHECK_TRUE(PathUtils::glob_match("clip_?.mp4", "clip_\xF0\x9F\x8E\xAC.mp4")); // clip_🎬.mp4
+    CHECK_TRUE(PathUtils::glob_match(
+        "*\xD0\xBC\xD1\x83\xD0\xB7\xD1\x8B\xD0\xBA\xD0\xB0*.flac", // *музыка*.flac
+        "01_\xD0\x9C\xD0\xA3\xD0\x97\xD0\xAB\xD0\x9A\xD0\x90_\xD0\xBD\xD0\xBE\xD1\x87\xD0\xB8.FLAC"));
+
+    // Multi-byte UTF-8 backspace pops full emoji / Cyrillic letter without corrupting UTF-8
+    std::string typed = "\xD0\xBF\xD1\x80\xD0\xB8\xF0\x9F\x94\xA5"; // при🔥
+    UnicodeText::pop_last_codepoint(typed);
+    CHECK_EQ(typed, "\xD0\xBF\xD1\x80\xD0\xB8");
+    UnicodeText::pop_last_codepoint(typed);
+    CHECK_EQ(typed, "\xD0\xBF\xD1\x80");
+
+    // Malformed / broken UTF-8 sequences must never crash or infinite-loop
+    const std::string broken("\xFF\xFE\xC3\x28\xE2\x28\xA1\xF0\x28\x8C\xBC_tail.txt", 19);
+    CHECK_TRUE(!UnicodeText::fold_case(broken).empty());
+    CHECK_TRUE(UnicodeText::fuzzy_score_utf8("tail", broken) > 0);
+
+    // 2. LocalSearchIndex: Russian, CJK, RTL, emoji, long >260-char paths, sub-50ms query & binary persistence (§3.1)
+    std::error_code ec;
+    const auto idx_tmp = std::filesystem::temp_directory_path() / "expstrap_v003_search_fuzz";
+    std::filesystem::remove_all(idx_tmp, ec);
+    const auto sub_ru  = idx_tmp / PathUtils::from_utf8("\xD0\x94\xD0\xBE\xD0\xBA\xD1\x83\xD0\xBC\xD0\xB5\xD0\xBD\xD1\x82\xD1\x8B"); // Документы
+    const auto sub_cjk = idx_tmp / PathUtils::from_utf8("\xE8\xB3\x87\xE6\x96\x99_\xD8\xA8\xD9\x8A\xD8\xA7\xD9\x86\xD8\xA7\xD8\xAA"); // 資料_بيانات
+    std::filesystem::create_directories(sub_ru, ec);
+    std::filesystem::create_directories(sub_cjk, ec);
+
+    const auto write_dummy = [](const std::filesystem::path& p, std::string_view body) {
+        std::error_code lec;
+        std::filesystem::create_directories(p.parent_path(), lec);
+        std::ofstream ofs(p, std::ios::binary);
+        ofs.write(body.data(), static_cast<std::streamsize>(body.size()));
+    };
+
+    write_dummy(sub_ru / PathUtils::from_utf8("\xD0\x9F\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82_\xD0\x9C\xD0\xB8\xD1\x80_\xF0\x9F\x8C\x8D.txt"), "hello");
+    write_dummy(sub_ru / PathUtils::from_utf8("\xD0\xA1\xD0\xBC\xD0\xB5\xD1\x82\xD0\xB0_\xD0\x81\xD0\xBB\xD0\xBA\xD0\xB0_2026.xlsx"), "12345678");
+    write_dummy(sub_cjk / PathUtils::from_utf8("\xE6\x9D\xB1\xE4\xBA\xAC_report_\xF0\x9F\x8E\xAF.md"), "# report");
+
+    // Deep >260-char path stress test (§1.8)
+    std::filesystem::path deep_dir = idx_tmp;
+    for (int d = 0; d < 8; ++d) {
+        deep_dir /= ("segment_long_folder_name_00" + std::to_string(d) + "_padding_xyz");
+    }
+    write_dummy(deep_dir / "deep_target_260plus.log", "deep payload");
+
+    LocalSearchIndex index;
+    const size_t indexed = index.index_directory(idx_tmp, true);
+    CHECK_TRUE(indexed >= 4);
+    CHECK_TRUE(index.covers_scope(PathUtils::to_utf8(sub_ru)));
+
+    // Query Russian lowercase against Mixed-Case Cyrillic + Emoji filename
+    double q_ms = 0.0;
+    const auto q_ru = SearchQuery::parse("\xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82 \xD0\xBC\xD0\xB8\xD1\x80"); // привет мир
+    const auto hits_ru = index.query(PathUtils::to_utf8(idx_tmp), true, q_ru, 100, &q_ms);
+    CHECK_EQ(hits_ru.size(), size_t(1));
+    CHECK_TRUE(q_ms < 50.0);
+
+    // Query Russian Ёлка in uppercase
+    const auto q_yo = SearchQuery::parse("\xD0\x81\xD0\x9B\xD0\x9A\xD0\x90"); // ЁЛКА
+    const auto hits_yo = index.query(PathUtils::to_utf8(idx_tmp), true, q_yo, 100);
+    CHECK_EQ(hits_yo.size(), size_t(1));
+
+    // Query emoji directly!
+    const auto q_em = SearchQuery::parse("\xF0\x9F\x8E\xAF"); // 🎯
+    const auto hits_em = index.query(PathUtils::to_utf8(idx_tmp), true, q_em, 100);
+    CHECK_EQ(hits_em.size(), size_t(1));
+
+    // Query >260-char deep file
+    const auto hits_deep = index.query(PathUtils::to_utf8(idx_tmp), true, SearchQuery::parse("deep_target_260plus"), 100);
+    CHECK_EQ(hits_deep.size(), size_t(1));
+
+    // Persist & reload EXIDX003 index snapshot + corrupt header rejection
+    const auto idx_bin = idx_tmp / "search.idx";
+    CHECK_TRUE(index.save_to_file(idx_bin));
+    LocalSearchIndex reloaded;
+    CHECK_TRUE(reloaded.load_from_file(idx_bin));
+    CHECK_EQ(reloaded.query(PathUtils::to_utf8(idx_tmp), true, q_ru, 100).size(), size_t(1));
+
+    // Duplicate finder & multi-hash (CRC32 + MD5 + SHA-256) + FolderSizeCache (§3.9, §4.7, §4.8)
+    write_dummy(sub_ru / "dup_a.bin", "identical_payload_bytes_0123456789");
+    write_dummy(sub_cjk / "dup_b.bin", "identical_payload_bytes_0123456789");
+    const auto dups = DuplicateAndHashTools::find_duplicates(idx_tmp, true);
+    CHECK_EQ(dups.size(), size_t(1));
+    CHECK_EQ(dups[0].paths.size(), size_t(2));
+
+    ChecksumSet cset;
+    CHECK_TRUE(DuplicateAndHashTools::compute_all_hashes(sub_ru / "dup_a.bin", cset));
+    CHECK_EQ(cset.crc32_hex.size(), size_t(8));
+    CHECK_EQ(cset.md5_hex.size(), size_t(32));
+    CHECK_EQ(cset.sha256_hex, dups[0].sha256_hex);
+
+    const auto fsnap = FolderSizeCache::compute_recursive(sub_ru);
+    CHECK_TRUE(fsnap.file_count >= 3);
+    CHECK_TRUE(fsnap.logical_bytes > 0);
+    CHECK_TRUE(fsnap.size_on_disk_bytes >= fsnap.logical_bytes);
+
+    std::filesystem::remove_all(idx_tmp, ec);
+}
+
+void test_settings_matrix_adaptive_theme_and_security() {
+    // 1. §1.5 Full Settings Matrix Test: EVERY non-action SettingDescriptor in SettingsCatalog must:
+    //    (a) mutate AppSettings when cycled/toggled,
+    //    (b) round-trip losslessly through AppSettings::to_json_string() -> from_json_string(),
+    //    (c) restore exact factory default via reset_single_to_default()!
+    const AppSettings defaults{};
+    for (const auto& desc : SettingsCatalog::all_descriptors()) {
+        if (desc.kind == SettingControlKind::Action) continue;
+        if (desc.kind == SettingControlKind::Choice && desc.choices.size() <= 1) continue;
+
+        AppSettings mutated = defaults;
+        const std::string before = SettingsCatalog::format_value(mutated, desc.id);
+        SettingsCatalog::cycle_or_toggle(mutated, desc.id);
+        const std::string after = SettingsCatalog::format_value(mutated, desc.id);
+        CHECK_TRUE(after != before);
+
+        // JSON persistence round-trip for this exact setting!
+        AppSettings reloaded;
+        CHECK_TRUE(AppSettings::from_json_string(mutated.to_json_string(2), reloaded));
+        CHECK_EQ(SettingsCatalog::format_value(reloaded, desc.id), after);
+
+        // Reset to factory default
+        SettingsCatalog::reset_single_to_default(reloaded, desc.id);
+        CHECK_EQ(SettingsCatalog::format_value(reloaded, desc.id), before);
+    }
+
+    // 2. §3.3 OKLCH Adaptive Theme generator across dark, light, and high-contrast presets
+    const RgbaColor seed_orange{217, 119, 6, 255};
+    const auto ad_dark  = ThemeDefinition::generate_adaptive_theme(seed_orange, "dark");
+    const auto ad_light = ThemeDefinition::generate_adaptive_theme(seed_orange, "light");
+    const auto ad_hc    = ThemeDefinition::generate_adaptive_theme(seed_orange, "high-contrast");
+    CHECK_TRUE(ad_dark.is_dark);
+    CHECK_TRUE(!ad_light.is_dark);
+    CHECK_TRUE(ad_hc.is_dark);
+    CHECK_TRUE(ad_light.colors.background.r > 200);
+    CHECK_TRUE(ad_dark.colors.background.r < 60);
+
+    // 3. §1.1 Audio vs Video strict separation + Font specimen detection
+    std::error_code ec;
+    const auto media_tmp = std::filesystem::temp_directory_path() / "expstrap_v003_media_sep";
+    std::filesystem::remove_all(media_tmp, ec);
+    std::filesystem::create_directories(media_tmp, ec);
+
+    // Minimal valid WAV header (44 bytes + 64 PCM samples) -> MUST be PreviewType::Audio with waveform
+    {
+        std::ofstream wofs(media_tmp / "tone.wav", std::ios::binary);
+        const uint8_t wav_hdr[44] = {
+            'R','I','F','F', 100,0,0,0, 'W','A','V','E',
+            'f','m','t',' ', 16,0,0,0, 1,0, 1,0, 0x44,0xAC,0,0, 0x88,0x58,1,0, 2,0, 16,0,
+            'd','a','t','a', 64,0,0,0
+        };
+        wofs.write(reinterpret_cast<const char*>(wav_hdr), 44);
+        for (int i = 0; i < 32; ++i) {
+            const int16_t s = static_cast<int16_t>((i % 2 == 0) ? 12000 : -12000);
+            wofs.write(reinterpret_cast<const char*>(&s), 2);
+        }
+    }
+    const auto wav_pv = PreviewInspector::inspect_path(media_tmp / "tone.wav");
+    CHECK_TRUE(wav_pv.type == PreviewType::Audio);
+    CHECK_TRUE(!wav_pv.audio_waveform.empty());
+
+    // Minimal Matroska/WebM EBML header -> MUST be PreviewType::Video with ZERO audio_waveform!
+    {
+        std::ofstream mkv(media_tmp / "clip.mkv", std::ios::binary);
+        const uint8_t ebml[32] = {0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81, 0x01, 'm','a','t','r','o','s','k','a'};
+        mkv.write(reinterpret_cast<const char*>(ebml), sizeof(ebml));
+    }
+    const auto mkv_pv = PreviewInspector::inspect_path(media_tmp / "clip.mkv");
+    CHECK_TRUE(mkv_pv.type == PreviewType::Video);
+    CHECK_TRUE(mkv_pv.audio_waveform.empty());
+
+    // TrueType font header -> PreviewType::Font
+    {
+        std::ofstream ttf(media_tmp / "specimen.ttf", std::ios::binary);
+        const uint8_t sfnt[16] = {0x00, 0x01, 0x00, 0x00, 0, 1, 0, 16, 0, 0, 0, 0, 'O','S','/','2'};
+        ttf.write(reinterpret_cast<const char*>(sfnt), sizeof(sfnt));
+    }
+    CHECK_TRUE(PreviewInspector::inspect_path(media_tmp / "specimen.ttf").type == PreviewType::Font);
+    std::filesystem::remove_all(media_tmp, ec);
+
+    // 4. §5 Security: contextmenu.json arbitrary commands default to trusted=false; builtin:* is trusted=true
+    ContextMenuConfig sec_cfg;
+    CHECK_TRUE(ContextMenuConfig::from_json_string(
+        R"({"schemaVersion":2,"items":[{"id":"untrusted_cmd","label":"Run Script","command":"powershell.exe","args":"-File test.ps1"},{"id":"safe_hash","label":"Hash","command":"builtin:copy_sha256"}]})",
+        sec_cfg));
+    MenuTargetContext mctx;
+    mctx.kind = MenuSelectionKind::SingleFile;
+    mctx.selected_paths = {"C:\\Temp\\doc.txt"};
+    const auto inv_untrusted = ContextMenuConfig::prepare_invocation(sec_cfg.items[0], mctx);
+    const auto inv_builtin   = ContextMenuConfig::prepare_invocation(sec_cfg.items[1], mctx);
+    CHECK_TRUE(!inv_untrusted.trusted);
+    CHECK_TRUE(inv_builtin.trusted && inv_builtin.is_builtin_action);
+
+    // 5. §3.2 Log path redaction (`C:\Users\<name>\` and `/home/<name>/` scrubbed)
+    const std::string scrubbed = RotatingLogger::redact_paths(
+        "Failed copying C:\\Users\\AliceSecret\\Documents\\tax.pdf to /home/bob_private/backup/tax.pdf");
+    CHECK_TRUE(scrubbed.find("AliceSecret") == std::string::npos);
+    CHECK_TRUE(scrubbed.find("bob_private") == std::string::npos);
+    CHECK_TRUE(scrubbed.find("<user>") != std::string::npos);
+
+    // 6. §3.7 SidebarConfig + TagDatabase + SessionRegistry JSON round-trips
+    SidebarConfig sb = SidebarConfig::seeded_defaults();
+    sb.pin_folder("D:\\Work\\\xD0\x9F\xD1\x80\xD0\xBE\xD0\xB5\xD0\xBA\xD1\x82\xD1\x8B", "\xD0\x9F\xD1\x80\xD0\xBE\xD0\xB5\xD0\xBA\xD1\x82\xD1\x8B");
+    SidebarConfig sb_rt;
+    CHECK_TRUE(SidebarConfig::from_json_string(sb.to_json_string(2), sb_rt));
+    CHECK_TRUE(sb_rt.is_pinned("d:/work/\xD0\xBF\xD1\x80\xD0\xBE\xD0\xB5\xD0\xBA\xD1\x82\xD1\x8B"));
+
+    TagDatabase tdb;
+    tdb.set_tag("C:\\Repo\\main.cpp", "Urgent", "#EF4444");
+    TagDatabase tdb_rt;
+    CHECK_TRUE(tdb_rt.from_json_string(tdb.to_json_string(2)));
+    FileTagEntry got_tag;
+    CHECK_TRUE(tdb_rt.try_get_tag("c:/repo/main.cpp", got_tag));
+    CHECK_EQ(got_tag.label, "Urgent");
 }
 
 } // namespace
@@ -510,6 +751,8 @@ int main() {
     test_settings_catalog_keybindings_and_templates();
     test_multi_rename_archive_remote_and_integration();
     test_virtualization_and_perf_and_sha256();
+    test_unicode_russian_emoji_search_and_fuzz();
+    test_settings_matrix_adaptive_theme_and_security();
 
     std::cout << "Expstrap.Core.Tests: " << g_passed << " assertions passed, "
               << g_failures << " failed.\n";

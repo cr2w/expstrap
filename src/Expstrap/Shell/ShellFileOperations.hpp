@@ -5,6 +5,7 @@
 
 #include "Expstrap/Core/FileOperations.hpp"
 
+#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -15,6 +16,8 @@ class Win32ShellFileOperation final : public core::IFileOperationBackend {
 public:
     explicit Win32ShellFileOperation(void* owner_hwnd = nullptr) noexcept : owner_hwnd_(owner_hwnd) {}
     void set_owner_hwnd(void* hwnd) noexcept { owner_hwnd_ = hwnd; }
+    void set_use_windows_dialogs(bool use_win_ui) noexcept { use_windows_dialogs_ = use_win_ui; }
+    void set_ops_logger(core::RotatingLogger* logger) noexcept { ops_logger_ = logger; }
 
     core::FileOpResult copy_items(
         const std::vector<std::string>& sources,
@@ -52,14 +55,39 @@ public:
     /// @summary Copy UTF-8 text to the Windows clipboard (`CF_UNICODETEXT`).
     static bool clipboard_set_text(void* owner_hwnd, std::string_view text);
 
-    /// @summary Start native OLE drag-and-drop (`SHCreateShellItemArray` -> `IDataObject` -> `SHDoDragDrop`) for external & internal targets.
+    /// @summary Start native OLE drag-and-drop (`SHCreateShellItemArray` -> `IDataObject` + `CF_HDROP` -> `SHDoDragDrop`) for external & internal targets.
     static bool begin_shell_drag_drop(const std::vector<std::string>& paths);
+
+    /// @summary Format a human-readable Windows/HRESULT error explanation for expstrap's error dialog (§3.2).
+    static std::string describe_hresult_human(long hr);
+
+    /// @summary Register/revoke a full OLE `IDropTarget` on `hwnd` supporting both standard `CF_HDROP`
+    ///          AND virtual archive streams (`CFSTR_FILEDESCRIPTORW` / `CFSTR_FILEDESCRIPTORA` + `CFSTR_FILECONTENTS`
+    ///          used by 7-Zip, WinRAR, and Outlook) (§1.9).
+    struct DropHoverEvent {
+        int client_x = 0;
+        int client_y = 0;
+        bool is_virtual_stream = false;
+        size_t item_count      = 0;
+    };
+    using DropHoverCallback  = std::function<std::string(const DropHoverEvent& ev)>; // returns target folder path (or empty if invalid)
+    using DropLeaveCallback  = std::function<void()>;
+    using DropFilesCallback  = std::function<void(const std::vector<std::string>& paths, std::string_view dest_folder, bool force_copy)>;
+
+    static void* register_ole_drop_target(
+        void* hwnd,
+        DropHoverCallback on_hover,
+        DropLeaveCallback on_leave,
+        DropFilesCallback on_drop);
+    static void revoke_ole_drop_target(void* hwnd, void* drop_target_token);
 
     /// @summary Compute file SHA-256 using Windows `BCrypt` CNG API (falling back to `core::Sha256`).
     static bool compute_file_sha256(std::string_view path, std::string& out_hex, std::string* error_out = nullptr);
 
 private:
     void* owner_hwnd_ = nullptr;
+    bool use_windows_dialogs_ = false;
+    core::RotatingLogger* ops_logger_ = nullptr;
     core::StdFsFileOperationBackend fallback_;
 };
 

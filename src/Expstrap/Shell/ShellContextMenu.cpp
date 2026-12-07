@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <thread>
 #include <unordered_set>
 
 #if defined(_WIN32)
@@ -84,12 +85,11 @@ void harvest_hmenu(
     IContextMenu2* cm2,
     IContextMenu3* cm3,
     std::vector<UnifiedMenuItem>& dest,
-    int depth = 0) {
+    int depth = 0,
+    bool lazy_submenus = true) {
     if (!hMenu || depth > 5) return;
 
-    // §2.6 CRITICAL FIX: Send WM_INITMENUPOPUP to IContextMenu3 / IContextMenu2 BEFORE iterating!
-    // Dynamic shell extensions (7-Zip, Git for Windows, TortoiseSVN) lazily populate their HMENU
-    // children inside HandleMenuMsg2(WM_INITMENUPOPUP, hSubMenu, pos)!
+    // §2.1 & §2.6: Send WM_INITMENUPOPUP to IContextMenu3 / IContextMenu2 when expanding a submenu!
     if (depth > 0) {
         if (cm3) {
             LRESULT lr = 0;
@@ -143,7 +143,13 @@ void harvest_hmenu(
         }
 
         if (mii.hSubMenu) {
-            harvest_hmenu(mii.hSubMenu, id_first, cm2, cm3, item.children, depth + 1);
+            if (lazy_submenus && depth == 0) {
+                // §2.1: Defer expensive dynamic 7-Zip/Git WM_INITMENUPOPUP submenu expansion until hover (<40 ms)!
+                item.has_lazy_submenu = true;
+                item.native_sub_hmenu = reinterpret_cast<uintptr_t>(mii.hSubMenu);
+            } else {
+                harvest_hmenu(mii.hSubMenu, id_first, cm2, cm3, item.children, depth + 1, false);
+            }
         }
         dest.push_back(std::move(item));
     }
@@ -224,8 +230,97 @@ struct ShellContextMenuExtractor::NativeSession {
 #endif
 };
 
-ShellContextMenuExtractor::ShellContextMenuExtractor() = default;
+ShellContextMenuExtractor::ShellContextMenuExtractor()
+    : verb_cache_(std::make_shared<std::pair<std::mutex, CachedVerbSet>>()) {}
 ShellContextMenuExtractor::~ShellContextMenuExtractor() = default;
+
+void ShellContextMenuExtractor::prewarm_common_verbs_async() {
+    auto cache_ref = verb_cache_;
+    std::thread([cache_ref]() {
+        Win32RegistryReader reg;
+        core::MenuTargetContext fctx;
+        fctx.kind = core::MenuSelectionKind::SingleFile;
+        fctx.selected_all_files = true;
+        auto fv = extract_registry_verbs(fctx, reg);
+
+        core::MenuTargetContext dctx;
+        dctx.kind = core::MenuSelectionKind::SingleFolder;
+        dctx.selected_all_folders = true;
+        auto dv = extract_registry_verbs(dctx, reg);
+
+        core::MenuTargetContext bctx;
+        bctx.kind = core::MenuSelectionKind::Background;
+        auto bv = extract_registry_verbs(bctx, reg);
+
+        std::lock_guard<std::mutex> lk(cache_ref->first);
+        cache_ref->second.file_verbs   = std::move(fv);
+        cache_ref->second.folder_verbs = std::move(dv);
+        cache_ref->second.bg_verbs     = std::move(bv);
+        cache_ref->second.ready        = true;
+    }).detach();
+}
+
+bool ShellContextMenuExtractor::expand_lazy_submenu(UnifiedMenuItem& parent_item) {
+    if (!parent_item.has_lazy_submenu || parent_item.native_sub_hmenu == 0) return false;
+#if defined(_WIN32)
+    if (!active_session_ || !active_session_->cm) {
+        parent_item.has_lazy_submenu = false;
+        return false;
+    }
+    parent_item.children.clear();
+    core::crash::SafeNative::try_invoke("ShellContextMenu:LazySubMenu", [&]() {
+        harvest_hmenu(
+            reinterpret_cast<HMENU>(parent_item.native_sub_hmenu),
+            active_session_->id_first,
+            active_session_->cm2,
+            active_session_->cm3,
+            parent_item.children,
+            1,
+            false);
+    });
+    parent_item.has_lazy_submenu = false;
+    return !parent_item.children.empty();
+#else
+    parent_item.has_lazy_submenu = false;
+    return false;
+#endif
+}
+
+BuiltContextMenu ShellContextMenuExtractor::build_fast_first_paint_menu(
+    const core::MenuTargetContext& ctx,
+    const core::ContextMenuConfig& custom_cfg,
+    bool include_native_shell_extensions,
+    const std::vector<UnifiedMenuItem>& plugin_items) {
+    // §2.1: Construct instant (< 5 ms) menu using built-in Explorer verbs + pre-warmed HKCR verbs + contextmenu.json + plugins!
+    const auto t0 = std::chrono::steady_clock::now();
+    BuiltContextMenu built = build_menu(nullptr, ctx, custom_cfg, false, plugin_items);
+    if (include_native_shell_extensions && verb_cache_) {
+        std::lock_guard<std::mutex> lk(verb_cache_->first);
+        if (verb_cache_->second.ready) {
+            const std::vector<UnifiedMenuItem>* cached = &verb_cache_->second.file_verbs;
+            if (ctx.kind == core::MenuSelectionKind::Background) cached = &verb_cache_->second.bg_verbs;
+            else if (ctx.kind == core::MenuSelectionKind::SingleFolder ||
+                     (ctx.kind == core::MenuSelectionKind::MultiSelection && ctx.selected_all_folders)) {
+                cached = &verb_cache_->second.folder_verbs;
+            }
+            if (!cached->empty()) {
+                // Insert pre-cached static verbs right before custom/edit section
+                size_t ins = built.items.size();
+                if (ins > 0) --ins;
+                UnifiedMenuItem sep;
+                sep.origin = MenuEntryOrigin::Separator;
+                built.items.insert(built.items.begin() + static_cast<ptrdiff_t>(ins++), std::move(sep));
+                for (const auto& rv : *cached) {
+                    built.items.insert(built.items.begin() + static_cast<ptrdiff_t>(ins++), rv);
+                }
+            }
+        }
+        built.shell_verbs_pending = true;
+    }
+    built.extraction_time_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+    return built;
+}
 
 std::string ShellContextMenuExtractor::strip_mnemonics(std::string_view raw_label) {
     std::string out;
@@ -545,6 +640,30 @@ BuiltContextMenu ShellContextMenuExtractor::build_menu(
             mr.icon_glyph = "edit";
             mr.origin = MenuEntryOrigin::BuiltInStandard;
             built.items.push_back(std::move(mr));
+
+            // §4.10 Color Tag / Label submenu + §3.5 Per-Folder Icon Tint override
+            UnifiedMenuItem tag_sub;
+            tag_sub.id         = "std:tag_submenu";
+            tag_sub.label      = "Tag / Color Label";
+            tag_sub.icon_glyph = "tag";
+            tag_sub.origin     = MenuEntryOrigin::BuiltInStandard;
+            const struct { const char* id; const char* lbl; } kTagItems[] = {
+                {"std:tag:red",    "Red  —  Urgent"},
+                {"std:tag:orange", "Orange  —  Active"},
+                {"std:tag:yellow", "Yellow  —  Review"},
+                {"std:tag:green",  "Green  —  Done"},
+                {"std:tag:blue",   "Blue  —  Work"},
+                {"std:tag:purple", "Purple  —  Archive"},
+                {"std:tag:clear",  "Clear Tag"},
+            };
+            for (const auto& ti : kTagItems) {
+                UnifiedMenuItem tc;
+                tc.id     = ti.id;
+                tc.label  = ti.lbl;
+                tc.origin = MenuEntryOrigin::BuiltInStandard;
+                tag_sub.children.push_back(std::move(tc));
+            }
+            built.items.push_back(std::move(tag_sub));
         }
     }
 

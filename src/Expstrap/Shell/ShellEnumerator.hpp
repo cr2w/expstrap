@@ -5,6 +5,7 @@
 ///        index (`SystemIndex`) + cancellable async recursive search.
 
 #include "Expstrap/Core/FileModel.hpp"
+#include "Expstrap/Core/SearchIndex.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -59,8 +60,26 @@ public:
     /// @summary Return current user profile directory (UTF-8).
     static std::string user_profile_directory();
 
-    /// @summary Query Windows Search index (`Provider=Search.CollatorDSO.1` over `SystemIndex`) when available,
-    ///          falling back seamlessly to multi-depth cancellable background enumeration.
+    /// @summary Check whether Voidtools Everything IPC window (`EVERYTHING_TASKBAR_NOTIFICATION`) or `es.exe` is available.
+    static bool is_everything_available();
+
+    /// @summary 3-tier search engine (§3.1):
+    ///          Tier 1: Voidtools Everything IPC / `es.exe` (UTF-16 wide, instant <10 ms, full Russian/CJK/emoji)
+    ///          Tier 2: Windows Search `SystemIndex` OLE DB
+    ///          Tier 3: expstrap's own `LocalSearchIndex` (<50 ms) or live cancellable directory walk
+    static std::vector<core::FileEntry> search_three_tier(
+        std::string_view root_dir,
+        bool recursive,
+        const core::SearchQuery& query,
+        const std::atomic<bool>& cancel_token,
+        bool allow_everything,
+        bool allow_windows_index,
+        core::LocalSearchIndex* local_index,
+        size_t max_results = 2000,
+        core::SearchTier* tier_used_out = nullptr,
+        double* elapsed_ms_out = nullptr);
+
+    /// @summary Legacy wrapper forwarding to `search_three_tier`.
     static std::vector<core::FileEntry> search_directory(
         std::string_view root_dir,
         const core::SearchQuery& query,

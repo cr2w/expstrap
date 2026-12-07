@@ -37,10 +37,12 @@ struct CustomMenuItem {
     std::string match = "*";          // "file", "folder", "background", "any", or globs ("*.ps1;*.cs")
     std::string detect_path;          // Optional binary path/command to auto-hide when not installed
     bool run_as_admin = false;
+    bool trusted      = false;        // §5: arbitrary commands in contextmenu.json require explicit per-item trust (off by default; builtin:* is always safe)
     bool enabled      = true;
     bool separator_after = false;
     std::vector<CustomMenuItem> items; // Arbitrarily deep nested submenus (§2.6)
 
+    bool is_builtin_or_submenu() const noexcept;
     bool matches(const MenuTargetContext& ctx, std::function<bool(std::string_view)> binary_exists = nullptr) const;
 };
 
@@ -49,6 +51,7 @@ struct ExpandedCommand {
     std::string arguments;
     std::string working_directory;
     bool run_as_admin = false;
+    bool trusted      = false;
     bool is_builtin_action = false; // e.g., builtin:copy_sha256, builtin:copy_path, builtin:edit_menu
 };
 

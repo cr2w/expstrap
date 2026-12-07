@@ -397,7 +397,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         if (arg == "--version" || arg == "-v") {
-            std::printf("expstrap-thumbsvc 0.0.2\n");
+            std::printf("expstrap-thumbsvc 0.0.3-alpha\n");
             return 0;
         }
         if (arg == "--self-test") {

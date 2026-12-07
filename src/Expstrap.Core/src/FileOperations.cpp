@@ -986,6 +986,58 @@ void RotatingLogger::rotate_if_needed_unlocked() {
     }
 }
 
+std::string RotatingLogger::redact_paths(std::string_view text) {
+    std::string s(text);
+    // Redact C:\Users\<username>\ or C:/Users/<username>/ and /home/<username>/
+    auto redact_prefix = [&](std::string_view prefix_lower) {
+        size_t pos = 0;
+        while (pos < s.size()) {
+            // Case-insensitive find for ASCII prefix
+            size_t found = std::string::npos;
+            for (size_t i = pos; i + prefix_lower.size() <= s.size(); ++i) {
+                bool match = true;
+                for (size_t k = 0; k < prefix_lower.size(); ++k) {
+                    char c = s[i + k];
+                    if (c == '/') c = '\\';
+                    char p = prefix_lower[k];
+                    if (p == '/') p = '\\';
+                    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+                    if (c != p) { match = false; break; }
+                }
+                if (match) { found = i; break; }
+            }
+            if (found == std::string::npos) break;
+            const size_t user_start = found + prefix_lower.size();
+            size_t user_end = user_start;
+            while (user_end < s.size() && s[user_end] != '\\' && s[user_end] != '/' && s[user_end] != '"' && s[user_end] != '\n') {
+                ++user_end;
+            }
+            if (user_end > user_start) {
+                s.replace(user_start, user_end - user_start, "<user>");
+                pos = user_start + 6;
+            } else {
+                pos = user_start + 1;
+            }
+        }
+    };
+    redact_prefix(":\\users\\");
+    redact_prefix("/home/");
+    return s;
+}
+
+std::filesystem::path RotatingLogger::daily_ops_log_path(const std::filesystem::path& logs_dir) {
+    const std::time_t now = std::time(nullptr);
+    std::tm tm_utc{};
+#if defined(_WIN32)
+    gmtime_s(&tm_utc, &now);
+#else
+    gmtime_r(&now, &tm_utc);
+#endif
+    char buf[32];
+    std::strftime(buf, sizeof(buf), "ops-%Y%m%d.log", &tm_utc);
+    return logs_dir / buf;
+}
+
 void RotatingLogger::log(std::string_view level, std::string_view component, std::string_view message) {
     if (!enabled_ || log_path_.empty()) return;
     std::lock_guard<std::mutex> lock(mutex_);
@@ -1008,7 +1060,7 @@ void RotatingLogger::log(std::string_view level, std::string_view component, std
     entry["ts"]        = std::string(ts);
     entry["level"]     = std::string(level);
     entry["component"] = std::string(component);
-    entry["msg"]       = std::string(message);
+    entry["msg"]       = redact_paths(message);
 
     const std::string line = entry.dump(-1);
     crash::CrashCoordinator::instance().record_log_line(line);
@@ -1017,6 +1069,29 @@ void RotatingLogger::log(std::string_view level, std::string_view component, std
     if (ofs) {
         ofs << line << "\n";
     }
+}
+
+void RotatingLogger::log_file_op(
+    std::string_view op_name,
+    const std::vector<std::string>& sources,
+    std::string_view destination,
+    uint32_t win32_or_hr_code,
+    std::string_view detail) {
+    if (!enabled_ || log_path_.empty()) return;
+    std::string summary = std::string(op_name) + " count=" + std::to_string(sources.size());
+    if (!sources.empty()) {
+        summary += " src0=\"" + redact_paths(sources.front()) + "\"";
+    }
+    if (!destination.empty()) {
+        summary += " dst=\"" + redact_paths(destination) + "\"";
+    }
+    char code_hex[24];
+    std::snprintf(code_hex, sizeof(code_hex), "0x%08X", win32_or_hr_code);
+    summary += std::string(" code=") + code_hex;
+    if (!detail.empty()) {
+        summary += " detail=\"" + redact_paths(detail) + "\"";
+    }
+    log(win32_or_hr_code == 0 ? "INFO" : "ERROR", "FileOps", summary);
 }
 
 // ---------------------------------------------------------------------------
@@ -1062,16 +1137,24 @@ bool AppSettings::from_json_string(std::string_view text, AppSettings& out, std:
     s.font_override                   = root.get_string("fontOverride", "");
     s.font_size_override              = static_cast<int>(root.get_int64("fontSizeOverride", 0));
     s.icon_set                        = root.get_string("iconSet", "fluent");
+    if (s.icon_set == "minimal") s.icon_set = "minimal-outline";
     s.backdrop_mode                   = root.get_string("backdropMode", "solid");
     s.show_sidebar                    = root.get_bool("showSidebar", true);
+    s.show_sidebar_system             = root.get_bool("showSidebarSystem", true);
+    s.show_sidebar_network            = root.get_bool("showSidebarNetwork", true);
     s.show_status_bar                 = root.get_bool("showStatusBar", true);
     s.show_toolbar                    = root.get_bool("showToolbar", true);
+    s.custom_window_chrome            = root.get_bool("customWindowChrome", true);
+    s.rounded_window_corners          = root.get_bool("roundedWindowCorners", true);
+    s.ui_scale_percent                = static_cast<int>(root.get_int64("uiScalePercent", 100));
     s.toolbar_label_mode              = root.get_string("toolbarLabelMode", "icon-text");
     s.animations_enabled              = root.get_bool("animationsEnabled", true);
     s.animation_speed_pct             = static_cast<int>(root.get_int64("animationSpeedPct", 100));
     s.terminal_scanlines              = root.get_bool("terminalScanlines", false);
     s.terminal_blinking_cursor        = root.get_bool("terminalBlinkingCursor", false);
     s.accent_color_override           = root.get_string("accentColorOverride", "");
+    s.adaptive_seed_hex               = root.get_string("adaptiveSeedHex", "#D97706");
+    s.adaptive_preset                 = root.get_string("adaptivePreset", "dark");
 
     s.folders_first                   = root.get_bool("foldersFirst", true);
     s.show_hidden_files               = root.get_bool("showHiddenFiles", false);
@@ -1086,8 +1169,13 @@ bool AppSettings::from_json_string(std::string_view text, AppSettings& out, std:
     s.tree_auto_expand                = root.get_bool("treeAutoExpand", true);
     s.middle_click_quick_view         = root.get_bool("middleClickQuickView", true);
     s.spacebar_quick_view             = root.get_bool("spacebarQuickView", true);
+    s.spacebar_action                 = root.get_string("spacebarAction", "toggle-info");
+    s.default_open_filter             = root.get_string("defaultOpenFilter", "all");
+    s.remember_last_filter            = root.get_bool("rememberLastFilter", true);
+    s.type_to_search                  = root.get_bool("typeToSearch", true);
 
     s.default_conflict_policy         = root.get_string("defaultConflictPolicy", "keep-both");
+    s.use_windows_file_dialogs        = root.get_bool("useWindowsFileDialogs", false);
     s.copy_on_drag_same_drive         = root.get_bool("copyOnDragSameDrive", false);
     s.undo_history_limit              = static_cast<int>(root.get_int64("undoHistoryLimit", 50));
     s.verify_copy_checksum            = root.get_bool("verifyCopyChecksum", false);
@@ -1097,6 +1185,7 @@ bool AppSettings::from_json_string(std::string_view text, AppSettings& out, std:
     s.run_shell_extensions_out_of_proc = root.get_bool("runShellExtensionsOutOfProc", true);
     s.submenu_open_mode               = root.get_string("submenuOpenMode", "hover-and-click");
     s.submenu_hover_delay_ms          = static_cast<int>(root.get_int64("submenuHoverDelayMs", 150));
+    s.context_menu_max_width_px       = static_cast<int>(root.get_int64("contextMenuMaxWidthPx", 480));
     s.show_shell_menu_icons           = root.get_bool("showShellMenuIcons", true);
 
     s.show_preview_pane               = root.get_bool("showPreviewPane", true);
@@ -1110,6 +1199,7 @@ bool AppSettings::from_json_string(std::string_view text, AppSettings& out, std:
     s.preview_archives                = root.get_bool("previewArchives", true);
     s.out_of_proc_preview_service     = root.get_bool("outOfProcPreviewService", true);
 
+    s.use_everything_search           = root.get_bool("useEverythingSearch", true);
     s.use_windows_search_index        = root.get_bool("useWindowsSearchIndex", true);
     s.default_search_scope            = root.get_string("defaultSearchScope", "subfolders");
     s.default_search_filter           = root.get_string("defaultSearchFilter", "");
@@ -1118,6 +1208,8 @@ bool AppSettings::from_json_string(std::string_view text, AppSettings& out, std:
     s.thumbnail_cache_size_mb         = static_cast<int>(root.get_int64("thumbnailCacheSizeMb", 256));
     s.thumbnail_pregeneration         = root.get_bool("thumbnailPregeneration", true);
     s.folder_composite_thumbnails     = root.get_bool("folderCompositeThumbnails", true);
+    s.lazy_folder_sizes               = root.get_bool("lazyFolderSizes", true);
+    s.show_home_drive_sizes           = root.get_bool("showHomeDriveSizes", true);
     s.cache_location_mode             = root.get_string("cacheLocationMode", "portable");
     s.startup_prewarm                 = root.get_bool("startupPrewarm", true);
 
@@ -1158,6 +1250,21 @@ bool AppSettings::from_json_string(std::string_view text, AppSettings& out, std:
             if (sv.is_object()) s.sftp_profiles.push_back(remote::SftpProfile::from_json(sv));
         }
     }
+    if (root.contains("approvedPluginHashes") && root.get("approvedPluginHashes").is_object()) {
+        for (const auto& [k, v] : root.get("approvedPluginHashes").as_object()) {
+            if (v.is_string()) s.approved_plugin_hashes[k] = v.as_string();
+        }
+    }
+    if (root.contains("perFolderFilters") && root.get("perFolderFilters").is_object()) {
+        for (const auto& [k, v] : root.get("perFolderFilters").as_object()) {
+            if (v.is_string()) s.per_folder_filters[k] = v.as_string();
+        }
+    }
+    if (root.contains("folderIconOverrides") && root.get("folderIconOverrides").is_object()) {
+        for (const auto& [k, v] : root.get("folderIconOverrides").as_object()) {
+            if (v.is_string()) s.folder_icon_overrides[k] = v.as_string();
+        }
+    }
     out = std::move(s);
     return true;
 }
@@ -1187,14 +1294,21 @@ std::string AppSettings::to_json_string(int indent) const {
     root["iconSet"]                    = icon_set;
     root["backdropMode"]               = backdrop_mode;
     root["showSidebar"]                = show_sidebar;
+    root["showSidebarSystem"]          = show_sidebar_system;
+    root["showSidebarNetwork"]         = show_sidebar_network;
     root["showStatusBar"]              = show_status_bar;
     root["showToolbar"]                = show_toolbar;
+    root["customWindowChrome"]         = custom_window_chrome;
+    root["roundedWindowCorners"]       = rounded_window_corners;
+    root["uiScalePercent"]             = static_cast<int64_t>(ui_scale_percent);
     root["toolbarLabelMode"]           = toolbar_label_mode;
     root["animationsEnabled"]          = animations_enabled;
     root["animationSpeedPct"]          = static_cast<int64_t>(animation_speed_pct);
     root["terminalScanlines"]          = terminal_scanlines;
     root["terminalBlinkingCursor"]     = terminal_blinking_cursor;
     root["accentColorOverride"]        = accent_color_override;
+    root["adaptiveSeedHex"]            = adaptive_seed_hex;
+    root["adaptivePreset"]             = adaptive_preset;
 
     root["foldersFirst"]               = folders_first;
     root["showHiddenFiles"]            = show_hidden_files;
@@ -1209,8 +1323,13 @@ std::string AppSettings::to_json_string(int indent) const {
     root["treeAutoExpand"]             = tree_auto_expand;
     root["middleClickQuickView"]       = middle_click_quick_view;
     root["spacebarQuickView"]          = spacebar_quick_view;
+    root["spacebarAction"]             = spacebar_action;
+    root["defaultOpenFilter"]          = default_open_filter;
+    root["rememberLastFilter"]         = remember_last_filter;
+    root["typeToSearch"]               = type_to_search;
 
     root["defaultConflictPolicy"]      = default_conflict_policy;
+    root["useWindowsFileDialogs"]      = use_windows_file_dialogs;
     root["copyOnDragSameDrive"]        = copy_on_drag_same_drive;
     root["undoHistoryLimit"]           = static_cast<int64_t>(undo_history_limit);
     root["verifyCopyChecksum"]         = verify_copy_checksum;
@@ -1220,6 +1339,7 @@ std::string AppSettings::to_json_string(int indent) const {
     root["runShellExtensionsOutOfProc"]= run_shell_extensions_out_of_proc;
     root["submenuOpenMode"]            = submenu_open_mode;
     root["submenuHoverDelayMs"]        = static_cast<int64_t>(submenu_hover_delay_ms);
+    root["contextMenuMaxWidthPx"]      = static_cast<int64_t>(context_menu_max_width_px);
     root["showShellMenuIcons"]         = show_shell_menu_icons;
 
     root["showPreviewPane"]            = show_preview_pane;
@@ -1233,6 +1353,7 @@ std::string AppSettings::to_json_string(int indent) const {
     root["previewArchives"]            = preview_archives;
     root["outOfProcPreviewService"]    = out_of_proc_preview_service;
 
+    root["useEverythingSearch"]        = use_everything_search;
     root["useWindowsSearchIndex"]      = use_windows_search_index;
     root["defaultSearchScope"]         = default_search_scope;
     root["defaultSearchFilter"]        = default_search_filter;
@@ -1241,6 +1362,8 @@ std::string AppSettings::to_json_string(int indent) const {
     root["thumbnailCacheSizeMb"]       = static_cast<int64_t>(thumbnail_cache_size_mb);
     root["thumbnailPregeneration"]     = thumbnail_pregeneration;
     root["folderCompositeThumbnails"]  = folder_composite_thumbnails;
+    root["lazyFolderSizes"]            = lazy_folder_sizes;
+    root["showHomeDriveSizes"]         = show_home_drive_sizes;
     root["cacheLocationMode"]          = cache_location_mode;
     root["startupPrewarm"]             = startup_prewarm;
 
@@ -1278,6 +1401,18 @@ std::string AppSettings::to_json_string(int indent) const {
     JsonValue::Array sftps;
     for (const auto& sp : sftp_profiles) sftps.push_back(sp.to_json());
     root["sftpProfiles"] = std::move(sftps);
+
+    JsonValue aph = JsonValue::Object{};
+    for (const auto& [k, v] : approved_plugin_hashes) aph[k] = v;
+    root["approvedPluginHashes"] = std::move(aph);
+
+    JsonValue pff = JsonValue::Object{};
+    for (const auto& [k, v] : per_folder_filters) pff[k] = v;
+    root["perFolderFilters"] = std::move(pff);
+
+    JsonValue fio = JsonValue::Object{};
+    for (const auto& [k, v] : folder_icon_overrides) fio[k] = v;
+    root["folderIconOverrides"] = std::move(fio);
 
     return root.dump(indent);
 }

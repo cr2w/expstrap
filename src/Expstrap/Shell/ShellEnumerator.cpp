@@ -177,6 +177,7 @@ std::vector<core::FileEntry> ShellEnumerator::enumerate_directory(
         entry.is_readonly = (ffd.dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0;
         entry.win32_attributes = ffd.dwFileAttributes;
         entry.size_bytes = (static_cast<uint64_t>(ffd.nFileSizeHigh) << 32) | ffd.nFileSizeLow;
+        entry.size_on_disk_bytes = entry.is_directory ? 0 : (((entry.size_bytes + 4095ull) / 4096ull) * 4096ull);
         entry.modified_unix_sec = filetime_to_unix_sec(ffd.ftLastWriteTime);
         entry.created_unix_sec  = filetime_to_unix_sec(ffd.ftCreationTime);
         entry.extension  = entry.is_directory ? std::string{} : core::PathUtils::extension_lower(entry.name);
@@ -187,17 +188,23 @@ std::vector<core::FileEntry> ShellEnumerator::enumerate_directory(
     FindClose(hFind);
 #else
     std::error_code ec;
-    for (const auto& dir_ent : std::filesystem::directory_iterator(std::filesystem::path(directory_path), ec)) {
-        const std::string fname = dir_ent.path().filename().string();
+    for (const auto& dir_ent : std::filesystem::directory_iterator(
+             core::PathUtils::from_utf8(directory_path),
+             std::filesystem::directory_options::skip_permission_denied, ec)) {
+        const auto st = dir_ent.symlink_status(ec);
+        if (ec) { ec.clear(); continue; }
+        const std::string fname = core::PathUtils::to_utf8(dir_ent.path().filename());
         const bool hidden = !fname.empty() && fname.front() == '.';
         if (!include_hidden && hidden) continue;
 
         core::FileEntry entry;
         entry.name = fname;
-        entry.full_path = dir_ent.path().string();
-        entry.is_directory = dir_ent.is_directory(ec);
+        entry.full_path = core::PathUtils::to_utf8(dir_ent.path());
+        entry.is_directory = std::filesystem::is_directory(st);
         entry.is_hidden = hidden;
-        entry.size_bytes = entry.is_directory ? 0 : dir_ent.file_size(ec);
+        entry.size_bytes = (entry.is_directory || std::filesystem::is_symlink(st)) ? 0 : dir_ent.file_size(ec);
+        if (ec) { entry.size_bytes = 0; ec.clear(); }
+        entry.size_on_disk_bytes = entry.is_directory ? 0 : (((entry.size_bytes + 4095ull) / 4096ull) * 4096ull);
         entry.extension = entry.is_directory ? std::string{} : core::PathUtils::extension_lower(fname);
         entry.type_label = core::FileEntry::classify_type(entry.extension, entry.is_directory);
         results.push_back(std::move(entry));
@@ -372,6 +379,360 @@ std::vector<QuickLink> ShellEnumerator::list_quick_links() {
     links.push_back({"Network",     "network", "shell:NetworkPlacesFolder", false});
     links.push_back({"Recycle Bin", "trash",   "shell:RecycleBinFolder",    false});
     return links;
+}
+
+bool ShellEnumerator::is_everything_available() {
+#if defined(_WIN32)
+    if (FindWindowW(L"EVERYTHING_TASKBAR_NOTIFICATION", nullptr) != nullptr) return true;
+    if (FindWindowW(L"EVERYTHING_TASKBAR_NOTIFICATION_(1.5a)", nullptr) != nullptr) return true;
+    wchar_t found[MAX_PATH + 1]{};
+    if (SearchPathW(nullptr, L"es.exe", nullptr, MAX_PATH, found, nullptr) > 0) return true;
+#endif
+    return false;
+}
+
+#if defined(_WIN32)
+namespace {
+
+// Voidtools Everything WM_COPYDATA wide IPC structures (Everything SDK v1.4/v1.5 public protocol)
+#pragma pack(push, 1)
+struct EverythingIpcQueryW {
+    HWND reply_hwnd;
+    ULONG_PTR reply_copydata_message;
+    DWORD search_flags; // 0 = case-insensitive Unicode!
+    DWORD offset;
+    DWORD max_results;
+    wchar_t search_string[1];
+};
+
+struct EverythingIpcItemW {
+    DWORD flags; // bit0 = folder, bit1 = drive
+    DWORD filename_offset;
+    DWORD path_offset;
+};
+
+struct EverythingIpcListW {
+    DWORD totfolders;
+    DWORD totfiles;
+    DWORD totitems;
+    DWORD numfolders;
+    DWORD numfiles;
+    DWORD numitems;
+    DWORD offset;
+    EverythingIpcItemW items[1];
+};
+#pragma pack(pop)
+
+constexpr ULONG_PTR kEverythingIpcCopyDataQueryW = 2;
+
+bool try_query_everything_ipc_or_es(
+    std::string_view root_dir,
+    bool recursive,
+    const core::SearchQuery& query,
+    const std::atomic<bool>& cancel_token,
+    size_t max_results,
+    std::vector<core::FileEntry>& out_matches) {
+    HWND ev_hwnd = FindWindowW(L"EVERYTHING_TASKBAR_NOTIFICATION", nullptr);
+    if (!ev_hwnd) ev_hwnd = FindWindowW(L"EVERYTHING_TASKBAR_NOTIFICATION_(1.5a)", nullptr);
+
+    // Build Everything UTF-8 search string scoped to `root_dir` (handles spaces, Cyrillic, emoji!)
+    std::string ev_q;
+    if (!root_dir.empty()) {
+        std::string norm_root = core::PathUtils::normalize_windows_path(root_dir);
+        if (!norm_root.empty() && norm_root.back() != '\\') norm_root.push_back('\\');
+        if (!recursive) {
+            std::string trimmed = norm_root;
+            if (trimmed.size() > 3 && trimmed.back() == '\\') trimmed.pop_back();
+            ev_q += "parent:\"" + trimmed + "\" ";
+        } else {
+            ev_q += "\"" + norm_root + "\" ";
+        }
+    }
+    if (!query.name_glob.empty()) {
+        ev_q += query.name_glob + " ";
+    }
+    for (const auto& t : query.text_terms) {
+        ev_q += "\"" + t + "\" ";
+    }
+    if (query.text_terms.empty() && !query.text_substring.empty()) {
+        ev_q += "\"" + query.text_substring + "\" ";
+    }
+
+    // 1. Direct Everything WM_COPYDATA wide IPC (`EVERYTHING_IPC_COPYDATAQUERYW`)
+    if (ev_hwnd) {
+        struct ReplyCtx {
+            std::vector<std::wstring>* raw_paths = nullptr;
+            bool received = false;
+        } ctx;
+        std::vector<std::wstring> raw_wpaths;
+        ctx.raw_paths = &raw_wpaths;
+
+        static const wchar_t* kReplyClass = L"ExpstrapEvIpcSink";
+        static bool s_registered = false;
+        if (!s_registered) {
+            WNDCLASSEXW wc{};
+            wc.cbSize = sizeof(wc);
+            wc.lpfnWndProc = [](HWND h, UINT m, WPARAM wp, LPARAM lp) -> LRESULT {
+                if (m == WM_NCCREATE) {
+                    auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+                    SetWindowLongPtrW(h, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+                    return TRUE;
+                }
+                if (m == WM_COPYDATA) {
+                    auto* rctx = reinterpret_cast<ReplyCtx*>(GetWindowLongPtrW(h, GWLP_USERDATA));
+                    auto* cds = reinterpret_cast<const COPYDATASTRUCT*>(lp);
+                    if (rctx && cds && cds->lpData && cds->cbData >= sizeof(EverythingIpcListW)) {
+                        const auto* base = static_cast<const uint8_t*>(cds->lpData);
+                        const auto* list = reinterpret_cast<const EverythingIpcListW*>(base);
+                        const DWORD count = std::min<DWORD>(list->numitems, 20000);
+                        for (DWORD i = 0; i < count; ++i) {
+                            const DWORD po = list->items[i].path_offset;
+                            const DWORD fo = list->items[i].filename_offset;
+                            if (po < cds->cbData && fo < cds->cbData) {
+                                const auto* pstr = reinterpret_cast<const wchar_t*>(base + po);
+                                const auto* fstr = reinterpret_cast<const wchar_t*>(base + fo);
+                                std::wstring full(pstr);
+                                if (!full.empty() && full.back() != L'\\') full.push_back(L'\\');
+                                full.append(fstr);
+                                rctx->raw_paths->push_back(std::move(full));
+                            }
+                        }
+                        rctx->received = true;
+                        return TRUE;
+                    }
+                }
+                return DefWindowProcW(h, m, wp, lp);
+            };
+            wc.hInstance = GetModuleHandleW(nullptr);
+            wc.lpszClassName = kReplyClass;
+            RegisterClassExW(&wc);
+            s_registered = true;
+        }
+
+        HWND sink = CreateWindowExW(0, kReplyClass, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), &ctx);
+        if (sink) {
+            const std::wstring wsearch = win::utf8_to_wide(ev_q);
+            const size_t qbytes = sizeof(EverythingIpcQueryW) + wsearch.size() * sizeof(wchar_t);
+            std::vector<uint8_t> qbuf(qbytes, 0);
+            auto* q = reinterpret_cast<EverythingIpcQueryW*>(qbuf.data());
+            q->reply_hwnd             = sink;
+            q->reply_copydata_message = 0x7711;
+            q->search_flags           = 0;
+            q->offset                 = 0;
+            q->max_results            = static_cast<DWORD>(std::min<size_t>(max_results * 2, 10000));
+            std::memcpy(q->search_string, wsearch.c_str(), (wsearch.size() + 1) * sizeof(wchar_t));
+
+            COPYDATASTRUCT cds{};
+            cds.dwData = kEverythingIpcCopyDataQueryW;
+            cds.cbData = static_cast<DWORD>(qbytes);
+            cds.lpData = qbuf.data();
+
+            DWORD_PTR send_res = 0;
+            SendMessageTimeoutW(ev_hwnd, WM_COPYDATA, reinterpret_cast<WPARAM>(sink), reinterpret_cast<LPARAM>(&cds),
+                                SMTO_ABORTIFHUNG, 350, &send_res);
+
+            // Pump messages briefly on this background thread for synchronous WM_COPYDATA reply
+            MSG msg{};
+            const ULONGLONG deadline = GetTickCount64() + 250;
+            while (!ctx.received && !cancel_token.load() && GetTickCount64() < deadline) {
+                if (PeekMessageW(&msg, sink, 0, 0, PM_REMOVE)) {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                } else {
+                    Sleep(2);
+                }
+            }
+            DestroyWindow(sink);
+
+            if (ctx.received) {
+                for (const auto& wp : raw_wpaths) {
+                    if (cancel_token.load() || out_matches.size() >= max_results) break;
+                    WIN32_FILE_ATTRIBUTE_DATA fad{};
+                    const std::string ext_wp = core::PathUtils::to_extended_long_path(win::wide_to_utf8(wp));
+                    if (GetFileAttributesExW(win::utf8_to_wide(ext_wp).c_str(), GetFileExInfoStandard, &fad)) {
+                        core::FileEntry fe;
+                        fe.full_path          = win::wide_to_utf8(wp);
+                        fe.name               = core::PathUtils::file_name(fe.full_path);
+                        fe.is_directory       = (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                        fe.is_hidden          = (fad.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN) != 0;
+                        fe.is_system          = (fad.dwFileAttributes & FILE_ATTRIBUTE_SYSTEM) != 0;
+                        fe.is_readonly        = (fad.dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0;
+                        fe.size_bytes         = (uint64_t(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+                        fe.size_on_disk_bytes = fe.is_directory ? 0 : (((fe.size_bytes + 4095ull) / 4096ull) * 4096ull);
+                        fe.modified_unix_sec  = filetime_to_unix_sec(fad.ftLastWriteTime);
+                        fe.created_unix_sec   = filetime_to_unix_sec(fad.ftCreationTime);
+                        fe.extension          = fe.is_directory ? std::string{} : core::PathUtils::extension_lower(fe.name);
+                        fe.type_label         = core::FileEntry::classify_type(fe.extension, fe.is_directory);
+                        if (query.matches(fe)) out_matches.push_back(std::move(fe));
+                    }
+                }
+                return true;
+            }
+        }
+    }
+
+    // 2. Fallback to `es.exe -utf8-bom -n <max>` if installed in PATH
+    wchar_t es_path[MAX_PATH + 1]{};
+    if (ev_hwnd && SearchPathW(nullptr, L"es.exe", nullptr, MAX_PATH, es_path, nullptr) > 0) {
+        SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+        HANDLE hRead = nullptr, hWrite = nullptr;
+        if (CreatePipe(&hRead, &hWrite, &sa, 0)) {
+            SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+            std::wstring cmd = L"\"" + std::wstring(es_path) + L"\" -utf8-bom -n " +
+                               std::to_wstring(max_results * 2) + L" " + win::utf8_to_wide(ev_q);
+            std::vector<wchar_t> cmd_buf(cmd.begin(), cmd.end());
+            cmd_buf.push_back(L'\0');
+
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+            si.wShowWindow = SW_HIDE;
+            si.hStdOutput = hWrite;
+            si.hStdError  = hWrite;
+            PROCESS_INFORMATION pi{};
+            if (CreateProcessW(es_path, cmd_buf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+                CloseHandle(hWrite);
+                hWrite = nullptr;
+                std::string stdout_u8;
+                char buf[4096];
+                DWORD got = 0;
+                while (!cancel_token.load() && ReadFile(hRead, buf, sizeof(buf), &got, nullptr) && got > 0) {
+                    stdout_u8.append(buf, got);
+                    if (stdout_u8.size() > 8 * 1024 * 1024) break;
+                }
+                WaitForSingleObject(pi.hProcess, 300);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                CloseHandle(hRead);
+
+                size_t pos = 0;
+                if (stdout_u8.size() >= 3 &&
+                    static_cast<uint8_t>(stdout_u8[0]) == 0xEF &&
+                    static_cast<uint8_t>(stdout_u8[1]) == 0xBB &&
+                    static_cast<uint8_t>(stdout_u8[2]) == 0xBF) {
+                    pos = 3;
+                }
+                while (pos < stdout_u8.size() && out_matches.size() < max_results) {
+                    const size_t nl = stdout_u8.find('\n', pos);
+                    std::string line = (nl == std::string::npos) ? stdout_u8.substr(pos) : stdout_u8.substr(pos, nl - pos);
+                    if (!line.empty() && line.back() == '\r') line.pop_back();
+                    if (!line.empty()) {
+                        WIN32_FILE_ATTRIBUTE_DATA fad{};
+                        if (GetFileAttributesExW(win::utf8_to_wide(core::PathUtils::to_extended_long_path(line)).c_str(), GetFileExInfoStandard, &fad)) {
+                            core::FileEntry fe;
+                            fe.full_path         = line;
+                            fe.name              = core::PathUtils::file_name(line);
+                            fe.is_directory      = (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                            fe.size_bytes        = (uint64_t(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+                            fe.modified_unix_sec = filetime_to_unix_sec(fad.ftLastWriteTime);
+                            fe.extension         = fe.is_directory ? std::string{} : core::PathUtils::extension_lower(fe.name);
+                            fe.type_label        = core::FileEntry::classify_type(fe.extension, fe.is_directory);
+                            if (query.matches(fe)) out_matches.push_back(std::move(fe));
+                        }
+                    }
+                    if (nl == std::string::npos) break;
+                    pos = nl + 1;
+                }
+                return true;
+            }
+            if (hWrite) CloseHandle(hWrite);
+            CloseHandle(hRead);
+        }
+    }
+    return false;
+}
+
+} // namespace
+#endif
+
+std::vector<core::FileEntry> ShellEnumerator::search_three_tier(
+    std::string_view root_dir,
+    bool recursive,
+    const core::SearchQuery& query,
+    const std::atomic<bool>& cancel_token,
+    bool allow_everything,
+    bool allow_windows_index,
+    core::LocalSearchIndex* local_index,
+    size_t max_results,
+    core::SearchTier* tier_used_out,
+    double* elapsed_ms_out) {
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<core::FileEntry> matches;
+    if (root_dir.empty() || root_dir.rfind("shell:", 0) == 0) {
+        if (elapsed_ms_out) *elapsed_ms_out = 0.0;
+        return matches;
+    }
+
+#if defined(_WIN32)
+    // Tier 1: Voidtools Everything IPC / es.exe (<10 ms, full UTF-16 Cyrillic/emoji)
+    if (allow_everything && try_query_everything_ipc_or_es(root_dir, recursive, query, cancel_token, max_results, matches)) {
+        if (tier_used_out) *tier_used_out = core::SearchTier::Everything;
+        if (elapsed_ms_out) {
+            *elapsed_ms_out = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        }
+        return matches;
+    }
+#else
+    (void)allow_everything;
+#endif
+
+    // Tier 3a (Fast in-RAM expstrap LocalSearchIndex if root is already indexed — <5 ms even on 500k files!)
+    if (local_index && local_index->covers_scope(root_dir)) {
+        double q_ms = 0.0;
+        matches = local_index->query(root_dir, recursive, query, max_results, &q_ms);
+        if (tier_used_out) *tier_used_out = core::SearchTier::LocalIndex;
+        if (elapsed_ms_out) {
+            *elapsed_ms_out = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        }
+        return matches;
+    }
+
+    // Tier 2: Windows Search SystemIndex OLE DB (when enabled and recursive)
+    if (allow_windows_index && recursive) {
+        bool used_win_idx = false;
+        matches = search_directory(root_dir, query, cancel_token, max_results, &used_win_idx);
+        if (used_win_idx) {
+            if (tier_used_out) *tier_used_out = core::SearchTier::WindowsIdx;
+            if (elapsed_ms_out) {
+                *elapsed_ms_out = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            }
+            return matches;
+        }
+        // `search_directory` already performed the live BFS fallback if Windows Search was unavailable!
+        if (tier_used_out) *tier_used_out = core::SearchTier::LiveWalk;
+        if (elapsed_ms_out) {
+            *elapsed_ms_out = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        }
+        return matches;
+    }
+
+    // Tier 3: Build/update `LocalSearchIndex` on the fly so subsequent keystrokes in this folder are <5 ms!
+    if (local_index && recursive) {
+        local_index->index_directory(core::PathUtils::from_utf8(root_dir), true, [&]() { return cancel_token.load(); });
+        if (!cancel_token.load()) {
+            matches = local_index->query(root_dir, recursive, query, max_results);
+            if (tier_used_out) *tier_used_out = core::SearchTier::LocalIndex;
+            if (elapsed_ms_out) {
+                *elapsed_ms_out = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            }
+            return matches;
+        }
+    }
+
+    // Non-recursive or unindexed direct walk
+    auto children = enumerate_directory(root_dir, true, false, nullptr);
+    for (auto& ch : children) {
+        if (cancel_token.load()) break;
+        if (query.matches(ch)) {
+            matches.push_back(std::move(ch));
+            if (matches.size() >= max_results) break;
+        }
+    }
+    if (tier_used_out) *tier_used_out = core::SearchTier::LiveWalk;
+    if (elapsed_ms_out) {
+        *elapsed_ms_out = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
+    return matches;
 }
 
 std::vector<core::FileEntry> ShellEnumerator::search_directory(

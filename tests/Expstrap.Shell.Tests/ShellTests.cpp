@@ -10,10 +10,14 @@
 #include "Services/PortableEnvironment.hpp"
 #include "Shell/ShellContextMenu.hpp"
 #include "Shell/ShellEnumerator.hpp"
+#include "Shell/ShellFileOperations.hpp"
 #include "Shell/ThumbnailCache.hpp"
 #include "Shell/WinUtils.hpp"
+#include "Expstrap/Core/FileOperations.hpp"
 #include "Expstrap/Core/PathUtils.hpp"
+#include "Expstrap/Core/SearchIndex.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -272,6 +276,37 @@ void test_dynamic_sample_plugins_loading() {
     CHECK_TRUE(stage_plugin("sample-preview"));
     CHECK_TRUE(stage_plugin("template"));
 
+    // §5 supply-chain gate: plugins shipped without a prior user approval must be refused.
+    {
+        services::PluginHost gate(env);
+        gate.load_all();
+        CHECK_EQ(gate.plugins().size(), size_t(0));
+        CHECK_EQ(gate.pending_approvals().size(), size_t(3));
+        for (const auto& p : gate.pending_approvals()) {
+            CHECK_EQ(p.sha256_hex.size(), size_t(64));
+            CHECK_TRUE(!p.plugin_id.empty());
+        }
+        // Approving only one leaves the other two blocked on the next scan.
+        CHECK_TRUE(gate.approve_pending_plugin(0));
+        CHECK_EQ(gate.pending_approvals().size(), size_t(2));
+    }
+    {
+        services::PluginHost second_gate(env);
+        second_gate.load_all();
+        CHECK_EQ(second_gate.plugins().size(), size_t(1));
+        CHECK_EQ(second_gate.pending_approvals().size(), size_t(2));
+        // Approve the remaining two through the manifest-id keyed allowlist directly.
+        const auto approve_by_manifest = [&env, &ext](const std::string& name) {
+            const auto dll = env.plugins_dir() / name / (name + ext);
+            std::string hex;
+            if (shell::Win32ShellFileOperation::compute_file_sha256(core::PathUtils::to_utf8(dll), hex)) {
+                env.settings().approved_plugin_hashes[name] = hex;
+            }
+        };
+        approve_by_manifest("sample-preview");
+        approve_by_manifest("template");
+    }
+
     std::string clip_captured;
     services::PluginHost host(env);
     host.set_callbacks(nullptr, [&](std::string_view txt) { clip_captured = std::string(txt); });
@@ -327,6 +362,196 @@ void test_dynamic_sample_plugins_loading() {
     std::filesystem::remove_all(tmp, ec);
 }
 
+void test_thumbnail_async_queue_and_icon_sets() {
+    using namespace expstrap;
+    const auto tmp = std::filesystem::temp_directory_path() / "expstrap_thumb_async_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp, ec);
+    std::filesystem::create_directories(tmp, ec);
+
+    const core::RgbaColor accent{0xE8, 0x6C, 0x00, 0xFF};
+
+    // §3.5: All 6 vector icon sets render deterministic bitmaps; px size is clamped to [16, 64].
+    const std::string kIconSets[] = {"system", "fluent", "minimal-outline", "minimal-filled", "duotone", "flat-solid"};
+    for (const auto& set : kIconSets) {
+        const auto file_bmp = shell::ThumbnailCache::render_styled_icon(set, ".txt", false, 18, accent);
+        CHECK_EQ(file_bmp.width, 18);
+        CHECK_EQ(file_bmp.height, 18);
+        bool any_alpha = false;
+        for (size_t i = 3; i < file_bmp.bgra_pixels.size(); i += 4) {
+            if (file_bmp.bgra_pixels[i] != 0) { any_alpha = true; break; }
+        }
+        CHECK_TRUE(any_alpha);
+        const auto big_bmp = shell::ThumbnailCache::render_styled_icon(set, "", true, 512, accent); // clamped to 64
+        CHECK_EQ(big_bmp.width, 64);
+        CHECK_EQ(big_bmp.height, 64);
+        const auto small_bmp = shell::ThumbnailCache::render_styled_icon(set, ".md", false, 4, accent); // clamped to 16
+        CHECK_EQ(small_bmp.width, 16);
+    }
+
+    // Vector icon sets are served from RAM synchronously (<0.05 ms), never via the async worker.
+    shell::ThumbnailCache tcache(tmp / "thumbcache");
+    shell::RgbaIconBitmap ico;
+    CHECK_TRUE(tcache.get_icon_fast_or_async("C:\\Docs\\readme.txt", false, false, "fluent", accent, ico));
+    CHECK_EQ(ico.width, 18);
+    const uint64_t completed_after_vector = tcache.completed_async_count();
+    CHECK_TRUE(tcache.get_icon_fast_or_async("C:\\Docs", true, false, "duotone", accent, ico));
+    CHECK_EQ(ico.width, 18);
+    CHECK_EQ(tcache.completed_async_count(), completed_after_vector); // no worker jobs consumed
+
+    // §1.2: "system" shell icons enqueue into the priority queue and complete off the UI thread.
+    std::atomic<int> ready_pings{0};
+    tcache.set_ready_callback([&ready_pings]() { ready_pings.fetch_add(1); });
+    const uint64_t ep0 = tcache.current_viewport_epoch();
+    CHECK_EQ(tcache.advance_viewport_epoch(), ep0 + 1);
+
+    shell::RgbaIconBitmap placeholder;
+    const uint64_t completed0 = tcache.completed_async_count();
+    CHECK_TRUE(tcache.get_icon_fast_or_async("C:\\Apps\\expstrap.exe", false, false, "system", accent, placeholder)); // instant styled placeholder
+    for (int i = 0; i < 300 && tcache.completed_async_count() == completed0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK_TRUE(tcache.completed_async_count() > completed0);
+    CHECK_TRUE(ready_pings.load() >= 1);
+
+    // try_get_or_request_thumbnail_async: unknown image is a cache miss (returns false, enqueues) and never blocks.
+    shell::RgbaIconBitmap th;
+    const bool cache_hit = tcache.try_get_or_request_thumbnail_async(
+        "C:\\Media\\nonexistent_photo_12345.png", 96, th, shell::ThumbnailPriority::Visible, false);
+    CHECK_TRUE(!cache_hit);
+
+    std::filesystem::remove_all(tmp, ec);
+}
+
+void test_three_tier_search_uses_local_index() {
+    using namespace expstrap;
+    const auto tmp = std::filesystem::temp_directory_path() / "expstrap_search_tier_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp, ec);
+    std::filesystem::create_directories(tmp / "sub", ec);
+    {
+        std::ofstream(tmp / "alpha_report.txt") << "alpha body";
+        std::ofstream(tmp / "sub" / "beta_notes.md") << "beta body";
+        std::ofstream(tmp / core::PathUtils::from_utf8("gamma_\xD0\xB4\xD0\xB0\xD0\xBD\xD0\xBD\xD1\x8B\xD0\xB5.txt")) << "cyrillic";
+    }
+
+    core::LocalSearchIndex idx;
+    const size_t indexed = idx.index_directory(tmp, true);
+    CHECK_TRUE(indexed >= size_t(3));
+
+    const std::atomic<bool> cancel{false};
+    core::SearchTier tier = core::SearchTier::LiveWalk;
+    double elapsed_ms = 0.0;
+    const auto parsed = core::SearchQuery::parse("alpha");
+    const auto results = shell::ShellEnumerator::search_three_tier(
+        tmp.string(), true, parsed, cancel, false, false, &idx, 100, &tier, &elapsed_ms);
+    CHECK_TRUE(tier == core::SearchTier::LocalIndex);
+    CHECK_TRUE(elapsed_ms < 50.0);
+    CHECK_TRUE(results.size() >= size_t(1));
+
+    // Unicode case-folded query hits the Cyrillic file name.
+    const auto cyr = shell::ShellEnumerator::search_three_tier(
+        tmp.string(), true, core::SearchQuery::parse("\xD0\xB4\xD0\xB0\xD0\xBD\xD0\xBD"), cancel, false, false, &idx, 100, &tier, &elapsed_ms);
+    CHECK_TRUE(tier == core::SearchTier::LocalIndex);
+    CHECK_TRUE(cyr.size() >= size_t(1));
+
+    CHECK_TRUE(std::string(core::LocalSearchIndex::tier_badge_label(core::SearchTier::LocalIndex)).size() > 0);
+    CHECK_TRUE(std::string(core::LocalSearchIndex::tier_badge_label(core::SearchTier::Everything)).size() > 0);
+
+    std::filesystem::remove_all(tmp, ec);
+}
+
+void test_fast_first_paint_menu_and_tag_submenu() {
+    using namespace expstrap;
+    const auto tmp = std::filesystem::temp_directory_path() / "expstrap_fast_menu_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp, ec);
+    std::filesystem::create_directories(tmp, ec);
+
+    services::PortableEnvironment env(tmp);
+    env.initialize();
+
+    core::MenuTargetContext ctx;
+    ctx.kind = core::MenuSelectionKind::SingleFile;
+    ctx.current_dir = tmp.string();
+    ctx.selected_paths = {(tmp / "file.txt").string()};
+    ctx.selected_all_files = true;
+
+    shell::ShellContextMenuExtractor extractor;
+    const auto built = extractor.build_fast_first_paint_menu(ctx, env.context_menu(), true);
+    std::cout << "[Perf] Fast first-paint menu built in " << built.extraction_time_ms << " ms\n";
+    CHECK_TRUE(built.extraction_time_ms < 5.0);
+    CHECK_TRUE(built.items.size() >= size_t(8));
+
+    // §2.1: Quick View + Multi-Rename built-ins must be present on file selections.
+    bool found_qv = false, found_mr = false, found_tag = false;
+    for (const auto& mi : built.items) {
+        if (mi.id == "std:quick_view") found_qv = true;
+        else if (mi.id == "std:multi_rename") found_mr = true;
+        else if (mi.id == "std:tag_submenu") {
+            found_tag = true;
+            // §4.10: 6 color labels + clear action
+            CHECK_EQ(mi.children.size(), size_t(7));
+            bool found_red = false, found_orange = false, found_yellow = false, found_green = false,
+                 found_blue = false, found_purple = false, found_clear = false;
+            for (const auto& c : mi.children) {
+                if (c.id == "std:tag:red") found_red = true;
+                else if (c.id == "std:tag:orange") found_orange = true;
+                else if (c.id == "std:tag:yellow") found_yellow = true;
+                else if (c.id == "std:tag:green") found_green = true;
+                else if (c.id == "std:tag:blue") found_blue = true;
+                else if (c.id == "std:tag:purple") found_purple = true;
+                else if (c.id == "std:tag:clear") found_clear = true;
+            }
+            CHECK_TRUE(found_red && found_orange && found_yellow && found_green && found_blue && found_purple && found_clear);
+        }
+    }
+    CHECK_TRUE(found_qv);
+    CHECK_TRUE(found_mr);
+    CHECK_TRUE(found_tag);
+
+    std::filesystem::remove_all(tmp, ec);
+}
+
+void test_hresult_humanizer_and_ops_log() {
+    using namespace expstrap;
+    const std::string access_denied = shell::Win32ShellFileOperation::describe_hresult_human(static_cast<long>(0x80070005));
+    bool mentions_access = access_denied.find("Access denied") != std::string::npos;
+    CHECK_TRUE(mentions_access);
+    const std::string locked = shell::Win32ShellFileOperation::describe_hresult_human(static_cast<long>(0x80070020));
+    CHECK_TRUE(locked.find("locked") != std::string::npos);
+    const std::string no_space = shell::Win32ShellFileOperation::describe_hresult_human(static_cast<long>(0x80070070));
+    CHECK_TRUE(no_space.find("disk space") != std::string::npos);
+    const std::string generic = shell::Win32ShellFileOperation::describe_hresult_human(static_cast<long>(0x12345678));
+    CHECK_TRUE(generic.find("0x12345678") != std::string::npos);
+
+    // §4.7: every file operation (even the POSIX fallback) is recorded in the ops log.
+    const auto tmp = std::filesystem::temp_directory_path() / "expstrap_ops_log_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp, ec);
+    std::filesystem::create_directories(tmp / "dst", ec);
+    const auto src = tmp / "src_file.txt";
+    { std::ofstream(src, std::ios::binary) << "expstrap ops log probe"; }
+
+    core::RotatingLogger logger(tmp / "logs" / "ops.log", 4 * 1024 * 1024, 3, true);
+    shell::Win32ShellFileOperation ops(nullptr);
+    ops.set_ops_logger(&logger);
+    ops.set_use_windows_dialogs(false); // §1.6: POSIX/fallback path — FOF_NO_UI semantics never request native dialogs
+    const auto res = ops.copy_items({core::PathUtils::to_utf8(src)}, core::PathUtils::to_utf8(tmp / "dst"),
+                                     core::ConflictResolution::Overwrite, nullptr);
+    CHECK_TRUE(res.success);
+
+    const auto ops_log = tmp / "logs" / "ops.log";
+    std::string log_text;
+    {
+        std::ifstream ifs(ops_log, std::ios::binary);
+        log_text.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+    }
+    CHECK_TRUE(log_text.find("copy") != std::string::npos);
+
+    std::filesystem::remove_all(tmp, ec);
+}
+
 } // namespace
 
 int main() {
@@ -334,6 +559,10 @@ int main() {
     test_portable_env_plugins_and_menu_speed();
     test_10k_directory_enumeration_speed();
     test_dynamic_sample_plugins_loading();
+    test_thumbnail_async_queue_and_icon_sets();
+    test_three_tier_search_uses_local_index();
+    test_fast_first_paint_menu_and_tag_submenu();
+    test_hresult_humanizer_and_ops_log();
 
     std::cout << "Expstrap.Shell.Tests: " << g_passed << " assertions passed, "
               << g_failures << " failed.\n";

@@ -2728,7 +2728,8 @@ void MainWindow::render_active_overlay(float win_w, float win_h) {
         // falling back to built-in items (this is why custom entries "didn't appear").
         if (!vm_.env().context_menu_parse_error().empty()) {
             const D2D1_RECT_F warn{px + 20.0f, cy, px + pw - 20.0f, cy + 40.0f};
-            draw_rect_themed(rt_, br, th, warn, 4.0f, core::RgbaColor{214, 158, 46, 28}, &core::RgbaColor{214, 158, 46, 255});
+            const core::RgbaColor warn_border{214, 158, 46, 255};
+            draw_rect_themed(rt_, br, th, warn, 4.0f, core::RgbaColor{214, 158, 46, 28}, &warn_border);
             draw_utf8_text(rt_, fmt_small_, br, core::RgbaColor{240, 200, 110, 255},
                            "contextmenu.json issue: " + vm_.env().context_menu_parse_error().substr(0, 130),
                            {warn.left + 10.0f, warn.top + 2.0f, warn.right - 10.0f, warn.bottom - 2.0f});
@@ -2768,7 +2769,8 @@ void MainWindow::render_active_overlay(float win_w, float win_h) {
         const auto& paths = vm_.pending_permanent_delete();
         const float dw = 520.0f, dh = 210.0f;
         const float dx = (win_w - dw) * 0.5f, dy = (win_h - dh) * 0.5f;
-        draw_rect_themed(rt_, br, th, {dx, dy, dx + dw, dy + dh}, th.metrics.corner_radius + 2.0f, th.colors.surface, &core::RgbaColor{200, 60, 60, 255});
+        const core::RgbaColor danger_border{200, 60, 60, 255};
+        draw_rect_themed(rt_, br, th, {dx, dy, dx + dw, dy + dh}, th.metrics.corner_radius + 2.0f, th.colors.surface, &danger_border);
 
         draw_vector_icon(br, "file", dx + 22.0f, dy + 20.0f, 26.0f, core::RgbaColor{225, 80, 80, 255});
         draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, "Delete permanently?",
@@ -2809,10 +2811,17 @@ void MainWindow::render_active_overlay(float win_w, float win_h) {
                        {fx + 22.0f, fy + 46.0f, fx + fw - 22.0f, fy + 110.0f});
 
         float fy2 = fy + 122.0f;
-        if (fo.total > 0) {
+        if (fo.total_items > 0) {
             char prog[96];
-            std::snprintf(prog, sizeof(prog), "Completed %zu / %zu%s", fo.completed, fo.total, fo.speed.empty() ? "" : "  -  ");
-            draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, prog,
+            std::snprintf(prog, sizeof(prog), "Completed %zu / %zu%s", fo.completed_items, fo.total_items,
+                          fo.speed_mbps > 0.0 ? "  -  " : "");
+            std::string prog_txt = prog;
+            if (fo.speed_mbps > 0.0) {
+                char speed[32];
+                std::snprintf(speed, sizeof(speed), "%.1f MB/s", fo.speed_mbps);
+                prog_txt += speed;
+            }
+            draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, prog_txt,
                            {fx + 22.0f, fy2, fx + fw - 22.0f, fy2 + 20.0f});
             fy2 += 22.0f;
         }
@@ -2837,7 +2846,8 @@ void MainWindow::render_active_overlay(float win_w, float win_h) {
         const auto& up = vm_.untrusted_prompt();
         const float uw = 540.0f, uh = 250.0f;
         const float ux = (win_w - uw) * 0.5f, uy = (win_h - uh) * 0.5f;
-        draw_rect_themed(rt_, br, th, {ux, uy, ux + uw, uy + uh}, th.metrics.corner_radius + 2.0f, th.colors.surface, &core::RgbaColor{214, 158, 46, 255});
+        const core::RgbaColor amber_border{214, 158, 46, 255};
+        draw_rect_themed(rt_, br, th, {ux, uy, ux + uw, uy + uh}, th.metrics.corner_radius + 2.0f, th.colors.surface, &amber_border);
 
         draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, "Run this command?",
                        {ux + 22.0f, uy + 16.0f, ux + uw - 22.0f, uy + 44.0f});

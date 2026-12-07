@@ -1,0 +1,23 @@
+1 VERSIONINFO
+FILEVERSION 0,0,1,0
+PRODUCTVERSION 0,0,1,0
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904E4"
+    BEGIN
+      VALUE "CompanyName", "cr2w"
+      VALUE "FileDescription", "expstrap — Fast Portable Windows File Explorer"
+      VALUE "FileVersion", "0.0.1-alpha"
+      VALUE "InternalName", "expstrap"
+      VALUE "LegalCopyright", "MIT License (c) 2026 cr2w"
+      VALUE "OriginalFilename", "expstrap.exe"
+      VALUE "ProductName", "expstrap"
+      VALUE "ProductVersion", "0.0.1-alpha"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0409, 1200
+  END
+END

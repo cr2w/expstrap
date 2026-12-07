@@ -1,0 +1,949 @@
+#include "ExplorerState.hpp"
+#include "../Shell/WinUtils.hpp"
+
+#include <algorithm>
+#include <cstdio>
+
+#if defined(_WIN32)
+  #include <shellapi.h>
+#endif
+
+namespace expstrap::vm {
+
+MainViewModel::MainViewModel(services::PortableEnvironment& env, void* hwnd)
+    : env_(env),
+      hwnd_(hwnd),
+      shell_ops_(hwnd),
+      coordinator_(shell_ops_),
+      thumbnails_(env.cache_dir()),
+      plugin_host_(env) {
+    plugin_host_.set_callbacks(
+        [this](std::string_view path) { navigate_to(path, true); },
+        [this](std::string_view txt) { shell::Win32ShellFileOperation::clipboard_set_text(hwnd_, txt); }
+    );
+}
+
+MainViewModel::~MainViewModel() {
+    cancel_search();
+    watcher_.stop();
+}
+
+void MainViewModel::set_window_handle(void* hwnd, std::function<void()> request_repaint) {
+    hwnd_ = hwnd;
+    shell_ops_.set_owner_hwnd(hwnd);
+    repaint_cb_ = std::move(request_repaint);
+}
+
+void MainViewModel::initialize_startup(std::string_view cli_folder) {
+    drives_      = shell::ShellEnumerator::list_drives();
+    quick_links_ = shell::ShellEnumerator::list_quick_links();
+    plugin_host_.load_all();
+
+    dual_pane_ = env_.settings().dual_pane;
+    secondary_pane_.current_path = "shell:Home";
+    secondary_pane_.title        = "Home";
+
+    if (!cli_folder.empty()) {
+        new_tab(cli_folder);
+    } else if (env_.settings().restore_last_session) {
+        const auto sess = env_.load_session();
+        if (!sess.tab_paths.empty()) {
+            for (const auto& tp : sess.tab_paths) {
+                new_tab(tp);
+            }
+            active_tab_ = std::min(sess.active_tab, tabs_.size() - 1);
+            dual_pane_  = sess.dual_pane;
+            if (!sess.secondary_pane_path.empty()) {
+                secondary_pane_.current_path = sess.secondary_pane_path;
+                load_pane_directory(secondary_pane_);
+            }
+        }
+    }
+
+    if (tabs_.empty()) {
+        new_tab(env_.settings().default_start_folder);
+    }
+
+    // Merge any plugin-contributed custom columns into tabs
+    const auto pcols = plugin_host_.query_custom_columns();
+    if (!pcols.empty()) {
+        for (auto& tab : tabs_) {
+            for (const auto& pc : pcols) tab.columns.push_back(pc);
+        }
+        for (const auto& pc : pcols) secondary_pane_.columns.push_back(pc);
+    }
+
+    rebuild_sidebar();
+
+    // First-run non-modal setup overlay on the Home page
+    if (!env_.settings().first_run_completed) {
+        overlay_ = ActiveOverlay::FirstRunSetup;
+    }
+}
+
+TabState& MainViewModel::active_tab() {
+    if (tabs_.empty()) tabs_.emplace_back();
+    if (active_tab_ >= tabs_.size()) active_tab_ = tabs_.size() - 1;
+    return tabs_[active_tab_];
+}
+
+const TabState& MainViewModel::active_tab() const {
+    return tabs_[std::min(active_tab_, tabs_.size() - 1)];
+}
+
+TabState& MainViewModel::focused_pane() {
+    return (dual_pane_ && right_pane_focused_) ? secondary_pane_ : active_tab();
+}
+
+const TabState& MainViewModel::focused_pane() const {
+    return (dual_pane_ && right_pane_focused_) ? secondary_pane_ : active_tab();
+}
+
+void MainViewModel::new_tab(std::string_view path) {
+    TabState tab;
+    const std::string resolved = core::PathUtils::resolve_address_input(
+        path, shell::ShellEnumerator::user_profile_directory());
+    tab.current_path = resolved.empty() ? "shell:Home" : resolved;
+    for (const auto& pc : plugin_host_.query_custom_columns()) {
+        tab.columns.push_back(pc);
+    }
+    load_pane_directory(tab);
+    tabs_.push_back(std::move(tab));
+    active_tab_ = tabs_.size() - 1;
+    right_pane_focused_ = false;
+    refresh_preview();
+}
+
+void MainViewModel::duplicate_tab(size_t index) {
+    if (index >= tabs_.size()) return;
+    new_tab(tabs_[index].current_path);
+}
+
+void MainViewModel::close_tab(size_t index) {
+    if (tabs_.size() <= 1) {
+        navigate_to("shell:Home", true);
+        return;
+    }
+    if (index >= tabs_.size()) return;
+    tabs_.erase(tabs_.begin() + static_cast<ptrdiff_t>(index));
+    if (active_tab_ >= tabs_.size()) {
+        active_tab_ = tabs_.size() - 1;
+    }
+    load_pane_directory(active_tab());
+    refresh_preview();
+}
+
+void MainViewModel::select_tab(size_t index) {
+    if (index >= tabs_.size()) return;
+    active_tab_ = index;
+    right_pane_focused_ = false;
+    watcher_.watch(active_tab().current_path, [this]() {
+        if (repaint_cb_) repaint_cb_();
+    });
+    refresh_preview();
+}
+
+void MainViewModel::reorder_tab(size_t from_idx, size_t to_idx) {
+    if (from_idx >= tabs_.size() || to_idx >= tabs_.size() || from_idx == to_idx) return;
+    TabState moved = std::move(tabs_[from_idx]);
+    tabs_.erase(tabs_.begin() + static_cast<ptrdiff_t>(from_idx));
+    tabs_.insert(tabs_.begin() + static_cast<ptrdiff_t>(to_idx), std::move(moved));
+    active_tab_ = to_idx;
+}
+
+void MainViewModel::cycle_tab(bool forward) {
+    if (tabs_.size() <= 1) return;
+    if (forward) {
+        select_tab((active_tab_ + 1) % tabs_.size());
+    } else {
+        select_tab((active_tab_ + tabs_.size() - 1) % tabs_.size());
+    }
+}
+
+void MainViewModel::toggle_dual_pane() {
+    dual_pane_ = !dual_pane_;
+    env_.settings().dual_pane = dual_pane_;
+    env_.save_settings();
+    if (dual_pane_ && secondary_pane_.is_home() && !active_tab().is_home()) {
+        secondary_pane_.current_path = active_tab().current_path;
+        load_pane_directory(secondary_pane_);
+    }
+    if (!dual_pane_) right_pane_focused_ = false;
+}
+
+void MainViewModel::load_pane_directory(TabState& pane) {
+    pane.selected_indices.clear();
+    pane.focused_index = 0;
+    pane.anchor_index  = 0;
+    pane.scroll_y      = 0.0f;
+    pane.is_renaming   = false;
+    pane.in_search_mode = false;
+
+    if (pane.is_home()) {
+        pane.title = "Home";
+        pane.items.clear();
+        pane.last_enum_ms = 0.0;
+        watcher_.stop();
+        return;
+    }
+
+    if (pane.current_path == "shell:RecycleBinFolder") pane.title = "Recycle Bin";
+    else if (pane.current_path == "shell:MyComputerFolder") pane.title = "This PC";
+    else if (pane.current_path == "shell:NetworkPlacesFolder") pane.title = "Network";
+    else pane.title = core::PathUtils::file_name(pane.current_path);
+    if (pane.title.empty()) pane.title = pane.current_path;
+
+    pane.items = shell::ShellEnumerator::enumerate_directory(
+        pane.current_path,
+        env_.settings().show_hidden_files,
+        env_.settings().show_system_files,
+        &pane.last_enum_ms);
+
+    core::FileListEngine::sort_entries(pane.items, pane.sort_spec);
+    env_.record_recent_folder(pane.current_path);
+
+    char msg[128];
+    std::snprintf(msg, sizeof(msg), "%zu items loaded in %.1f ms", pane.items.size(), pane.last_enum_ms);
+    status_message_ = msg;
+
+    watcher_.watch(pane.current_path, [this]() {
+        if (repaint_cb_) repaint_cb_();
+    });
+}
+
+void MainViewModel::navigate_to(std::string_view raw_input, bool push_history) {
+    cancel_search();
+    TabState& pane = focused_pane();
+    const std::string resolved = core::PathUtils::resolve_address_input(
+        raw_input, shell::ShellEnumerator::user_profile_directory());
+    if (resolved.empty()) return;
+
+    if (push_history && resolved != pane.current_path) {
+        pane.back_stack.push_back(pane.current_path);
+        pane.forward_stack.clear();
+    }
+    pane.current_path = resolved;
+    address_edit_mode_ = false;
+    load_pane_directory(pane);
+    rebuild_sidebar();
+    refresh_preview();
+}
+
+void MainViewModel::go_back() {
+    TabState& pane = focused_pane();
+    if (pane.back_stack.empty()) return;
+    pane.forward_stack.push_back(pane.current_path);
+    pane.current_path = std::move(pane.back_stack.back());
+    pane.back_stack.pop_back();
+    load_pane_directory(pane);
+    refresh_preview();
+}
+
+void MainViewModel::go_forward() {
+    TabState& pane = focused_pane();
+    if (pane.forward_stack.empty()) return;
+    pane.back_stack.push_back(pane.current_path);
+    pane.current_path = std::move(pane.forward_stack.back());
+    pane.forward_stack.pop_back();
+    load_pane_directory(pane);
+    refresh_preview();
+}
+
+void MainViewModel::go_up() {
+    const std::string parent = core::PathUtils::parent_path(focused_pane().current_path);
+    if (!parent.empty()) {
+        navigate_to(parent, true);
+    }
+}
+
+void MainViewModel::go_home() {
+    navigate_to("shell:Home", true);
+}
+
+void MainViewModel::refresh_current() {
+    drives_ = shell::ShellEnumerator::list_drives();
+    load_pane_directory(focused_pane());
+    rebuild_sidebar();
+    refresh_preview();
+}
+
+void MainViewModel::select_single(size_t index, bool extend_shift, bool toggle_ctrl) {
+    TabState& pane = focused_pane();
+    if (index >= pane.items.size()) return;
+    pane.focused_index = index;
+
+    if (extend_shift) {
+        pane.selected_indices.clear();
+        const size_t lo = std::min(pane.anchor_index, index);
+        const size_t hi = std::max(pane.anchor_index, index);
+        for (size_t i = lo; i <= hi; ++i) pane.selected_indices.insert(i);
+    } else if (toggle_ctrl) {
+        if (pane.selected_indices.count(index)) pane.selected_indices.erase(index);
+        else pane.selected_indices.insert(index);
+        pane.anchor_index = index;
+    } else {
+        pane.selected_indices.clear();
+        pane.selected_indices.insert(index);
+        pane.anchor_index = index;
+    }
+    refresh_preview();
+}
+
+void MainViewModel::select_all() {
+    TabState& pane = focused_pane();
+    pane.selected_indices.clear();
+    for (size_t i = 0; i < pane.items.size(); ++i) {
+        pane.selected_indices.insert(i);
+    }
+    refresh_preview();
+}
+
+void MainViewModel::clear_selection() {
+    focused_pane().selected_indices.clear();
+    refresh_preview();
+}
+
+void MainViewModel::activate_item(size_t index, bool in_new_tab) {
+    TabState& pane = focused_pane();
+    if (index >= pane.items.size()) return;
+    const auto item = pane.items[index];
+    if (item.is_directory) {
+        if (in_new_tab) new_tab(item.full_path);
+        else navigate_to(item.full_path, true);
+    } else {
+        shell::ShellContextMenuExtractor::execute_shell_command(
+            hwnd_, item.full_path, "", pane.current_path, false);
+    }
+}
+
+std::vector<std::string> MainViewModel::selected_paths() const {
+    const TabState& pane = focused_pane();
+    std::vector<size_t> sorted(pane.selected_indices.begin(), pane.selected_indices.end());
+    std::sort(sorted.begin(), sorted.end());
+    std::vector<std::string> out;
+    out.reserve(sorted.size());
+    for (size_t idx : sorted) {
+        if (idx < pane.items.size()) out.push_back(pane.items[idx].full_path);
+    }
+    return out;
+}
+
+uint64_t MainViewModel::selected_total_bytes() const {
+    const TabState& pane = focused_pane();
+    uint64_t sum = 0;
+    for (size_t idx : pane.selected_indices) {
+        if (idx < pane.items.size() && !pane.items[idx].is_directory) {
+            sum += pane.items[idx].size_bytes;
+        }
+    }
+    return sum;
+}
+
+void MainViewModel::begin_inline_rename() {
+    TabState& pane = focused_pane();
+    if (pane.selected_indices.empty()) return;
+    const size_t idx = *pane.selected_indices.begin();
+    if (idx >= pane.items.size()) return;
+    pane.is_renaming   = true;
+    pane.rename_index  = idx;
+    pane.rename_buffer = pane.items[idx].name;
+}
+
+void MainViewModel::commit_inline_rename() {
+    TabState& pane = focused_pane();
+    if (!pane.is_renaming || pane.rename_index >= pane.items.size()) return;
+    const std::string target = pane.items[pane.rename_index].full_path;
+    const std::string new_name = pane.rename_buffer;
+    pane.is_renaming = false;
+    if (!new_name.empty() && new_name != core::PathUtils::file_name(target)) {
+        const auto res = coordinator_.rename_item(target, new_name);
+        status_message_ = res.success ? ("Renamed to " + new_name) : ("Rename failed: " + res.error_message);
+        refresh_current();
+    }
+}
+
+void MainViewModel::cancel_inline_rename() {
+    focused_pane().is_renaming = false;
+}
+
+void MainViewModel::toggle_sort_column(std::string_view col_id) {
+    TabState& pane = focused_pane();
+    if (pane.sort_spec.column_id == col_id) {
+        pane.sort_spec.ascending = !pane.sort_spec.ascending;
+    } else {
+        pane.sort_spec.column_id = std::string(col_id);
+        pane.sort_spec.ascending = true;
+    }
+    core::FileListEngine::sort_entries(pane.items, pane.sort_spec);
+}
+
+void MainViewModel::toggle_column_visibility(std::string_view col_id) {
+    if (col_id == "name") return; // Name column always visible
+    TabState& pane = focused_pane();
+    for (auto& c : pane.columns) {
+        if (c.id == col_id) {
+            c.visible = !c.visible;
+            break;
+        }
+    }
+}
+
+void MainViewModel::reorder_column(size_t from_idx, size_t to_idx) {
+    TabState& pane = focused_pane();
+    if (from_idx >= pane.columns.size() || to_idx >= pane.columns.size() || from_idx == to_idx) return;
+    auto moved = std::move(pane.columns[from_idx]);
+    pane.columns.erase(pane.columns.begin() + static_cast<ptrdiff_t>(from_idx));
+    pane.columns.insert(pane.columns.begin() + static_cast<ptrdiff_t>(to_idx), std::move(moved));
+}
+
+void MainViewModel::cmd_new_folder() {
+    TabState& pane = focused_pane();
+    if (pane.is_home()) return;
+    const std::string candidate = core::PathUtils::normalize_windows_path(pane.current_path + "\\New Folder");
+    const auto res = coordinator_.create_folder(candidate);
+    if (res.success) {
+        refresh_current();
+        status_message_ = "Created folder";
+    }
+}
+
+void MainViewModel::cmd_new_file() {
+    TabState& pane = focused_pane();
+    if (pane.is_home()) return;
+    const std::string candidate = core::PathUtils::normalize_windows_path(pane.current_path + "\\New Document.txt");
+    const auto res = coordinator_.create_empty_file(candidate);
+    if (res.success) {
+        refresh_current();
+        status_message_ = "Created file";
+    }
+}
+
+void MainViewModel::cmd_copy_selection(bool is_cut) {
+    const auto sel = selected_paths();
+    if (sel.empty()) return;
+    if (shell::Win32ShellFileOperation::clipboard_set_files(hwnd_, sel, is_cut)) {
+        status_message_ = (is_cut ? "Cut " : "Copied ") + std::to_string(sel.size()) + " item(s) to clipboard";
+    }
+}
+
+void MainViewModel::cmd_paste() {
+    TabState& pane = focused_pane();
+    if (pane.is_home()) return;
+    bool is_cut = false;
+    const auto files = shell::Win32ShellFileOperation::clipboard_get_files(hwnd_, &is_cut);
+    if (files.empty()) return;
+
+    const auto res = is_cut
+        ? coordinator_.move_items(files, pane.current_path, core::ConflictResolution::RenameWithSuffix)
+        : coordinator_.copy_items(files, pane.current_path, core::ConflictResolution::RenameWithSuffix);
+    status_message_ = res.success ? "Paste complete" : ("Paste failed: " + res.error_message);
+    refresh_current();
+}
+
+void MainViewModel::cmd_delete_selection(bool permanent) {
+    const auto sel = selected_paths();
+    if (sel.empty()) return;
+    const auto res = coordinator_.delete_items(sel, !permanent);
+    status_message_ = res.success
+        ? (permanent ? "Deleted permanently" : "Moved to Recycle Bin")
+        : ("Delete failed: " + res.error_message);
+    refresh_current();
+}
+
+void MainViewModel::cmd_undo() {
+    if (!coordinator_.can_undo()) {
+        status_message_ = "Nothing to undo";
+        return;
+    }
+    const auto res = coordinator_.undo();
+    status_message_ = res.success ? "Undid last operation" : ("Undo failed: " + res.error_message);
+    refresh_current();
+}
+
+void MainViewModel::cmd_redo() {
+    if (!coordinator_.can_redo()) {
+        status_message_ = "Nothing to redo";
+        return;
+    }
+    const auto res = coordinator_.redo();
+    status_message_ = res.success ? "Redid operation" : ("Redo failed: " + res.error_message);
+    refresh_current();
+}
+
+void MainViewModel::cmd_compress_zip() {
+    const auto sel = selected_paths();
+    if (sel.empty()) return;
+    std::vector<std::filesystem::path> inputs;
+    for (const auto& s : sel) inputs.emplace_back(s);
+
+    const std::string stem = std::filesystem::path(sel.front()).stem().string();
+    const std::filesystem::path out_zip = std::filesystem::path(focused_pane().current_path) / (stem + ".zip");
+    std::string err;
+    if (core::ZipArchive::compress_to_zip(inputs, out_zip, &err)) {
+        status_message_ = "Created " + out_zip.filename().string();
+        refresh_current();
+    } else {
+        status_message_ = "ZIP failed: " + err;
+    }
+}
+
+void MainViewModel::cmd_extract_zip() {
+    const auto sel = selected_paths();
+    if (sel.empty()) return;
+    const std::filesystem::path zip_p(sel.front());
+    const std::filesystem::path dst_dir = std::filesystem::path(focused_pane().current_path) / zip_p.stem();
+    std::string err;
+    if (core::ZipArchive::extract_zip(zip_p, dst_dir, &err)) {
+        status_message_ = "Extracted to " + dst_dir.filename().string();
+        refresh_current();
+    } else {
+        status_message_ = "Extract failed: " + err;
+    }
+}
+
+void MainViewModel::cmd_copy_sha256() {
+    const auto sel = selected_paths();
+    if (sel.empty()) return;
+    std::string hex, err;
+    if (shell::Win32ShellFileOperation::compute_file_sha256(sel.front(), hex, &err)) {
+        shell::Win32ShellFileOperation::clipboard_set_text(hwnd_, hex);
+        status_message_ = "SHA-256 copied: " + hex.substr(0, 16) + "...";
+    } else {
+        status_message_ = "SHA-256 error: " + err;
+    }
+}
+
+void MainViewModel::cmd_copy_path(bool with_quotes, bool name_only) {
+    auto sel = selected_paths();
+    if (sel.empty() && !focused_pane().is_home()) {
+        sel.push_back(focused_pane().current_path);
+    }
+    if (sel.empty()) return;
+    std::string joined;
+    for (size_t i = 0; i < sel.size(); ++i) {
+        if (i > 0) joined += "\r\n";
+        const std::string token = name_only ? core::PathUtils::file_name(sel[i]) : sel[i];
+        joined += with_quotes ? ("\"" + token + "\"") : token;
+    }
+    shell::Win32ShellFileOperation::clipboard_set_text(hwnd_, joined);
+    status_message_ = "Copied path to clipboard";
+}
+
+void MainViewModel::cmd_open_properties() {
+    overlay_ = ActiveOverlay::PropertiesDialog;
+}
+
+void MainViewModel::run_search(std::string_view query_text) {
+    cancel_search();
+    TabState& pane = focused_pane();
+    if (query_text.empty()) {
+        load_pane_directory(pane);
+        return;
+    }
+    pane.in_search_mode    = true;
+    pane.search_query_text = std::string(query_text);
+    const std::string root_dir = pane.is_home()
+        ? shell::ShellEnumerator::user_profile_directory()
+        : pane.current_path;
+    const core::SearchQuery parsed = core::SearchQuery::parse(query_text);
+
+    search_cancel_.store(false);
+    status_message_ = "Searching \"" + std::string(query_text) + "\"...";
+
+    search_thread_ = std::thread([this, root_dir, parsed]() {
+        bool used_index = false;
+        auto found = shell::ShellEnumerator::search_directory(root_dir, parsed, search_cancel_, 1500, &used_index);
+        if (search_cancel_.load()) return;
+
+        {
+            std::lock_guard<std::mutex> lk(search_mutex_);
+            TabState& target = focused_pane();
+            target.items = std::move(found);
+            target.selected_indices.clear();
+            status_message_ = std::to_string(target.items.size()) + " search result(s)" +
+                              (used_index ? " (Windows Search Index)" : " (Background Scan)");
+        }
+        if (repaint_cb_) repaint_cb_();
+    });
+}
+
+void MainViewModel::cancel_search() {
+    search_cancel_.store(true);
+    if (search_thread_.joinable()) {
+        search_thread_.join();
+    }
+}
+
+void MainViewModel::set_address_edit_mode(bool edit) {
+    address_edit_mode_ = edit;
+    if (edit) {
+        const auto& cp = focused_pane().current_path;
+        address_buffer_ = (cp == "shell:Home") ? "" : cp;
+        update_autocomplete();
+    }
+}
+
+void MainViewModel::update_autocomplete() {
+    std::vector<std::string> fs_cands;
+    const std::string expanded = core::PathUtils::expand_env_vars(address_buffer_);
+    const std::string dir_part = (!expanded.empty() && expanded.back() == '\\')
+        ? expanded
+        : core::PathUtils::parent_path(expanded);
+    if (!dir_part.empty() && dir_part.rfind("shell:", 0) != 0) {
+        auto children = shell::ShellEnumerator::enumerate_directory(dir_part, false, false, nullptr);
+        for (const auto& ch : children) {
+            if (ch.is_directory) fs_cands.push_back(ch.full_path);
+        }
+    }
+    autocomplete_items_ = core::PathUtils::suggest_completions(
+        expanded.empty() ? address_buffer_ : expanded,
+        fs_cands,
+        env_.settings().recent_folders,
+        10);
+}
+
+void MainViewModel::rebuild_sidebar() {
+    sidebar_groups_.clear();
+
+    // 1. Quick Access
+    SidebarGroup qa{"quick_access", "Quick Access", false, {}};
+    for (const auto& q : quick_links_) {
+        if (q.target_path == "shell:NetworkPlacesFolder" || q.target_path == "shell:RecycleBinFolder") continue;
+        qa.nodes.push_back({q.label, q.icon, q.target_path, -1.0, ""});
+    }
+    sidebar_groups_.push_back(std::move(qa));
+
+    // 2. Pinned Folders
+    if (!env_.settings().pinned_folders.empty()) {
+        SidebarGroup pin{"pinned", "Pinned", false, {}};
+        for (const auto& pf : env_.settings().pinned_folders) {
+            pin.nodes.push_back({core::PathUtils::file_name(pf), "pin", pf, -1.0, pf});
+        }
+        sidebar_groups_.push_back(std::move(pin));
+    }
+
+    // 3. Drives (with free-space indicator)
+    SidebarGroup drv{"drives", "Drives", false, {}};
+    for (const auto& d : drives_) {
+        const std::string sub = core::FileEntry::format_bytes(d.free_bytes) + " free of " +
+                                core::FileEntry::format_bytes(d.total_bytes);
+        drv.nodes.push_back({d.label, d.is_network ? "network" : "drive", d.root_path, d.used_ratio(), sub});
+    }
+    sidebar_groups_.push_back(std::move(drv));
+
+    // 4. Network & System
+    SidebarGroup sys{"system", "System & Network", false, {
+        {"Network",     "network", "shell:NetworkPlacesFolder", -1.0, ""},
+        {"Recycle Bin", "trash",   "shell:RecycleBinFolder",    -1.0, ""}
+    }};
+    sidebar_groups_.push_back(std::move(sys));
+}
+
+void MainViewModel::refresh_preview() {
+    if (!env_.settings().show_preview_pane) {
+        preview_ = {};
+        return;
+    }
+    const auto sel = selected_paths();
+    if (sel.empty()) {
+        const auto& pane = focused_pane();
+        if (pane.is_home() || pane.current_path.rfind("shell:", 0) == 0) {
+            preview_ = {};
+            return;
+        }
+        preview_ = core::PreviewInspector::inspect_path(std::filesystem::path(pane.current_path));
+        return;
+    }
+
+    const std::string& target = sel.front();
+    const std::string ext = core::PathUtils::extension_lower(target);
+    core::PreviewData plug_prev;
+    if (plugin_host_.try_render_preview(target, ext, plug_prev)) {
+        preview_ = std::move(plug_prev);
+        return;
+    }
+    preview_ = core::PreviewInspector::inspect_path(std::filesystem::path(target));
+}
+
+core::MenuTargetContext MainViewModel::build_menu_context(bool force_background) const {
+    core::MenuTargetContext ctx;
+    const TabState& pane = focused_pane();
+    ctx.current_dir = pane.is_home() ? shell::ShellEnumerator::user_profile_directory() : pane.current_path;
+
+    if (force_background || pane.selected_indices.empty()) {
+        ctx.kind = core::MenuSelectionKind::Background;
+        return ctx;
+    }
+
+    ctx.selected_paths = selected_paths();
+    bool all_files   = true;
+    bool all_folders = true;
+    for (size_t idx : pane.selected_indices) {
+        if (idx < pane.items.size()) {
+            if (pane.items[idx].is_directory) all_files = false;
+            else all_folders = false;
+        }
+    }
+    ctx.selected_all_files   = all_files;
+    ctx.selected_all_folders = all_folders;
+
+    if (ctx.selected_paths.size() == 1) {
+        ctx.kind = all_folders ? core::MenuSelectionKind::SingleFolder : core::MenuSelectionKind::SingleFile;
+    } else {
+        ctx.kind = core::MenuSelectionKind::MultiSelection;
+    }
+    return ctx;
+}
+
+void MainViewModel::open_context_menu_at(int client_x, int client_y, bool background_only) {
+    last_menu_ctx_ = build_menu_context(background_only);
+    const auto plug_items = plugin_host_.query_menu_items(last_menu_ctx_, 15);
+    context_menu_model_ = menu_extractor_.build_menu(
+        hwnd_,
+        last_menu_ctx_,
+        env_.context_menu(),
+        env_.settings().enable_native_shell_menu,
+        plug_items);
+    context_menu_x_    = client_x;
+    context_menu_y_    = client_y;
+    context_menu_open_ = true;
+
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "Context menu opened in %.2f ms (%zu items)",
+                  context_menu_model_.extraction_time_ms, context_menu_model_.items.size());
+    status_message_ = buf;
+}
+
+void MainViewModel::invoke_context_menu_entry(
+    const shell::UnifiedMenuItem& entry,
+    int screen_x,
+    int screen_y) {
+    context_menu_open_ = false;
+    if (entry.disabled || entry.origin == shell::MenuEntryOrigin::Separator) return;
+
+    if (entry.origin == shell::MenuEntryOrigin::NativeShellCom) {
+        menu_extractor_.invoke_native_command(hwnd_, entry.native_cmd_offset, screen_x, screen_y);
+        refresh_current();
+        return;
+    }
+
+    if (entry.origin == shell::MenuEntryOrigin::PluginItem) {
+        plugin_host_.invoke_menu_item(entry.plugin_id, entry.id, last_menu_ctx_);
+        refresh_current();
+        return;
+    }
+
+    if (entry.origin == shell::MenuEntryOrigin::CustomUserJson) {
+        const auto inv = core::ContextMenuConfig::prepare_invocation(entry.custom_spec, last_menu_ctx_);
+        if (inv.is_builtin_action) {
+            if (inv.executable == "builtin:copy_sha256") cmd_copy_sha256();
+            else if (inv.executable == "builtin:copy_path") cmd_copy_path(false, false);
+            else if (inv.executable == "builtin:edit_menu") set_overlay(ActiveOverlay::ContextMenuEditor);
+            return;
+        }
+        shell::ShellContextMenuExtractor::execute_shell_command(
+            hwnd_, inv.executable, inv.arguments, inv.working_directory, inv.run_as_admin);
+        return;
+    }
+
+    if (entry.origin == shell::MenuEntryOrigin::RegistryStaticVerb) {
+        std::string cmd = entry.registry_command_template;
+        const std::string target = last_menu_ctx_.selected_paths.empty()
+            ? last_menu_ctx_.current_dir
+            : last_menu_ctx_.selected_paths.front();
+        size_t p1 = cmd.find("%1");
+        if (p1 != std::string::npos) cmd.replace(p1, 2, target);
+        size_t pv = cmd.find("%V");
+        if (pv != std::string::npos) cmd.replace(pv, 2, target);
+        shell::ShellContextMenuExtractor::execute_shell_command(hwnd_, "cmd.exe", "/c " + cmd, last_menu_ctx_.current_dir, false);
+        return;
+    }
+
+    // BuiltInStandard actions
+    if (entry.id == "std:open") {
+        if (!focused_pane().selected_indices.empty()) activate_item(*focused_pane().selected_indices.begin(), false);
+    } else if (entry.id == "std:open_new_tab") {
+        if (!focused_pane().selected_indices.empty()) activate_item(*focused_pane().selected_indices.begin(), true);
+    } else if (entry.id == "std:pin_quick") {
+        if (!last_menu_ctx_.selected_paths.empty()) {
+            env_.toggle_pinned_folder(last_menu_ctx_.selected_paths.front());
+            rebuild_sidebar();
+        }
+    } else if (entry.id == "std:new_folder") cmd_new_folder();
+    else if (entry.id == "std:new_file") cmd_new_file();
+    else if (entry.id == "std:cut") cmd_copy_selection(true);
+    else if (entry.id == "std:copy") cmd_copy_selection(false);
+    else if (entry.id == "std:paste") cmd_paste();
+    else if (entry.id == "std:zip") cmd_compress_zip();
+    else if (entry.id == "std:unzip") cmd_extract_zip();
+    else if (entry.id == "std:rename") begin_inline_rename();
+    else if (entry.id == "std:delete") cmd_delete_selection(false);
+    else if (entry.id == "std:refresh") refresh_current();
+    else if (entry.id == "std:properties") cmd_open_properties();
+    else if (entry.id == "std:edit_context_menu") set_overlay(ActiveOverlay::ContextMenuEditor);
+}
+
+std::vector<core::CommandItem> MainViewModel::collect_all_commands() const {
+    std::vector<core::CommandItem> cmds = {
+        {"nav:home",              "Go to Home Page",                  "Navigation", "Alt+Home"},
+        {"nav:up",                "Go Up One Directory",              "Navigation", "Alt+Up"},
+        {"nav:back",              "Navigate Back",                    "Navigation", "Alt+Left"},
+        {"nav:forward",           "Navigate Forward",                 "Navigation", "Alt+Right"},
+        {"nav:new_tab",           "Open New Tab",                     "Tabs",       "Ctrl+T"},
+        {"nav:close_tab",         "Close Current Tab",                "Tabs",       "Ctrl+W"},
+        {"nav:duplicate_tab",     "Duplicate Current Tab",            "Tabs",       "Ctrl+D"},
+        {"view:dual_pane",        "Toggle Dual-Pane Split View",      "View",       "F3"},
+        {"view:preview_pane",     "Toggle Preview Pane",              "View",       "Alt+P"},
+        {"view:sidebar",          "Toggle Left Sidebar",              "View",       "Ctrl+B"},
+        {"view:details",          "Switch to Details View",           "View",       "Ctrl+Shift+1"},
+        {"view:list",             "Switch to Compact List View",      "View",       "Ctrl+Shift+2"},
+        {"view:grid",             "Switch to Grid Thumbnails View",   "View",       "Ctrl+Shift+3"},
+        {"view:tiles",            "Switch to Tiles View",             "View",       "Ctrl+Shift+4"},
+        {"view:hidden",           "Toggle Show Hidden Files",         "View",       "Ctrl+H"},
+        {"view:always_on_top",    "Toggle Always on Top",             "Window",     "Ctrl+Shift+T"},
+        {"win:new_window",        "Open New expstrap Window",         "Window",     "Ctrl+N"},
+        {"file:new_folder",       "Create New Folder",                "File",       "Ctrl+Shift+N"},
+        {"file:new_file",         "Create New Empty File",            "File",       ""},
+        {"file:zip",              "Compress Selection to ZIP",        "File",       ""},
+        {"file:unzip",            "Extract Selected ZIP Archive",     "File",       ""},
+        {"file:sha256",           "Copy SHA-256 Checksum",            "File",       ""},
+        {"file:copy_path",        "Copy Full Path",                   "File",       "Ctrl+Shift+C"},
+        {"file:copy_quoted_path", "Copy Path with Quotes",            "File",       ""},
+        {"file:properties",       "Show Properties Dialog",           "File",       "Alt+Enter"},
+        {"edit:context_menu",     "Open Context Menu Editor",         "Customize",  ""},
+        {"edit:theme_editor",     "Open Theme Editor",                "Theme",      ""},
+        {"setup:first_run",       "Re-open Quick Setup Overlay",      "Settings",   ""},
+    };
+
+    for (const auto& t : env_.themes()) {
+        cmds.push_back({"theme:" + t.id, "Apply Theme: " + t.name, "Theme", ""});
+    }
+    for (const auto& c : env_.context_menu().items) {
+        if (c.enabled) {
+            cmds.push_back({"custom:" + c.id, c.label, "Context Menu", ""});
+        }
+    }
+    for (auto& pc : plugin_host_.query_commands()) {
+        cmds.push_back(std::move(pc));
+    }
+    return cmds;
+}
+
+void MainViewModel::set_overlay(ActiveOverlay ov) {
+    overlay_ = ov;
+    if (ov == ActiveOverlay::CommandPalette) {
+        palette_query_.clear();
+        palette_selected_ = 0;
+        update_palette_results();
+    }
+}
+
+void MainViewModel::update_palette_results() {
+    palette_results_ = core::FuzzyMatcher::filter_and_rank(palette_query_, collect_all_commands(), 25);
+    if (palette_selected_ >= palette_results_.size()) {
+        palette_selected_ = 0;
+    }
+}
+
+void MainViewModel::execute_command_by_id(std::string_view cmd_id) {
+    overlay_ = ActiveOverlay::None;
+
+    if (cmd_id == "nav:home") go_home();
+    else if (cmd_id == "nav:up") go_up();
+    else if (cmd_id == "nav:back") go_back();
+    else if (cmd_id == "nav:forward") go_forward();
+    else if (cmd_id == "nav:new_tab") new_tab("shell:Home");
+    else if (cmd_id == "nav:close_tab") close_tab(active_tab_);
+    else if (cmd_id == "nav:duplicate_tab") duplicate_tab(active_tab_);
+    else if (cmd_id == "view:dual_pane") toggle_dual_pane();
+    else if (cmd_id == "view:preview_pane") {
+        env_.settings().show_preview_pane = !env_.settings().show_preview_pane;
+        env_.save_settings();
+        refresh_preview();
+    } else if (cmd_id == "view:sidebar") {
+        env_.settings().show_sidebar = !env_.settings().show_sidebar;
+        env_.save_settings();
+    } else if (cmd_id == "view:details") focused_pane().view_mode = core::ViewMode::Details;
+    else if (cmd_id == "view:list")    focused_pane().view_mode = core::ViewMode::List;
+    else if (cmd_id == "view:grid")    focused_pane().view_mode = core::ViewMode::Grid;
+    else if (cmd_id == "view:tiles")   focused_pane().view_mode = core::ViewMode::Tiles;
+    else if (cmd_id == "view:hidden") {
+        env_.settings().show_hidden_files = !env_.settings().show_hidden_files;
+        env_.save_settings();
+        refresh_current();
+    } else if (cmd_id == "view:always_on_top") {
+        env_.settings().always_on_top = !env_.settings().always_on_top;
+        env_.save_settings();
+#if defined(_WIN32)
+        if (hwnd_) {
+            SetWindowPos(static_cast<HWND>(hwnd_),
+                         env_.settings().always_on_top ? HWND_TOPMOST : HWND_NOTOPMOST,
+                         0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        }
+#endif
+    } else if (cmd_id == "win:new_window") {
+#if defined(_WIN32)
+        wchar_t self_exe[4096]{};
+        if (GetModuleFileNameW(nullptr, self_exe, 4096) > 0) {
+            ShellExecuteW(nullptr, L"open", self_exe, nullptr, nullptr, SW_SHOWNORMAL);
+        }
+#endif
+    } else if (cmd_id == "file:new_folder") cmd_new_folder();
+    else if (cmd_id == "file:new_file") cmd_new_file();
+    else if (cmd_id == "file:zip") cmd_compress_zip();
+    else if (cmd_id == "file:unzip") cmd_extract_zip();
+    else if (cmd_id == "file:sha256") cmd_copy_sha256();
+    else if (cmd_id == "file:copy_path") cmd_copy_path(false, false);
+    else if (cmd_id == "file:copy_quoted_path") cmd_copy_path(true, false);
+    else if (cmd_id == "file:properties") cmd_open_properties();
+    else if (cmd_id == "edit:context_menu") set_overlay(ActiveOverlay::ContextMenuEditor);
+    else if (cmd_id == "edit:theme_editor") set_overlay(ActiveOverlay::ThemeEditor);
+    else if (cmd_id == "setup:first_run") set_overlay(ActiveOverlay::FirstRunSetup);
+    else if (cmd_id.rfind("theme:", 0) == 0) {
+        if (env_.set_active_theme(cmd_id.substr(6))) {
+            env_.save_settings();
+            status_message_ = "Switched theme to " + env_.active_theme().name;
+        }
+    } else if (cmd_id.rfind("custom:", 0) == 0) {
+        const std::string cid(cmd_id.substr(7));
+        for (const auto& item : env_.context_menu().items) {
+            if (item.id == cid) {
+                shell::UnifiedMenuItem u;
+                u.origin = shell::MenuEntryOrigin::CustomUserJson;
+                u.custom_spec = item;
+                last_menu_ctx_ = build_menu_context(false);
+                invoke_context_menu_entry(u, 0, 0);
+                break;
+            }
+        }
+    } else if (cmd_id.rfind("plugin:", 0) == 0) {
+        plugin_host_.invoke_command(cmd_id, build_menu_context(false));
+        refresh_current();
+    }
+}
+
+void MainViewModel::set_status_message(std::string msg) {
+    status_message_ = std::move(msg);
+}
+
+uint64_t MainViewModel::current_drive_free_bytes() const {
+    const std::string& p = focused_pane().current_path;
+    if (p.size() >= 2 && p[1] == ':') {
+        for (const auto& d : drives_) {
+            if (!d.root_path.empty() && d.root_path[0] == p[0]) return d.free_bytes;
+        }
+    }
+    return drives_.empty() ? 0 : drives_.front().free_bytes;
+}
+
+void MainViewModel::persist_session() {
+    services::SessionState s;
+    for (const auto& t : tabs_) s.tab_paths.push_back(t.current_path);
+    s.active_tab          = active_tab_;
+    s.dual_pane           = dual_pane_;
+    s.secondary_pane_path = secondary_pane_.current_path;
+    env_.save_session(s);
+    env_.save_settings();
+}
+
+} // namespace expstrap::vm

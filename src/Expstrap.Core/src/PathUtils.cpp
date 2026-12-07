@@ -66,6 +66,12 @@ std::string to_lower_ascii(std::string_view sv) {
     return out;
 }
 
+bool same_windows_path_ci(std::string_view a, std::string_view b) {
+    // Normalize both sides then compare ASCII case-insensitively (drive letters, separators).
+    return to_lower_ascii(PathUtils::normalize_windows_path(a)) ==
+           to_lower_ascii(PathUtils::normalize_windows_path(b));
+}
+
 std::string_view trim_sv(std::string_view sv) noexcept {
     while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) {
         sv.remove_prefix(1);
@@ -294,8 +300,12 @@ std::string read_user_shell_folder(const wchar_t* value_name) {
 
 /// Resolve the REAL known folder (redirected / OneDrive-KFM / localized Windows).
 /// Only if every API failed does it fall back to a profile-relative guess.
-std::string resolve_known_folder(const KnownFolderSpec& spec, const std::string& profile_base) {
+/// `allow_known_folder_api` is false when the caller supplied a custom profile root that is NOT the
+/// current machine's — there the join must be deterministic (and machine-independent) instead.
+std::string resolve_known_folder(const KnownFolderSpec& spec, const std::string& profile_base,
+                                 bool allow_known_folder_api) {
 #if defined(_WIN32)
+    if (allow_known_folder_api) {
     const GUID guid = {spec.guid.a, spec.guid.b, spec.guid.c,
                        {spec.guid.d[0], spec.guid.d[1], spec.guid.d[2], spec.guid.d[3],
                         spec.guid.d[4], spec.guid.d[5], spec.guid.d[6], spec.guid.d[7]}};
@@ -307,8 +317,10 @@ std::string resolve_known_folder(const KnownFolderSpec& spec, const std::string&
     }
     std::string out = read_user_shell_folder(spec.reg_value);
     if (!out.empty()) return PathUtils::normalize_windows_path(out);
+    }
 #else
     (void)spec;
+    (void)allow_known_folder_api;
 #endif
     if (profile_base.empty()) return {};
     if (spec.fallback_sub[0] == '\0') return profile_base;
@@ -344,8 +356,11 @@ std::string PathUtils::resolve_shell_uri(std::string_view input, std::string_vie
     const std::string base = user_profile_dir.empty()
         ? profile_directory_fallback()
         : normalize_windows_path(user_profile_dir);
-
-    auto known = [&](const KnownFolderSpec& spec) { return resolve_known_folder(spec, base); };
+    // Only consult SHGetKnownFolderPath when the base IS the current machine's profile (or was
+    // left empty). A caller-supplied profile root that differs from the machine's own is an
+    // explicit alternate base — join under it deterministically (machine-independent result).
+    const bool base_is_machine_profile = same_windows_path_ci(base, profile_directory_fallback());
+    auto known = [&](const KnownFolderSpec& spec) { return resolve_known_folder(spec, base, base_is_machine_profile); };
 
     if (lower == "home" || lower == "home:" || lower == "shell:home") {
         return "shell:Home";

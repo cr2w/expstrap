@@ -97,6 +97,7 @@ jobs:
     runs-on: windows-latest
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
     steps:
       - name: Download x64 & arm64 artifacts
         uses: actions/download-artifact@v4
@@ -118,11 +119,26 @@ jobs:
           $sumsText = ($sums -join "`n") + "`n"
           Set-Content -Path release_out/SHA256SUMS.txt -Value $sumsText -NoNewline -Encoding utf8
 
-          $assets = Get-ChildItem -Path release_out -Include "*.zip", "*.sha256", "SHA256SUMS.txt" -Recurse | Select-Object -ExpandProperty FullName
+          # Rewrite checksum block in RELEASE_NOTES.md so both x64 and arm64 + src hashes are listed!
+          $notesRaw = Get-Content release_out/RELEASE_NOTES.md -Raw
+          $notesUpdated = [regex]::Replace($notesRaw, '(?s)### SHA-256 Checksums.*$', "### SHA-256 Checksums`n``````text`n$sumsText``````")
+          Set-Content -Path release_out/RELEASE_NOTES.md -Value $notesUpdated -Encoding utf8
+
+          $assets = @(Get-ChildItem -Path release_out -Recurse -File | Where-Object {
+            $_.Extension -in @(".zip", ".sha256") -or $_.Name -eq "SHA256SUMS.txt"
+          } | Select-Object -ExpandProperty FullName)
+
+          $ErrorActionPreference = "Continue"
           gh release view $tag *> $null
-          if ($LASTEXITCODE -eq 0) {
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = "Stop"
+
+          if ($exists) {
             gh release upload $tag @assets --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
             gh release edit $tag --title "expstrap $ver" --notes-file release_out/RELEASE_NOTES.md --prerelease
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit failed" }
           } else {
             gh release create $tag @assets --target "${{ github.sha }}" --title "expstrap $ver" --notes-file release_out/RELEASE_NOTES.md --prerelease
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
           }

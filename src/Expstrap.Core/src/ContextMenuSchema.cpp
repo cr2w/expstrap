@@ -1,0 +1,309 @@
+#include "Expstrap/Core/ContextMenuSchema.hpp"
+#include "Expstrap/Core/PathUtils.hpp"
+
+#include <algorithm>
+#include <cctype>
+
+namespace expstrap::core {
+
+namespace {
+
+std::string lower_ascii(std::string_view sv) {
+    std::string s(sv.size(), '\0');
+    for (size_t i = 0; i < sv.size(); ++i) {
+        const char c = sv[i];
+        s[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+    }
+    return s;
+}
+
+void replace_all(std::string& target, std::string_view token, std::string_view replacement) {
+    if (token.empty()) return;
+    size_t pos = 0;
+    while ((pos = target.find(token, pos)) != std::string::npos) {
+        target.replace(pos, token.size(), replacement);
+        pos += replacement.size();
+    }
+}
+
+std::string quote_if_needed(std::string_view path) {
+    if (path.find(' ') != std::string_view::npos && (path.empty() || path.front() != '"')) {
+        std::string quoted;
+        quoted.reserve(path.size() + 2);
+        quoted.push_back('"');
+        quoted.append(path);
+        quoted.push_back('"');
+        return quoted;
+    }
+    return std::string(path);
+}
+
+} // namespace
+
+bool CustomMenuItem::matches(
+    const MenuTargetContext& ctx,
+    std::function<bool(std::string_view)> binary_exists) const {
+    if (!enabled) return false;
+    if (!detect_path.empty() && binary_exists && !binary_exists(detect_path)) {
+        return false;
+    }
+
+    const std::string m = lower_ascii(match);
+    if (m.empty() || m == "*" || m == "any" || m == "all") {
+        return true;
+    }
+
+    // Comma or pipe separated rule tokens
+    size_t pos = 0;
+    while (pos <= m.size()) {
+        const size_t sep = m.find_first_of(";|,", pos);
+        std::string_view tok = (sep == std::string::npos)
+            ? std::string_view(m).substr(pos)
+            : std::string_view(m).substr(pos, sep - pos);
+        while (!tok.empty() && tok.front() == ' ') tok.remove_prefix(1);
+        while (!tok.empty() && tok.back() == ' ') tok.remove_suffix(1);
+
+        if (tok == "background" && ctx.kind == MenuSelectionKind::Background) return true;
+        if (tok == "folder" && (ctx.kind == MenuSelectionKind::SingleFolder ||
+            (ctx.kind == MenuSelectionKind::MultiSelection && ctx.selected_all_folders))) {
+            return true;
+        }
+        if (tok == "file" && (ctx.kind == MenuSelectionKind::SingleFile ||
+            (ctx.kind == MenuSelectionKind::MultiSelection && ctx.selected_all_files))) {
+            return true;
+        }
+        if (tok.find('*') != std::string_view::npos || tok.find('?') != std::string_view::npos) {
+            if (!ctx.selected_paths.empty() && ctx.kind != MenuSelectionKind::Background &&
+                ctx.kind != MenuSelectionKind::SingleFolder) {
+                bool all_glob = true;
+                for (const auto& sp : ctx.selected_paths) {
+                    if (!PathUtils::glob_match(tok, PathUtils::file_name(sp))) {
+                        all_glob = false;
+                        break;
+                    }
+                }
+                if (all_glob) return true;
+            }
+        }
+
+        if (sep == std::string::npos) break;
+        pos = sep + 1;
+    }
+    return false;
+}
+
+bool ContextMenuConfig::from_json(const JsonValue& root, ContextMenuConfig& out, std::string* error_out) {
+    if (!root.is_object()) {
+        if (error_out) *error_out = "contextmenu.json root must be a JSON object";
+        return false;
+    }
+    if (!root.contains("items") || !root.get("items").is_array()) {
+        if (error_out) *error_out = "contextmenu.json must contain an 'items' array";
+        return false;
+    }
+
+    ContextMenuConfig cfg;
+    cfg.schema_version = static_cast<int>(root.get_int64("schemaVersion", 1));
+    const auto& arr = root.get("items").as_array();
+
+    for (size_t i = 0; i < arr.size(); ++i) {
+        const auto& elem = arr[i];
+        if (!elem.is_object()) {
+            if (error_out) *error_out = "Item at index " + std::to_string(i) + " must be an object";
+            return false;
+        }
+        CustomMenuItem item;
+        item.id              = elem.get_string("id", "custom_" + std::to_string(i));
+        item.label           = elem.get_string("label");
+        item.icon            = elem.get_string("icon");
+        item.command         = elem.get_string("command");
+        item.args            = elem.get_string("args");
+        item.working_dir     = elem.get_string("workingDir");
+        item.match           = elem.get_string("match", "*");
+        item.detect_path     = elem.get_string("detectPath");
+        item.run_as_admin    = elem.get_bool("runAsAdmin", elem.get_bool("run_as_admin", false));
+        item.enabled         = elem.get_bool("enabled", true);
+        item.separator_after = elem.get_bool("separatorAfter", false);
+
+        if (item.label.empty() || item.command.empty()) {
+            if (error_out) *error_out = "Item at index " + std::to_string(i) + " requires non-empty 'label' and 'command'";
+            return false;
+        }
+        cfg.items.push_back(std::move(item));
+    }
+
+    out = std::move(cfg);
+    return true;
+}
+
+bool ContextMenuConfig::from_json_string(std::string_view json_text, ContextMenuConfig& out, std::string* error_out) {
+    JsonValue root;
+    if (!JsonValue::parse(json_text, root, error_out)) {
+        return false;
+    }
+    return from_json(root, out, error_out);
+}
+
+JsonValue ContextMenuConfig::to_json() const {
+    JsonValue root = JsonValue::Object{};
+    root["schemaVersion"] = schema_version;
+    JsonValue::Array arr;
+    for (const auto& item : items) {
+        JsonValue obj = JsonValue::Object{};
+        obj["id"]             = item.id;
+        obj["label"]          = item.label;
+        obj["icon"]           = item.icon;
+        obj["command"]        = item.command;
+        obj["args"]           = item.args;
+        obj["workingDir"]     = item.working_dir;
+        obj["match"]          = item.match;
+        if (!item.detect_path.empty()) obj["detectPath"] = item.detect_path;
+        obj["runAsAdmin"]     = item.run_as_admin;
+        obj["enabled"]        = item.enabled;
+        obj["separatorAfter"] = item.separator_after;
+        arr.push_back(std::move(obj));
+    }
+    root["items"] = std::move(arr);
+    return root;
+}
+
+std::string ContextMenuConfig::to_json_string(int indent) const {
+    return to_json().dump(indent);
+}
+
+std::string ContextMenuConfig::expand_placeholders(std::string_view tmpl, const MenuTargetContext& ctx) {
+    std::string primary_path = ctx.selected_paths.empty() ? ctx.current_dir : ctx.selected_paths.front();
+    std::string dir_path = ctx.current_dir;
+    if (dir_path.empty() && !primary_path.empty()) {
+        dir_path = (ctx.kind == MenuSelectionKind::SingleFolder || ctx.kind == MenuSelectionKind::Background)
+            ? primary_path
+            : PathUtils::parent_path(primary_path);
+    }
+
+    std::string joined_paths;
+    for (size_t i = 0; i < ctx.selected_paths.size(); ++i) {
+        if (i > 0) joined_paths.push_back(' ');
+        joined_paths += quote_if_needed(ctx.selected_paths[i]);
+    }
+    if (joined_paths.empty() && !primary_path.empty()) {
+        joined_paths = quote_if_needed(primary_path);
+    }
+
+    const std::string name = PathUtils::file_name(primary_path);
+    const std::string ext  = PathUtils::extension_lower(primary_path);
+    const std::string count_str = std::to_string(ctx.selected_paths.size());
+
+    std::string res(tmpl);
+    replace_all(res, "{path}", primary_path);
+    replace_all(res, "{paths}", joined_paths);
+    replace_all(res, "{dir}", dir_path);
+    replace_all(res, "{name}", name);
+    replace_all(res, "{ext}", ext);
+    replace_all(res, "{selectionCount}", count_str);
+    replace_all(res, "{selection_count}", count_str);
+    return res;
+}
+
+ExpandedCommand ContextMenuConfig::prepare_invocation(const CustomMenuItem& item, const MenuTargetContext& ctx) {
+    ExpandedCommand out;
+    out.executable        = PathUtils::expand_env_vars(expand_placeholders(item.command, ctx));
+    out.arguments         = PathUtils::expand_env_vars(expand_placeholders(item.args, ctx));
+    out.working_directory = PathUtils::expand_env_vars(
+        expand_placeholders(item.working_dir.empty() ? "{dir}" : item.working_dir, ctx));
+    out.run_as_admin      = item.run_as_admin;
+    out.is_builtin_action = (out.executable.rfind("builtin:", 0) == 0);
+    return out;
+}
+
+ContextMenuConfig ContextMenuConfig::seeded_defaults() {
+    ContextMenuConfig cfg;
+    cfg.schema_version = 1;
+
+    cfg.items.push_back({
+        "notepadpp",
+        "Edit with Notepad++",
+        "edit",
+        "C:\\Program Files\\Notepad++\\notepad++.exe",
+        "\"{path}\"",
+        "{dir}",
+        "file",
+        "C:\\Program Files\\Notepad++\\notepad++.exe",
+        false,
+        true,
+        false
+    });
+
+    cfg.items.push_back({
+        "open_terminal",
+        "Open in Terminal Here",
+        "terminal",
+        "wt.exe",
+        "-d \"{dir}\"",
+        "{dir}",
+        "folder;background",
+        "",
+        false,
+        true,
+        false
+    });
+
+    cfg.items.push_back({
+        "open_vscode",
+        "Open in VS Code",
+        "code",
+        "code",
+        "\"{path}\"",
+        "{dir}",
+        "file;folder;background",
+        "",
+        false,
+        true,
+        true
+    });
+
+    cfg.items.push_back({
+        "copy_sha256",
+        "Copy SHA-256",
+        "hash",
+        "builtin:copy_sha256",
+        "{path}",
+        "{dir}",
+        "file",
+        "",
+        false,
+        true,
+        false
+    });
+
+    cfg.items.push_back({
+        "copy_path",
+        "Copy Path",
+        "copy",
+        "builtin:copy_path",
+        "{path}",
+        "{dir}",
+        "file;folder;background",
+        "",
+        false,
+        true,
+        false
+    });
+
+    cfg.items.push_back({
+        "open_in_explorer",
+        "Open in Windows Explorer",
+        "folder",
+        "explorer.exe",
+        "/select,\"{path}\"",
+        "{dir}",
+        "file;folder;background",
+        "",
+        false,
+        true,
+        false
+    });
+
+    return cfg;
+}
+
+} // namespace expstrap::core

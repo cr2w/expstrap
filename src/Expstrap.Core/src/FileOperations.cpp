@@ -1,0 +1,1055 @@
+#include "Expstrap/Core/FileOperations.hpp"
+#include "Expstrap/Core/PathUtils.hpp"
+
+#include <array>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <fstream>
+
+namespace expstrap::core {
+
+namespace {
+
+std::filesystem::path resolve_conflict_path(const std::filesystem::path& candidate) {
+    if (!std::filesystem::exists(candidate)) return candidate;
+    const std::string stem = candidate.stem().string();
+    const std::string ext  = candidate.extension().string();
+    const auto parent      = candidate.parent_path();
+    for (int i = 1; i < 10000; ++i) {
+        auto next = parent / (stem + " (" + std::to_string(i) + ")" + ext);
+        if (!std::filesystem::exists(next)) return next;
+    }
+    return candidate;
+}
+
+uint32_t crc32_compute(const uint8_t* data, size_t len) noexcept {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; ++b) {
+            const uint32_t mask = -(crc & 1u);
+            crc = (crc >> 1) ^ (0xEDB88320u & mask);
+        }
+    }
+    return ~crc;
+}
+
+void write_le16(std::ostream& os, uint16_t v) {
+    const uint8_t b[2] = {static_cast<uint8_t>(v & 0xFFu), static_cast<uint8_t>((v >> 8) & 0xFFu)};
+    os.write(reinterpret_cast<const char*>(b), 2);
+}
+
+void write_le32(std::ostream& os, uint32_t v) {
+    const uint8_t b[4] = {
+        static_cast<uint8_t>(v & 0xFFu),
+        static_cast<uint8_t>((v >> 8) & 0xFFu),
+        static_cast<uint8_t>((v >> 16) & 0xFFu),
+        static_cast<uint8_t>((v >> 24) & 0xFFu)
+    };
+    os.write(reinterpret_cast<const char*>(b), 4);
+}
+
+uint16_t read_le16(const uint8_t* p) noexcept {
+    return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
+}
+
+uint32_t read_le32(const uint8_t* p) noexcept {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+// Minimal RFC 1951 inflate implementation so ZipArchive::extract_zip handles both STORE (0) and DEFLATE (8)
+class BitReader {
+public:
+    BitReader(const uint8_t* data, size_t size) noexcept : data_(data), size_(size) {}
+
+    uint32_t read_bits(int count) noexcept {
+        uint32_t out = 0;
+        for (int i = 0; i < count; ++i) {
+            if (bit_pos_ >= size_ * 8) return 0;
+            const size_t byte_idx = bit_pos_ >> 3;
+            const int bit_idx = static_cast<int>(bit_pos_ & 7u);
+            out |= static_cast<uint32_t>((data_[byte_idx] >> bit_idx) & 1u) << i;
+            ++bit_pos_;
+        }
+        return out;
+    }
+
+    void align_byte() noexcept {
+        bit_pos_ = (bit_pos_ + 7u) & ~size_t(7u);
+    }
+
+    bool eof() const noexcept { return bit_pos_ >= size_ * 8; }
+
+private:
+    const uint8_t* data_;
+    size_t size_;
+    size_t bit_pos_ = 0;
+};
+
+struct HuffTable {
+    std::array<int, 16> counts{};
+    std::vector<int> symbols;
+
+    bool build(const int* lengths, int num_syms) {
+        counts.fill(0);
+        for (int i = 0; i < num_syms; ++i) {
+            if (lengths[i] < 0 || lengths[i] > 15) return false;
+            if (lengths[i] > 0) counts[lengths[i]]++;
+        }
+        std::array<int, 16> offs{};
+        int sum = 0;
+        for (int len = 1; len <= 15; ++len) {
+            offs[len] = sum;
+            sum += counts[len];
+        }
+        symbols.assign(static_cast<size_t>(sum), 0);
+        for (int sym = 0; sym < num_syms; ++sym) {
+            const int len = lengths[sym];
+            if (len > 0) symbols[offs[len]++] = sym;
+        }
+        return true;
+    }
+
+    int decode(BitReader& br) const noexcept {
+        int code = 0;
+        int first = 0;
+        int index = 0;
+        for (int len = 1; len <= 15; ++len) {
+            code |= static_cast<int>(br.read_bits(1));
+            const int count = counts[len];
+            if (code - count < first) {
+                return symbols[static_cast<size_t>(index + (code - first))];
+            }
+            index += count;
+            first += count;
+            first <<= 1;
+            code <<= 1;
+        }
+        return -1;
+    }
+};
+
+bool inflate_raw_deflate(const uint8_t* src, size_t src_len, std::vector<uint8_t>& out) {
+    static const int kLenBase[29] = {
+        3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258
+    };
+    static const int kLenExtra[29] = {
+        0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0
+    };
+    static const int kDistBase[30] = {
+        1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,
+        1025,1537,2049,3073,4097,6145,8193,12289,16385,24577
+    };
+    static const int kDistExtra[30] = {
+        0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13
+    };
+    static const int kCodeOrder[19] = {
+        16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15
+    };
+
+    BitReader br(src, src_len);
+    uint32_t bfinal = 0;
+    do {
+        bfinal = br.read_bits(1);
+        const uint32_t btype = br.read_bits(2);
+        if (btype == 0) {
+            br.align_byte();
+            const uint32_t len = br.read_bits(16);
+            const uint32_t nlen = br.read_bits(16);
+            if ((len ^ 0xFFFFu) != nlen) return false;
+            for (uint32_t i = 0; i < len; ++i) {
+                out.push_back(static_cast<uint8_t>(br.read_bits(8)));
+            }
+        } else if (btype == 1 || btype == 2) {
+            HuffTable litlen, dist;
+            if (btype == 1) {
+                int ll[288], dd[32];
+                for (int i = 0; i <= 143; ++i) ll[i] = 8;
+                for (int i = 144; i <= 255; ++i) ll[i] = 9;
+                for (int i = 256; i <= 279; ++i) ll[i] = 7;
+                for (int i = 280; i <= 287; ++i) ll[i] = 8;
+                for (int i = 0; i < 32; ++i) dd[i] = 5;
+                litlen.build(ll, 288);
+                dist.build(dd, 32);
+            } else {
+                const int hlit  = static_cast<int>(br.read_bits(5)) + 257;
+                const int hdist = static_cast<int>(br.read_bits(5)) + 1;
+                const int hclen = static_cast<int>(br.read_bits(4)) + 4;
+                int clen[19]{};
+                for (int i = 0; i < hclen; ++i) {
+                    clen[kCodeOrder[i]] = static_cast<int>(br.read_bits(3));
+                }
+                HuffTable code_tbl;
+                if (!code_tbl.build(clen, 19)) return false;
+                std::vector<int> lengths(static_cast<size_t>(hlit + hdist), 0);
+                int idx = 0;
+                while (idx < hlit + hdist) {
+                    const int sym = code_tbl.decode(br);
+                    if (sym < 0) return false;
+                    if (sym < 16) {
+                        lengths[idx++] = sym;
+                    } else if (sym == 16) {
+                        if (idx == 0) return false;
+                        const int rep = static_cast<int>(br.read_bits(2)) + 3;
+                        const int prev = lengths[idx - 1];
+                        for (int r = 0; r < rep && idx < hlit + hdist; ++r) lengths[idx++] = prev;
+                    } else if (sym == 17) {
+                        const int rep = static_cast<int>(br.read_bits(3)) + 3;
+                        for (int r = 0; r < rep && idx < hlit + hdist; ++r) lengths[idx++] = 0;
+                    } else if (sym == 18) {
+                        const int rep = static_cast<int>(br.read_bits(7)) + 11;
+                        for (int r = 0; r < rep && idx < hlit + hdist; ++r) lengths[idx++] = 0;
+                    }
+                }
+                if (!litlen.build(lengths.data(), hlit)) return false;
+                if (!dist.build(lengths.data() + hlit, hdist)) return false;
+            }
+
+            while (true) {
+                const int sym = litlen.decode(br);
+                if (sym < 0) return false;
+                if (sym < 256) {
+                    out.push_back(static_cast<uint8_t>(sym));
+                } else if (sym == 256) {
+                    break;
+                } else {
+                    const int li = sym - 257;
+                    if (li < 0 || li >= 29) return false;
+                    const int length = kLenBase[li] + static_cast<int>(br.read_bits(kLenExtra[li]));
+                    const int di = dist.decode(br);
+                    if (di < 0 || di >= 30) return false;
+                    const size_t distance = static_cast<size_t>(kDistBase[di] + static_cast<int>(br.read_bits(kDistExtra[di])));
+                    if (distance == 0 || distance > out.size()) return false;
+                    for (int k = 0; k < length; ++k) {
+                        out.push_back(out[out.size() - distance]);
+                    }
+                }
+            }
+        } else {
+            return false;
+        }
+    } while (!bfinal);
+    return true;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// FileOperationCoordinator
+// ---------------------------------------------------------------------------
+
+FileOpResult FileOperationCoordinator::copy_items(
+    const std::vector<std::string>& sources,
+    std::string_view destination_dir,
+    ConflictResolution policy,
+    FileOpProgressCallback progress) {
+    auto res = backend_.copy_items(sources, destination_dir, policy, std::move(progress));
+    if (res.success && !res.produced_paths.empty()) {
+        UndoRecord rec;
+        rec.kind = UndoActionKind::CopyCreated;
+        rec.source_paths = sources;
+        rec.result_paths = res.produced_paths;
+        rec.target_dir = std::string(destination_dir);
+        undo_stack_.push_back(std::move(rec));
+        redo_stack_.clear();
+    }
+    return res;
+}
+
+FileOpResult FileOperationCoordinator::move_items(
+    const std::vector<std::string>& sources,
+    std::string_view destination_dir,
+    ConflictResolution policy,
+    FileOpProgressCallback progress) {
+    const std::string orig_dir = sources.empty() ? std::string{} : PathUtils::parent_path(sources.front());
+    auto res = backend_.move_items(sources, destination_dir, policy, std::move(progress));
+    if (res.success && !res.produced_paths.empty()) {
+        UndoRecord rec;
+        rec.kind = UndoActionKind::MovedItems;
+        rec.source_paths = sources;
+        rec.result_paths = res.produced_paths;
+        rec.original_dir = orig_dir;
+        rec.target_dir = std::string(destination_dir);
+        undo_stack_.push_back(std::move(rec));
+        redo_stack_.clear();
+    }
+    return res;
+}
+
+FileOpResult FileOperationCoordinator::delete_items(
+    const std::vector<std::string>& targets,
+    bool recycle_bin,
+    FileOpProgressCallback progress) {
+    return backend_.delete_items(targets, recycle_bin, std::move(progress));
+}
+
+FileOpResult FileOperationCoordinator::rename_item(std::string_view target_path, std::string_view new_leaf_name) {
+    const std::string old_leaf = PathUtils::file_name(target_path);
+    auto res = backend_.rename_item(target_path, new_leaf_name);
+    if (res.success && !res.produced_paths.empty()) {
+        UndoRecord rec;
+        rec.kind = UndoActionKind::RenamedItem;
+        rec.source_paths = {std::string(target_path)};
+        rec.result_paths = res.produced_paths;
+        rec.old_name = old_leaf;
+        rec.new_name = std::string(new_leaf_name);
+        undo_stack_.push_back(std::move(rec));
+        redo_stack_.clear();
+    }
+    return res;
+}
+
+FileOpResult FileOperationCoordinator::create_folder(std::string_view folder_path) {
+    auto res = backend_.create_folder(folder_path);
+    if (res.success) {
+        UndoRecord rec;
+        rec.kind = UndoActionKind::CreatedFolder;
+        rec.result_paths = res.produced_paths.empty()
+            ? std::vector<std::string>{std::string(folder_path)}
+            : res.produced_paths;
+        undo_stack_.push_back(std::move(rec));
+        redo_stack_.clear();
+    }
+    return res;
+}
+
+FileOpResult FileOperationCoordinator::create_empty_file(std::string_view file_path) {
+    auto res = backend_.create_empty_file(file_path);
+    if (res.success) {
+        UndoRecord rec;
+        rec.kind = UndoActionKind::CreatedFile;
+        rec.result_paths = res.produced_paths.empty()
+            ? std::vector<std::string>{std::string(file_path)}
+            : res.produced_paths;
+        undo_stack_.push_back(std::move(rec));
+        redo_stack_.clear();
+    }
+    return res;
+}
+
+FileOpResult FileOperationCoordinator::undo() {
+    if (undo_stack_.empty()) {
+        return {false, false, "Nothing to undo", {}};
+    }
+    UndoRecord rec = std::move(undo_stack_.back());
+    undo_stack_.pop_back();
+
+    FileOpResult res;
+    switch (rec.kind) {
+        case UndoActionKind::CopyCreated:
+        case UndoActionKind::CreatedFolder:
+        case UndoActionKind::CreatedFile:
+            res = backend_.delete_items(rec.result_paths, true);
+            break;
+        case UndoActionKind::MovedItems:
+            res = backend_.move_items(rec.result_paths, rec.original_dir, ConflictResolution::Overwrite);
+            break;
+        case UndoActionKind::RenamedItem:
+            if (!rec.result_paths.empty()) {
+                res = backend_.rename_item(rec.result_paths.front(), rec.old_name);
+            }
+            break;
+    }
+    if (res.success) {
+        redo_stack_.push_back(std::move(rec));
+    }
+    return res;
+}
+
+FileOpResult FileOperationCoordinator::redo() {
+    if (redo_stack_.empty()) {
+        return {false, false, "Nothing to redo", {}};
+    }
+    UndoRecord rec = std::move(redo_stack_.back());
+    redo_stack_.pop_back();
+
+    FileOpResult res;
+    switch (rec.kind) {
+        case UndoActionKind::CopyCreated:
+            res = backend_.copy_items(rec.source_paths, rec.target_dir, ConflictResolution::RenameWithSuffix);
+            if (res.success && !res.produced_paths.empty()) rec.result_paths = res.produced_paths;
+            break;
+        case UndoActionKind::MovedItems:
+            res = backend_.move_items(rec.source_paths, rec.target_dir, ConflictResolution::Overwrite);
+            if (res.success && !res.produced_paths.empty()) rec.result_paths = res.produced_paths;
+            break;
+        case UndoActionKind::RenamedItem:
+            if (!rec.source_paths.empty()) {
+                res = backend_.rename_item(rec.source_paths.front(), rec.new_name);
+                if (res.success && !res.produced_paths.empty()) rec.result_paths = res.produced_paths;
+            }
+            break;
+        case UndoActionKind::CreatedFolder:
+            if (!rec.result_paths.empty()) res = backend_.create_folder(rec.result_paths.front());
+            break;
+        case UndoActionKind::CreatedFile:
+            if (!rec.result_paths.empty()) res = backend_.create_empty_file(rec.result_paths.front());
+            break;
+    }
+    if (res.success) {
+        undo_stack_.push_back(std::move(rec));
+    }
+    return res;
+}
+
+// ---------------------------------------------------------------------------
+// StdFsFileOperationBackend
+// ---------------------------------------------------------------------------
+
+FileOpResult StdFsFileOperationBackend::copy_items(
+    const std::vector<std::string>& sources,
+    std::string_view destination_dir,
+    ConflictResolution conflict_policy,
+    FileOpProgressCallback progress) {
+    FileOpResult out;
+    std::error_code ec;
+    const std::filesystem::path dst_root(destination_dir);
+    std::filesystem::create_directories(dst_root, ec);
+
+    for (size_t i = 0; i < sources.size(); ++i) {
+        const std::filesystem::path src(sources[i]);
+        if (progress) {
+            FileOpProgress p{"Copying items", src.filename().string(), i, sources.size(), 0, 0, false};
+            if (!progress(p)) {
+                out.success = false;
+                out.aborted = true;
+                out.error_message = "Operation cancelled by user";
+                return out;
+            }
+        }
+        std::filesystem::path dst = dst_root / src.filename();
+        if (std::filesystem::exists(dst)) {
+            if (conflict_policy == ConflictResolution::Cancel) {
+                out.success = false;
+                out.aborted = true;
+                return out;
+            }
+            if (conflict_policy == ConflictResolution::Skip) continue;
+            if (conflict_policy == ConflictResolution::RenameWithSuffix) {
+                dst = resolve_conflict_path(dst);
+            }
+        }
+        const auto copy_opts = std::filesystem::copy_options::recursive |
+            (conflict_policy == ConflictResolution::Overwrite
+                ? std::filesystem::copy_options::overwrite_existing
+                : std::filesystem::copy_options::none);
+        std::filesystem::copy(src, dst, copy_opts, ec);
+        if (ec) {
+            out.success = false;
+            out.error_message = ec.message();
+            return out;
+        }
+        out.produced_paths.push_back(dst.string());
+    }
+    return out;
+}
+
+FileOpResult StdFsFileOperationBackend::move_items(
+    const std::vector<std::string>& sources,
+    std::string_view destination_dir,
+    ConflictResolution conflict_policy,
+    FileOpProgressCallback progress) {
+    FileOpResult out;
+    std::error_code ec;
+    const std::filesystem::path dst_root(destination_dir);
+    std::filesystem::create_directories(dst_root, ec);
+
+    for (size_t i = 0; i < sources.size(); ++i) {
+        const std::filesystem::path src(sources[i]);
+        if (progress) {
+            FileOpProgress p{"Moving items", src.filename().string(), i, sources.size(), 0, 0, false};
+            if (!progress(p)) {
+                out.success = false;
+                out.aborted = true;
+                return out;
+            }
+        }
+        std::filesystem::path dst = dst_root / src.filename();
+        if (std::filesystem::exists(dst)) {
+            if (conflict_policy == ConflictResolution::Cancel) {
+                out.success = false;
+                out.aborted = true;
+                return out;
+            }
+            if (conflict_policy == ConflictResolution::Skip) continue;
+            if (conflict_policy == ConflictResolution::RenameWithSuffix) {
+                dst = resolve_conflict_path(dst);
+            } else if (conflict_policy == ConflictResolution::Overwrite) {
+                std::filesystem::remove_all(dst, ec);
+            }
+        }
+        std::filesystem::rename(src, dst, ec);
+        if (ec) {
+            ec.clear();
+            std::filesystem::copy(src, dst, std::filesystem::copy_options::recursive | std::filesystem::copy_options::overwrite_existing, ec);
+            if (!ec) std::filesystem::remove_all(src, ec);
+        }
+        if (ec) {
+            out.success = false;
+            out.error_message = ec.message();
+            return out;
+        }
+        out.produced_paths.push_back(dst.string());
+    }
+    return out;
+}
+
+FileOpResult StdFsFileOperationBackend::delete_items(
+    const std::vector<std::string>& targets,
+    bool /*recycle_bin*/,
+    FileOpProgressCallback progress) {
+    FileOpResult out;
+    std::error_code ec;
+    for (size_t i = 0; i < targets.size(); ++i) {
+        if (progress) {
+            FileOpProgress p{"Deleting items", targets[i], i, targets.size(), 0, 0, false};
+            if (!progress(p)) {
+                out.success = false;
+                out.aborted = true;
+                return out;
+            }
+        }
+        std::filesystem::remove_all(targets[i], ec);
+        if (ec) {
+            out.success = false;
+            out.error_message = ec.message();
+            return out;
+        }
+    }
+    return out;
+}
+
+FileOpResult StdFsFileOperationBackend::rename_item(std::string_view target_path, std::string_view new_leaf_name) {
+    FileOpResult out;
+    std::error_code ec;
+    const std::filesystem::path src(target_path);
+    const std::filesystem::path dst = src.parent_path() / std::filesystem::path(new_leaf_name);
+    std::filesystem::rename(src, dst, ec);
+    if (ec) {
+        out.success = false;
+        out.error_message = ec.message();
+        return out;
+    }
+    out.produced_paths.push_back(dst.string());
+    return out;
+}
+
+FileOpResult StdFsFileOperationBackend::create_folder(std::string_view folder_path) {
+    FileOpResult out;
+    std::error_code ec;
+    const std::filesystem::path target = resolve_conflict_path(std::filesystem::path(folder_path));
+    std::filesystem::create_directories(target, ec);
+    if (ec) {
+        out.success = false;
+        out.error_message = ec.message();
+        return out;
+    }
+    out.produced_paths.push_back(target.string());
+    return out;
+}
+
+FileOpResult StdFsFileOperationBackend::create_empty_file(std::string_view file_path) {
+    FileOpResult out;
+    const std::filesystem::path target = resolve_conflict_path(std::filesystem::path(file_path));
+    std::ofstream ofs(target, std::ios::binary);
+    if (!ofs) {
+        out.success = false;
+        out.error_message = "Unable to create file";
+        return out;
+    }
+    out.produced_paths.push_back(target.string());
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Sha256
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct Sha256State {
+    uint32_t h[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+    };
+    uint8_t block[64]{};
+    size_t block_len = 0;
+    uint64_t total_bits = 0;
+
+    static constexpr uint32_t rotr(uint32_t x, uint32_t n) noexcept {
+        return (x >> n) | (x << (32u - n));
+    }
+
+    void transform(const uint8_t data[64]) noexcept {
+        static constexpr uint32_t k[64] = {
+            0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+            0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+            0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+            0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+            0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+            0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+            0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+            0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+        };
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i) {
+            w[i] = (static_cast<uint32_t>(data[i * 4]) << 24) |
+                   (static_cast<uint32_t>(data[i * 4 + 1]) << 16) |
+                   (static_cast<uint32_t>(data[i * 4 + 2]) << 8) |
+                   static_cast<uint32_t>(data[i * 4 + 3]);
+        }
+        for (int i = 16; i < 64; ++i) {
+            const uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            const uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3];
+        uint32_t e = h[4], f = h[5], g = h[6], hh = h[7];
+        for (int i = 0; i < 64; ++i) {
+            const uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+            const uint32_t ch = (e & f) ^ ((~e) & g);
+            const uint32_t temp1 = hh + S1 + ch + k[i] + w[i];
+            const uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            const uint32_t temp2 = S0 + maj;
+            hh = g; g = f; f = e; e = d + temp1;
+            d = c; c = b; b = a; a = temp1 + temp2;
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+        h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+    }
+
+    void update(const uint8_t* data, size_t len) noexcept {
+        total_bits += static_cast<uint64_t>(len) * 8ull;
+        size_t i = 0;
+        if (block_len > 0) {
+            while (i < len && block_len < 64) block[block_len++] = data[i++];
+            if (block_len == 64) {
+                transform(block);
+                block_len = 0;
+            }
+        }
+        while (i + 64 <= len) {
+            transform(data + i);
+            i += 64;
+        }
+        while (i < len) block[block_len++] = data[i++];
+    }
+
+    std::string finalize_hex() noexcept {
+        block[block_len++] = 0x80u;
+        if (block_len > 56) {
+            while (block_len < 64) block[block_len++] = 0;
+            transform(block);
+            block_len = 0;
+        }
+        while (block_len < 56) block[block_len++] = 0;
+        for (int i = 7; i >= 0; --i) {
+            block[block_len++] = static_cast<uint8_t>((total_bits >> (i * 8)) & 0xFFu);
+        }
+        transform(block);
+
+        char out[65];
+        for (int i = 0; i < 8; ++i) {
+            std::snprintf(out + i * 8, 9, "%08x", h[i]);
+        }
+        out[64] = '\0';
+        return std::string(out);
+    }
+};
+
+} // namespace
+
+std::string Sha256::hash_bytes_hex(const uint8_t* data, size_t len) noexcept {
+    Sha256State st;
+    if (data && len > 0) st.update(data, len);
+    return st.finalize_hex();
+}
+
+bool Sha256::hash_file_hex(const std::filesystem::path& file_path, std::string& out_hex, std::string* error_out) {
+    std::ifstream ifs(file_path, std::ios::binary);
+    if (!ifs) {
+        if (error_out) *error_out = "Unable to open file for SHA-256 hashing";
+        return false;
+    }
+    Sha256State st;
+    std::vector<uint8_t> buf(64 * 1024);
+    while (ifs) {
+        ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+        const auto got = ifs.gcount();
+        if (got > 0) st.update(buf.data(), static_cast<size_t>(got));
+    }
+    out_hex = st.finalize_hex();
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// ZipArchive
+// ---------------------------------------------------------------------------
+
+bool ZipArchive::compress_to_zip(
+    const std::vector<std::filesystem::path>& input_paths,
+    const std::filesystem::path& output_zip_path,
+    std::string* error_out) {
+    struct EntryMeta {
+        std::string rel_name;
+        uint32_t crc = 0;
+        uint32_t size = 0;
+        uint32_t local_header_offset = 0;
+    };
+
+    std::ofstream ofs(output_zip_path, std::ios::binary);
+    if (!ofs) {
+        if (error_out) *error_out = "Cannot open output zip path for writing";
+        return false;
+    }
+
+    std::vector<EntryMeta> central;
+
+    auto add_single_file = [&](const std::filesystem::path& disk_path, const std::string& zip_rel) -> bool {
+        std::ifstream ifs(disk_path, std::ios::binary | std::ios::ate);
+        if (!ifs) return false;
+        const auto fsize = ifs.tellg();
+        if (fsize < 0) return false;
+        ifs.seekg(0);
+        std::vector<uint8_t> bytes(static_cast<size_t>(fsize));
+        if (!bytes.empty()) {
+            ifs.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        }
+
+        std::string clean_rel = zip_rel;
+        for (char& ch : clean_rel) {
+            if (ch == '\\') ch = '/';
+        }
+
+        EntryMeta meta;
+        meta.rel_name = clean_rel;
+        meta.size = static_cast<uint32_t>(bytes.size());
+        meta.crc = crc32_compute(bytes.data(), bytes.size());
+        meta.local_header_offset = static_cast<uint32_t>(ofs.tellp());
+
+        // Local file header
+        write_le32(ofs, 0x04034b50u);
+        write_le16(ofs, 20); // version needed
+        write_le16(ofs, 0x0800u); // UTF-8 flag
+        write_le16(ofs, 0); // STORE method
+        write_le16(ofs, 0); // mod time
+        write_le16(ofs, 0); // mod date
+        write_le32(ofs, meta.crc);
+        write_le32(ofs, meta.size);
+        write_le32(ofs, meta.size);
+        write_le16(ofs, static_cast<uint16_t>(meta.rel_name.size()));
+        write_le16(ofs, 0);
+        ofs.write(meta.rel_name.data(), static_cast<std::streamsize>(meta.rel_name.size()));
+        if (!bytes.empty()) {
+            ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        }
+        central.push_back(std::move(meta));
+        return static_cast<bool>(ofs);
+    };
+
+    for (const auto& root_item : input_paths) {
+        std::error_code ec;
+        if (std::filesystem::is_directory(root_item, ec)) {
+            const auto base_parent = root_item.parent_path();
+            for (const auto& dir_ent : std::filesystem::recursive_directory_iterator(root_item, ec)) {
+                if (dir_ent.is_regular_file(ec)) {
+                    const auto rel = std::filesystem::relative(dir_ent.path(), base_parent, ec).generic_string();
+                    if (!add_single_file(dir_ent.path(), rel)) {
+                        if (error_out) *error_out = "Failed archiving file: " + dir_ent.path().string();
+                        return false;
+                    }
+                }
+            }
+        } else if (std::filesystem::is_regular_file(root_item, ec)) {
+            if (!add_single_file(root_item, root_item.filename().generic_string())) {
+                if (error_out) *error_out = "Failed archiving file: " + root_item.string();
+                return false;
+            }
+        }
+    }
+
+    const uint32_t cd_start = static_cast<uint32_t>(ofs.tellp());
+    for (const auto& m : central) {
+        write_le32(ofs, 0x02014b50u);
+        write_le16(ofs, 20);
+        write_le16(ofs, 20);
+        write_le16(ofs, 0x0800u);
+        write_le16(ofs, 0);
+        write_le16(ofs, 0);
+        write_le16(ofs, 0);
+        write_le32(ofs, m.crc);
+        write_le32(ofs, m.size);
+        write_le32(ofs, m.size);
+        write_le16(ofs, static_cast<uint16_t>(m.rel_name.size()));
+        write_le16(ofs, 0);
+        write_le16(ofs, 0);
+        write_le16(ofs, 0);
+        write_le16(ofs, 0);
+        write_le32(ofs, 0);
+        write_le32(ofs, m.local_header_offset);
+        ofs.write(m.rel_name.data(), static_cast<std::streamsize>(m.rel_name.size()));
+    }
+    const uint32_t cd_size = static_cast<uint32_t>(ofs.tellp()) - cd_start;
+
+    // End of central directory
+    write_le32(ofs, 0x06054b50u);
+    write_le16(ofs, 0);
+    write_le16(ofs, 0);
+    write_le16(ofs, static_cast<uint16_t>(central.size()));
+    write_le16(ofs, static_cast<uint16_t>(central.size()));
+    write_le32(ofs, cd_size);
+    write_le32(ofs, cd_start);
+    write_le16(ofs, 0);
+    return static_cast<bool>(ofs);
+}
+
+bool ZipArchive::extract_zip(
+    const std::filesystem::path& zip_path,
+    const std::filesystem::path& destination_dir,
+    std::string* error_out) {
+    std::ifstream ifs(zip_path, std::ios::binary | std::ios::ate);
+    if (!ifs) {
+        if (error_out) *error_out = "Unable to open zip file";
+        return false;
+    }
+    const auto total_len = ifs.tellg();
+    if (total_len < 22) {
+        if (error_out) *error_out = "Invalid or truncated zip archive";
+        return false;
+    }
+    ifs.seekg(0);
+    std::vector<uint8_t> archive(static_cast<size_t>(total_len));
+    ifs.read(reinterpret_cast<char*>(archive.data()), static_cast<std::streamsize>(archive.size()));
+
+    // Locate EOCD
+    size_t eocd = std::string::npos;
+    const size_t min_off = archive.size() > 65557 ? archive.size() - 65557 : 0;
+    for (size_t pos = archive.size() - 22; ; --pos) {
+        if (read_le32(archive.data() + pos) == 0x06054b50u) {
+            eocd = pos;
+            break;
+        }
+        if (pos == min_off) break;
+    }
+    if (eocd == std::string::npos) {
+        if (error_out) *error_out = "Central directory not found in zip archive";
+        return false;
+    }
+
+    const uint16_t num_entries = read_le16(archive.data() + eocd + 10);
+    uint32_t cd_pos = read_le32(archive.data() + eocd + 16);
+
+    std::error_code ec;
+    std::filesystem::create_directories(destination_dir, ec);
+    const auto canon_dest = std::filesystem::weakly_canonical(destination_dir, ec);
+
+    for (uint16_t i = 0; i < num_entries; ++i) {
+        if (cd_pos + 46 > archive.size() || read_le32(archive.data() + cd_pos) != 0x02014b50u) {
+            if (error_out) *error_out = "Corrupt central directory entry";
+            return false;
+        }
+        const uint16_t method     = read_le16(archive.data() + cd_pos + 10);
+        const uint32_t expected_crc = read_le32(archive.data() + cd_pos + 16);
+        const uint32_t comp_size  = read_le32(archive.data() + cd_pos + 20);
+        const uint32_t uncomp_sz  = read_le32(archive.data() + cd_pos + 24);
+        const uint16_t name_len   = read_le16(archive.data() + cd_pos + 28);
+        const uint16_t extra_len  = read_le16(archive.data() + cd_pos + 30);
+        const uint16_t comm_len   = read_le16(archive.data() + cd_pos + 32);
+        const uint32_t lhoff      = read_le32(archive.data() + cd_pos + 42);
+
+        if (cd_pos + 46 + name_len > archive.size()) return false;
+        const std::string rel_name(reinterpret_cast<const char*>(archive.data() + cd_pos + 46), name_len);
+        cd_pos += 46 + name_len + extra_len + comm_len;
+
+        // Zip-slip path traversal guard
+        const auto target_path = std::filesystem::weakly_canonical(destination_dir / rel_name, ec);
+        const auto target_str = target_path.generic_string();
+        const auto root_str   = canon_dest.generic_string();
+        if (target_str.rfind(root_str, 0) != 0) {
+            if (error_out) *error_out = "Blocked unsafe zip entry path: " + rel_name;
+            return false;
+        }
+
+        if (!rel_name.empty() && (rel_name.back() == '/' || rel_name.back() == '\\')) {
+            std::filesystem::create_directories(target_path, ec);
+            continue;
+        }
+
+        if (lhoff + 30 > archive.size() || read_le32(archive.data() + lhoff) != 0x04034b50u) {
+            if (error_out) *error_out = "Corrupt local file header";
+            return false;
+        }
+        const uint16_t lh_name_len  = read_le16(archive.data() + lhoff + 26);
+        const uint16_t lh_extra_len = read_le16(archive.data() + lhoff + 28);
+        const size_t data_off = static_cast<size_t>(lhoff) + 30 + lh_name_len + lh_extra_len;
+        if (data_off + comp_size > archive.size()) {
+            if (error_out) *error_out = "Truncated zip entry payload";
+            return false;
+        }
+
+        std::vector<uint8_t> plain;
+        if (method == 0) {
+            plain.assign(archive.data() + data_off, archive.data() + data_off + comp_size);
+        } else if (method == 8) {
+            plain.reserve(uncomp_sz);
+            if (!inflate_raw_deflate(archive.data() + data_off, comp_size, plain)) {
+                if (error_out) *error_out = "DEFLATE decompression failed for " + rel_name;
+                return false;
+            }
+        } else {
+            if (error_out) *error_out = "Unsupported compression method in zip: " + std::to_string(method);
+            return false;
+        }
+
+        if (crc32_compute(plain.data(), plain.size()) != expected_crc) {
+            if (error_out) *error_out = "CRC-32 mismatch for " + rel_name;
+            return false;
+        }
+
+        std::filesystem::create_directories(target_path.parent_path(), ec);
+        std::ofstream out_file(target_path, std::ios::binary);
+        if (!out_file) {
+            if (error_out) *error_out = "Unable to write extracted file: " + target_path.string();
+            return false;
+        }
+        if (!plain.empty()) {
+            out_file.write(reinterpret_cast<const char*>(plain.data()), static_cast<std::streamsize>(plain.size()));
+        }
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// RotatingLogger
+// ---------------------------------------------------------------------------
+
+RotatingLogger::RotatingLogger(
+    std::filesystem::path log_file_path,
+    size_t max_bytes,
+    int max_files,
+    bool enabled)
+    : log_path_(std::move(log_file_path)),
+      max_bytes_(max_bytes),
+      max_files_(max_files),
+      enabled_(enabled) {}
+
+void RotatingLogger::rotate_if_needed_unlocked() {
+    if (log_path_.empty() || max_files_ <= 0) return;
+    std::error_code ec;
+    if (!std::filesystem::exists(log_path_, ec)) return;
+    const auto sz = std::filesystem::file_size(log_path_, ec);
+    if (ec || sz < max_bytes_) return;
+
+    for (int i = max_files_ - 1; i >= 1; --i) {
+        const auto older = std::filesystem::path(log_path_.string() + "." + std::to_string(i));
+        const auto newer = (i == 1) ? log_path_ : std::filesystem::path(log_path_.string() + "." + std::to_string(i - 1));
+        if (std::filesystem::exists(newer, ec)) {
+            std::filesystem::remove(older, ec);
+            std::filesystem::rename(newer, older, ec);
+        }
+    }
+}
+
+void RotatingLogger::log(std::string_view level, std::string_view component, std::string_view message) {
+    if (!enabled_ || log_path_.empty()) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    std::error_code ec;
+    std::filesystem::create_directories(log_path_.parent_path(), ec);
+    rotate_if_needed_unlocked();
+
+    const std::time_t now = std::time(nullptr);
+    std::tm tm_utc{};
+#if defined(_WIN32)
+    gmtime_s(&tm_utc, &now);
+#else
+    gmtime_r(&now, &tm_utc);
+#endif
+    char ts[32];
+    std::strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%SZ", &tm_utc);
+
+    JsonValue entry = JsonValue::Object{};
+    entry["ts"]        = std::string(ts);
+    entry["level"]     = std::string(level);
+    entry["component"] = std::string(component);
+    entry["msg"]       = std::string(message);
+
+    std::ofstream ofs(log_path_, std::ios::app | std::ios::binary);
+    if (ofs) {
+        ofs << entry.dump(-1) << "\n";
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AppSettings
+// ---------------------------------------------------------------------------
+
+bool AppSettings::from_json_string(std::string_view text, AppSettings& out, std::string* error_out) {
+    JsonValue root;
+    if (!JsonValue::parse(text, root, error_out)) return false;
+    if (!root.is_object()) {
+        if (error_out) *error_out = "settings.json root must be an object";
+        return false;
+    }
+    AppSettings s;
+    s.first_run_completed     = root.get_bool("firstRunCompleted", false);
+    s.theme_id                = root.get_string("themeId", "default");
+    s.default_start_folder    = root.get_string("defaultStartFolder", "shell:Home");
+    s.enable_native_shell_menu = root.get_bool("enableNativeShellMenu", true);
+    s.language                = root.get_string("language", "en-US");
+    s.restore_last_session    = root.get_bool("restoreLastSession", true);
+    s.show_hidden_files       = root.get_bool("showHiddenFiles", false);
+    s.show_system_files       = root.get_bool("showSystemFiles", false);
+    s.show_preview_pane       = root.get_bool("showPreviewPane", true);
+    s.show_sidebar            = root.get_bool("showSidebar", true);
+    s.dual_pane               = root.get_bool("dualPane", false);
+    s.always_on_top           = root.get_bool("alwaysOnTop", false);
+    s.enable_global_hotkey    = root.get_bool("enableGlobalHotkey", false);
+    s.global_hotkey           = root.get_string("globalHotkey", "Win+Shift+E");
+    s.logging_enabled         = root.get_bool("loggingEnabled", true);
+
+    for (const auto& v : root.get("pinnedFolders").as_array()) {
+        if (v.is_string()) s.pinned_folders.push_back(v.as_string());
+    }
+    for (const auto& v : root.get("recentFolders").as_array()) {
+        if (v.is_string()) s.recent_folders.push_back(v.as_string());
+    }
+    out = std::move(s);
+    return true;
+}
+
+std::string AppSettings::to_json_string(int indent) const {
+    JsonValue root = JsonValue::Object{};
+    root["firstRunCompleted"]     = first_run_completed;
+    root["themeId"]               = theme_id;
+    root["defaultStartFolder"]    = default_start_folder;
+    root["enableNativeShellMenu"] = enable_native_shell_menu;
+    root["language"]              = language;
+    root["restoreLastSession"]    = restore_last_session;
+    root["showHiddenFiles"]       = show_hidden_files;
+    root["showSystemFiles"]       = show_system_files;
+    root["showPreviewPane"]       = show_preview_pane;
+    root["showSidebar"]           = show_sidebar;
+    root["dualPane"]              = dual_pane;
+    root["alwaysOnTop"]           = always_on_top;
+    root["enableGlobalHotkey"]    = enable_global_hotkey;
+    root["globalHotkey"]          = global_hotkey;
+    root["loggingEnabled"]        = logging_enabled;
+
+    JsonValue::Array pinned;
+    for (const auto& p : pinned_folders) pinned.emplace_back(p);
+    root["pinnedFolders"] = std::move(pinned);
+
+    JsonValue::Array recent;
+    for (const auto& r : recent_folders) recent.emplace_back(r);
+    root["recentFolders"] = std::move(recent);
+
+    return root.dump(indent);
+}
+
+} // namespace expstrap::core

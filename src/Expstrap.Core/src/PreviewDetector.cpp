@@ -320,8 +320,9 @@ PreviewData PreviewInspector::inspect_path(const std::filesystem::path& path, si
     std::error_code ec;
     if (!std::filesystem::exists(path, ec)) return out;
 
-    out.title = path.filename().string();
-    if (out.title.empty()) out.title = path.string();
+    const std::string full_u8 = PathUtils::to_utf8(path);
+    out.title = PathUtils::to_utf8(path.filename());
+    if (out.title.empty()) out.title = full_u8;
 
     if (std::filesystem::is_directory(path, ec)) {
         out.type = PreviewType::Folder;
@@ -344,7 +345,7 @@ PreviewData PreviewInspector::inspect_path(const std::filesystem::path& path, si
 
     const uint64_t fsize = std::filesystem::file_size(path, ec);
     out.total_bytes = ec ? 0 : fsize;
-    const std::string ext = PathUtils::extension_lower(path.string());
+    const std::string ext = PathUtils::extension_lower(full_u8);
     out.subtitle = FileEntry::classify_type(ext, false) + " | " + FileEntry::format_bytes(out.total_bytes);
 
     // 1. MANDATORY §0.3 RULE: `.lrc` and all text-like files are ALWAYS read directly as bytes in-process
@@ -383,7 +384,7 @@ PreviewData PreviewInspector::inspect_path(const std::filesystem::path& path, si
     if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".gif" ||
         ext == ".webp" || ext == ".bmp" || ext == ".ico" || ext == ".tiff") {
         out.type = PreviewType::Image;
-        out.image_path = path.string();
+        out.image_path = full_u8;
         std::ifstream ifs(path, std::ios::binary);
         uint8_t hdr[32]{};
         ifs.read(reinterpret_cast<char*>(hdr), sizeof(hdr));

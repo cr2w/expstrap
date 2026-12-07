@@ -335,7 +335,7 @@ void MainViewModel::refresh_current() {
     refresh_preview();
 }
 
-void MainViewModel::select_single(size_t index, bool extend_shift, bool toggle_ctrl) {
+void MainViewModel::select_single(size_t index, bool extend_shift, bool toggle_ctrl, bool defer_preview) {
     TabState& pane = focused_pane();
     if (index >= pane.items.size()) return;
     pane.focused_index = index;
@@ -354,7 +354,9 @@ void MainViewModel::select_single(size_t index, bool extend_shift, bool toggle_c
         pane.selected_indices.insert(index);
         pane.anchor_index = index;
     }
-    refresh_preview();
+    if (!defer_preview) {
+        refresh_preview();
+    }
 }
 
 void MainViewModel::select_all() {
@@ -398,8 +400,8 @@ void MainViewModel::activate_item(size_t index, bool in_new_tab) {
         std::filesystem::path extracted;
         std::string err;
         if (parts.valid && core::archive::ArchiveVirtualFs::extract_single_entry_to_cache(
-                std::filesystem::path(parts.archive_path), parts.inner_dir, env_.cache_dir() / "archive", extracted, &err)) {
-            open_quick_view_for_path(extracted.string());
+                core::PathUtils::from_utf8(parts.archive_path), parts.inner_dir, env_.cache_dir() / "archive", extracted, &err)) {
+            open_quick_view_for_path(core::PathUtils::to_utf8(extracted));
         } else {
             status_message_ = "Archive extract: " + err;
         }
@@ -577,13 +579,13 @@ void MainViewModel::cmd_compress_zip() {
     const auto sel = selected_paths();
     if (sel.empty()) return;
     std::vector<std::filesystem::path> inputs;
-    for (const auto& s : sel) inputs.emplace_back(s);
+    for (const auto& s : sel) inputs.push_back(core::PathUtils::from_utf8(s));
 
-    const std::string stem = std::filesystem::path(sel.front()).stem().string();
-    const std::filesystem::path out_zip = std::filesystem::path(focused_pane().current_path) / (stem + ".zip");
+    const std::string stem = core::PathUtils::to_utf8(core::PathUtils::from_utf8(sel.front()).stem());
+    const std::filesystem::path out_zip = core::PathUtils::from_utf8(focused_pane().current_path) / core::PathUtils::from_utf8(stem + ".zip");
     std::string err;
     if (core::ZipArchive::compress_to_zip(inputs, out_zip, &err)) {
-        status_message_ = "Created " + out_zip.filename().string();
+        status_message_ = "Created " + core::PathUtils::to_utf8(out_zip.filename());
         refresh_current();
     } else {
         status_message_ = "ZIP failed: " + err;
@@ -593,11 +595,11 @@ void MainViewModel::cmd_compress_zip() {
 void MainViewModel::cmd_extract_zip() {
     const auto sel = selected_paths();
     if (sel.empty()) return;
-    const std::filesystem::path zip_p(sel.front());
-    const std::filesystem::path dst_dir = std::filesystem::path(focused_pane().current_path) / zip_p.stem();
+    const std::filesystem::path zip_p = core::PathUtils::from_utf8(sel.front());
+    const std::filesystem::path dst_dir = core::PathUtils::from_utf8(focused_pane().current_path) / zip_p.stem();
     std::string err;
     if (core::ZipArchive::extract_zip(zip_p, dst_dir, &err)) {
-        status_message_ = "Extracted to " + dst_dir.filename().string();
+        status_message_ = "Extracted to " + core::PathUtils::to_utf8(dst_dir.filename());
         refresh_current();
     } else {
         status_message_ = "Extract failed: " + err;
@@ -760,25 +762,40 @@ void MainViewModel::refresh_preview() {
         preview_ = {};
         return;
     }
-    const auto sel = selected_paths();
-    if (sel.empty()) {
-        const auto& pane = focused_pane();
-        if (pane.is_home() || pane.current_path.rfind("shell:", 0) == 0) {
-            preview_ = {};
+    try {
+        const auto sel = selected_paths();
+        if (sel.empty()) {
+            const auto& pane = focused_pane();
+            if (pane.is_home() || pane.current_path.rfind("shell:", 0) == 0 ||
+                pane.current_path.find("://") != std::string::npos) {
+                preview_ = {};
+                return;
+            }
+            preview_ = core::PreviewInspector::inspect_path(core::PathUtils::from_utf8(pane.current_path));
             return;
         }
-        preview_ = core::PreviewInspector::inspect_path(std::filesystem::path(pane.current_path));
-        return;
-    }
 
-    const std::string& target = sel.front();
-    const std::string ext = core::PathUtils::extension_lower(target);
-    core::PreviewData plug_prev;
-    if (plugin_host_.try_render_preview(target, ext, plug_prev)) {
-        preview_ = std::move(plug_prev);
-        return;
+        const std::string& target = sel.front();
+        if (target.find("://") != std::string::npos) {
+            preview_ = {};
+            preview_.title = core::PathUtils::file_name(target);
+            preview_.type  = core::PreviewType::BinarySummary;
+            return;
+        }
+        const std::string ext = core::PathUtils::extension_lower(target);
+        core::PreviewData plug_prev;
+        if (plugin_host_.try_render_preview(target, ext, plug_prev)) {
+            preview_ = std::move(plug_prev);
+            return;
+        }
+        preview_ = core::PreviewInspector::inspect_path(core::PathUtils::from_utf8(target));
+    } catch (const std::exception& ex) {
+        preview_ = {};
+        preview_.type = core::PreviewType::BinarySummary;
+        preview_.subtitle = std::string("Preview skipped: ") + ex.what();
+    } catch (...) {
+        preview_ = {};
     }
-    preview_ = core::PreviewInspector::inspect_path(std::filesystem::path(target));
 }
 
 core::MenuTargetContext MainViewModel::build_menu_context(bool force_background) const {
@@ -913,8 +930,8 @@ void MainViewModel::open_quick_view_for_index(size_t index, int anchor_x, int an
         std::filesystem::path extracted;
         std::string err;
         if (parts.valid && core::archive::ArchiveVirtualFs::extract_single_entry_to_cache(
-                std::filesystem::path(parts.archive_path), parts.inner_dir, env_.cache_dir() / "archive", extracted, &err)) {
-            path = extracted.string();
+                core::PathUtils::from_utf8(parts.archive_path), parts.inner_dir, env_.cache_dir() / "archive", extracted, &err)) {
+            path = core::PathUtils::to_utf8(extracted);
         }
     }
     open_quick_view_for_path(path, anchor_x, anchor_y);
@@ -922,20 +939,24 @@ void MainViewModel::open_quick_view_for_index(size_t index, int anchor_x, int an
 
 void MainViewModel::open_quick_view_for_path(std::string_view file_path, int anchor_x, int anchor_y) {
     if (file_path.empty()) return;
-    quick_view_.target_path       = std::string(file_path);
-    quick_view_.data              = core::PreviewInspector::inspect_path(std::filesystem::path(file_path));
-    quick_view_.image_zoom        = 1.0f;
-    quick_view_.image_pan_x       = 0.0f;
-    quick_view_.image_pan_y       = 0.0f;
-    quick_view_.video_scrub_ratio = 0.0f;
-    quick_view_.video_playing     = true;
-    quick_view_.text_scroll_line  = 0;
-    if (anchor_x >= 0 && anchor_y >= 0) {
-        quick_view_.pos_x = std::max(32.0f, static_cast<float>(anchor_x) - 180.0f);
-        quick_view_.pos_y = std::max(56.0f, static_cast<float>(anchor_y) - 90.0f);
+    try {
+        quick_view_.target_path       = std::string(file_path);
+        quick_view_.data              = core::PreviewInspector::inspect_path(core::PathUtils::from_utf8(file_path));
+        quick_view_.image_zoom        = 1.0f;
+        quick_view_.image_pan_x       = 0.0f;
+        quick_view_.image_pan_y       = 0.0f;
+        quick_view_.video_scrub_ratio = 0.0f;
+        quick_view_.video_playing     = true;
+        quick_view_.text_scroll_line  = 0;
+        if (anchor_x >= 0 && anchor_y >= 0) {
+            quick_view_.pos_x = std::max(32.0f, static_cast<float>(anchor_x) - 180.0f);
+            quick_view_.pos_y = std::max(56.0f, static_cast<float>(anchor_y) - 90.0f);
+        }
+        quick_view_.open = true;
+        status_message_ = "Quick View: " + core::PathUtils::file_name(file_path);
+    } catch (...) {
+        quick_view_.open = false;
     }
-    quick_view_.open = true;
-    status_message_ = "Quick View: " + core::PathUtils::file_name(file_path);
 }
 
 void MainViewModel::open_multi_rename() {
@@ -987,22 +1008,120 @@ void MainViewModel::open_settings(size_t initial_section_idx) {
 }
 
 void MainViewModel::refresh_integration_status() {
-    const std::string exe_p = (win::executable_directory() / "expstrap.exe").string();
+    const std::string exe_p = core::PathUtils::to_utf8(win::executable_directory() / "expstrap.exe");
     settings_ui_.integration_status = integration_mgr_.query_status(
         exe_p,
         env_.settings().intercept_win_e_hotkey,
         env_.settings().background_tray_mode);
+    // Keep UI toggle flags synchronized with live Windows Registry state
+    env_.settings().system_ifeo_redirect = settings_ui_.integration_status.system_wide_ifeo_active;
+    if (settings_ui_.integration_status.win_e_clsid_active) {
+        env_.settings().intercept_win_e_hotkey = true;
+    }
+    if (settings_ui_.integration_status.folder_double_click_active) {
+        env_.settings().replace_folder_double_click = true;
+    }
+    if (settings_ui_.integration_status.folder_context_open_active) {
+        env_.settings().add_folder_context_verb = true;
+    }
+}
+
+void MainViewModel::toggle_win_e_override(bool enable) {
+    const std::string exe_p = core::PathUtils::to_utf8(win::executable_directory() / "expstrap.exe");
+    std::string err;
+    if (integration_mgr_.apply_win_e_clsid_override(exe_p, enable, &err)) {
+        env_.settings().intercept_win_e_hotkey = enable;
+        settings_ui_.banner_note = enable
+            ? "Win+E now opens expstrap natively (HKCU OpenNewWindow CLSID — works even when closed!)."
+            : "Restored Win+E to Windows File Explorer.";
+    } else {
+        settings_ui_.banner_note = "Win+E error: " + err;
+    }
+    env_.save_settings();
+    refresh_integration_status();
+}
+
+void MainViewModel::toggle_system_ifeo_redirect(bool enable) {
+    const std::string exe_p = core::PathUtils::to_utf8(win::executable_directory() / "expstrap.exe");
+    std::string err;
+    if (integration_mgr_.apply_system_wide_ifeo_redirect(exe_p, enable, &err)) {
+        env_.settings().system_ifeo_redirect = enable;
+        settings_ui_.banner_note = enable
+            ? "Enabled explorer.exe -> expstrap (--ifeo-shim) redirect."
+            : "Removed explorer.exe IFEO redirect.";
+        env_.save_settings();
+        refresh_integration_status();
+        return;
+    }
+
+#if defined(_WIN32)
+    // Prompt UAC elevation to run `expstrap.exe --apply-ifeo` or `--remove-ifeo`
+    const std::wstring wexe = win::utf8_to_wide(exe_p);
+    const wchar_t* wparam = enable ? L"--apply-ifeo" : L"--remove-ifeo";
+    SHELLEXECUTEINFOW sei{};
+    sei.cbSize       = sizeof(sei);
+    sei.fMask        = SEE_MASK_NOCLOSEPROCESS;
+    sei.hwnd         = static_cast<HWND>(hwnd_);
+    sei.lpVerb       = L"runas";
+    sei.lpFile       = wexe.c_str();
+    sei.lpParameters = wparam;
+    sei.nShow        = SW_HIDE;
+    if (ShellExecuteExW(&sei) && sei.hProcess) {
+        WaitForSingleObject(sei.hProcess, 5000);
+        DWORD rc = 1;
+        GetExitCodeProcess(sei.hProcess, &rc);
+        CloseHandle(sei.hProcess);
+        refresh_integration_status();
+        settings_ui_.banner_note = (rc == 0)
+            ? (enable ? "Enabled explorer.exe -> expstrap redirect (elevated)." : "Removed explorer.exe redirect.")
+            : "Administrator UAC prompt cancelled or denied.";
+        env_.save_settings();
+        return;
+    }
+#endif
+    refresh_integration_status();
+    settings_ui_.banner_note = "Administrator privileges required to modify explorer.exe IFEO.";
+}
+
+void MainViewModel::apply_integration_setting_change(std::string_view setting_id) {
+    const std::string exe_p = core::PathUtils::to_utf8(win::executable_directory() / "expstrap.exe");
+    auto& s = env_.settings();
+    std::string err;
+    if (setting_id == "integration.default_fm") {
+        integration_mgr_.apply_per_user_registration(exe_p, s.replace_folder_double_click, s.add_folder_context_verb, &err);
+        integration_mgr_.apply_win_e_clsid_override(exe_p, s.intercept_win_e_hotkey, &err);
+        refresh_integration_status();
+    } else if (setting_id == "integration.win_e") {
+        toggle_win_e_override(s.intercept_win_e_hotkey);
+    } else if (setting_id == "integration.double_click" || setting_id == "integration.context_verb") {
+        integration_mgr_.apply_per_user_registration(exe_p, s.replace_folder_double_click, s.add_folder_context_verb, &err);
+        s.default_file_manager_per_user = s.replace_folder_double_click && s.intercept_win_e_hotkey;
+        refresh_integration_status();
+    } else if (setting_id == "integration.system_ifeo") {
+        toggle_system_ifeo_redirect(s.system_ifeo_redirect);
+    } else if (setting_id == "integration.always_on_top") {
+#if defined(_WIN32)
+        if (hwnd_) {
+            SetWindowPos(static_cast<HWND>(hwnd_),
+                         s.always_on_top ? HWND_TOPMOST : HWND_NOTOPMOST,
+                         0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        }
+#endif
+    }
 }
 
 void MainViewModel::toggle_explorer_integration(bool enable) {
-    const std::string exe_p = (win::executable_directory() / "expstrap.exe").string();
+    const std::string exe_p = core::PathUtils::to_utf8(win::executable_directory() / "expstrap.exe");
     std::string err;
     if (enable) {
-        if (integration_mgr_.apply_per_user_registration(exe_p, true, true, &err)) {
+        const bool ok_dir = integration_mgr_.apply_per_user_registration(exe_p, true, true, &err);
+        const bool ok_we  = integration_mgr_.apply_win_e_clsid_override(exe_p, true, &err);
+        if (ok_dir && ok_we) {
             env_.settings().default_file_manager_per_user = true;
             env_.settings().replace_folder_double_click   = true;
             env_.settings().add_folder_context_verb       = true;
-            settings_ui_.banner_note = "Enabled per-user folder integration (HKCU). Reversible anytime.";
+            env_.settings().intercept_win_e_hotkey        = true;
+            settings_ui_.banner_note = "Replaced Win+E & Folder Open with expstrap (HKCU, no admin). Undo anytime in 1 click!";
         } else {
             settings_ui_.banner_note = "Integration error: " + err;
         }
@@ -1011,7 +1130,8 @@ void MainViewModel::toggle_explorer_integration(bool enable) {
         env_.settings().default_file_manager_per_user = false;
         env_.settings().replace_folder_double_click   = false;
         env_.settings().add_folder_context_verb       = false;
-        settings_ui_.banner_note = "Disabled HKCU folder handler.";
+        env_.settings().intercept_win_e_hotkey        = false;
+        settings_ui_.banner_note = "Disabled expstrap HKCU Explorer replacement.";
     }
     env_.save_settings();
     refresh_integration_status();
@@ -1020,14 +1140,20 @@ void MainViewModel::toggle_explorer_integration(bool enable) {
 void MainViewModel::restore_windows_explorer_defaults() {
     std::string err;
     integration_mgr_.restore_windows_defaults(&err);
+#if defined(_WIN32)
+    if (settings_ui_.integration_status.system_wide_ifeo_active) {
+        toggle_system_ifeo_redirect(false);
+    }
+#endif
     env_.settings().default_file_manager_per_user = false;
     env_.settings().replace_folder_double_click   = false;
     env_.settings().add_folder_context_verb       = false;
     env_.settings().intercept_win_e_hotkey        = false;
     env_.settings().background_tray_mode          = false;
+    env_.settings().system_ifeo_redirect          = false;
     env_.save_settings();
     refresh_integration_status();
-    settings_ui_.banner_note = "Restored 100% clean Windows File Explorer defaults.";
+    settings_ui_.banner_note = "Restored 100% clean Windows File Explorer defaults (Win+E, Folders, and explorer.exe).";
     status_message_ = "Restored Windows File Explorer defaults";
 }
 
@@ -1061,6 +1187,7 @@ std::vector<core::CommandItem> MainViewModel::collect_all_commands() const {
         {"file:quick_view",       "Quick View Selected File",         "Preview",    "Space"},
         {"file:properties",       "Show Properties Dialog",           "File",       "Alt+Enter"},
         {"settings:open",         "Open Settings Window",             "Settings",   "Ctrl+,"},
+        {"settings:integration",  "Replace Windows Explorer (Win+E / explorer.exe)", "Settings", ""},
         {"customize:toggle",      "Toggle Customize Mode Overlay",    "Customize",  "Ctrl+Shift+M"},
         {"edit:context_menu",     "Open Context Menu Editor",         "Customize",  ""},
         {"edit:theme_editor",     "Open Live Theme Editor",           "Theme",      ""},
@@ -1155,6 +1282,7 @@ void MainViewModel::execute_command_by_id(std::string_view cmd_id) {
     }
     else if (cmd_id == "file:properties") cmd_open_properties();
     else if (cmd_id == "settings:open") open_settings(0);
+    else if (cmd_id == "settings:integration") open_settings(9);
     else if (cmd_id == "customize:toggle") toggle_customize_mode();
     else if (cmd_id == "edit:context_menu") set_overlay(ActiveOverlay::ContextMenuEditor);
     else if (cmd_id == "edit:theme_editor") set_overlay(ActiveOverlay::ThemeEditor);

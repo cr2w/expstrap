@@ -1,4 +1,5 @@
 #include "Expstrap/Core/Crash/CrashGuard.hpp"
+#include "Expstrap/Core/PathUtils.hpp"
 
 #include <chrono>
 #include <csetjmp>
@@ -374,7 +375,7 @@ HandledCrashOutcome CrashCoordinator::handle_unhandled_crash(const CrashReportIn
                       "Press [Yes] to Restart expstrap, [No] to Open Logs Folder, or [Cancel] to Exit.",
                       info.fault_code,
                       info.summary.c_str(),
-                      out.crash_log_path.string().c_str());
+                      PathUtils::to_utf8(out.crash_log_path).c_str());
         out.dialog_body_utf8 = body;
 
         std::function<void(const HandledCrashOutcome&)> cb_copy;

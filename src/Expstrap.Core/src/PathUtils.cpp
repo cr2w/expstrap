@@ -5,7 +5,45 @@
 #include <cstdlib>
 #include <unordered_set>
 
+#if defined(_WIN32)
+  #ifndef WIN32_LEAN_AND_MEAN
+    #define WIN32_LEAN_AND_MEAN
+  #endif
+  #ifndef NOMINMAX
+    #define NOMINMAX
+  #endif
+  #include <windows.h>
+#endif
+
 namespace expstrap::core {
+
+std::filesystem::path PathUtils::from_utf8(std::string_view utf8_path) {
+    if (utf8_path.empty()) return {};
+#if defined(_WIN32)
+    const int needed = MultiByteToWideChar(CP_UTF8, 0, utf8_path.data(), static_cast<int>(utf8_path.size()), nullptr, 0);
+    if (needed <= 0) return {};
+    std::wstring w(static_cast<size_t>(needed), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8_path.data(), static_cast<int>(utf8_path.size()), w.data(), needed);
+    return std::filesystem::path(std::move(w));
+#else
+    return std::filesystem::path(utf8_path);
+#endif
+}
+
+std::string PathUtils::to_utf8(const std::filesystem::path& p) {
+    if (p.empty()) return {};
+#if defined(_WIN32)
+    const std::wstring& w = p.native();
+    if (w.empty()) return {};
+    const int needed = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) return {};
+    std::string out(static_cast<size_t>(needed), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), needed, nullptr, nullptr);
+    return out;
+#else
+    return p.string();
+#endif
+}
 
 namespace {
 

@@ -22,6 +22,7 @@ namespace {
 constexpr UINT WM_EXPSTRAP_FS_CHANGED = WM_APP + 42;
 constexpr UINT WM_EXPSTRAP_TRAY_EVENT = WM_APP + 43;
 constexpr UINT_PTR TIMER_SUBMENU_HOVER = 0xE571;
+constexpr UINT_PTR TIMER_PREVIEW_DEBOUNCE = 0xE572;
 constexpr int  HOTKEY_GLOBAL_SUMMON   = 0xE570;
 
 // Optional low-level Win+E hook (ONLY installed when user explicitly enables Settings -> Integration -> Intercept Win+E!)
@@ -162,7 +163,10 @@ bool MainWindow::create_and_show(int cmd_show, double* cold_start_ms_out) {
     wc.lpfnWndProc   = &MainWindow::wnd_proc;
     wc.hInstance     = GetModuleHandleW(nullptr);
     wc.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hIcon         = LoadIconW(nullptr, IDI_APPLICATION);
+    wc.hIcon         = static_cast<HICON>(LoadImageW(wc.hInstance, MAKEINTRESOURCEW(101), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR));
+    wc.hIconSm       = static_cast<HICON>(LoadImageW(wc.hInstance, MAKEINTRESOURCEW(101), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR));
+    if (!wc.hIcon)   wc.hIcon   = LoadIconW(nullptr, IDI_APPLICATION);
+    if (!wc.hIconSm) wc.hIconSm = wc.hIcon;
     wc.lpszClassName = L"ExpstrapMainWindowClass";
     RegisterClassExW(&wc);
 
@@ -231,7 +235,17 @@ LRESULT CALLBACK MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     } else {
         self = reinterpret_cast<MainWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     }
-    if (self) return self->handle_message(msg, wp, lp);
+    if (self) {
+        try {
+            return self->handle_message(msg, wp, lp);
+        } catch (const std::exception& ex) {
+            self->vm_.env().logger().log("ERROR", "WndProc", std::string("Caught UI exception: ") + ex.what());
+            return 0;
+        } catch (...) {
+            self->vm_.env().logger().log("ERROR", "WndProc", "Caught unknown UI exception");
+            return 0;
+        }
+    }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
@@ -263,18 +277,20 @@ void MainWindow::apply_dwm_frame_theme() {
 
 void MainWindow::update_tray_and_win_e_hook() {
     if (!hwnd_) return;
-    const bool want_win_e = vm_.env().settings().intercept_win_e_hotkey;
-    if (want_win_e && !tray_icon_added_) {
+    const bool want_tray  = vm_.env().settings().background_tray_mode;
+    const bool want_win_e = vm_.env().settings().intercept_win_e_hotkey && want_tray;
+    if (want_tray && !tray_icon_added_) {
         tray_nid_ = {};
         tray_nid_.cbSize = sizeof(tray_nid_);
         tray_nid_.hWnd   = hwnd_;
         tray_nid_.uID    = 1;
         tray_nid_.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         tray_nid_.uCallbackMessage = WM_EXPSTRAP_TRAY_EVENT;
-        tray_nid_.hIcon  = LoadIconW(nullptr, IDI_APPLICATION);
-        wcsncpy(tray_nid_.szTip, L"expstrap (Win+E interceptor active)", 63);
+        tray_nid_.hIcon  = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(101), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR));
+        if (!tray_nid_.hIcon) tray_nid_.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+        wcsncpy(tray_nid_.szTip, L"expstrap", 63);
         tray_icon_added_ = (Shell_NotifyIconW(NIM_ADD, &tray_nid_) != FALSE);
-    } else if (!want_win_e && tray_icon_added_) {
+    } else if (!want_tray && tray_icon_added_) {
         Shell_NotifyIconW(NIM_DELETE, &tray_nid_);
         tray_icon_added_ = false;
     }
@@ -389,6 +405,48 @@ void MainWindow::draw_vector_icon(
         rt_->DrawLine({x + 2, y + 7}, {x + sz * 0.5f, y + 2}, br, sw);
         rt_->DrawLine({x + sz * 0.5f, y + 2}, {x + sz - 2, y + 7}, br, sw);
         rt_->DrawRectangle({x + 3.5f, y + 7, x + sz - 3.5f, y + sz - 2}, br, sw);
+    } else if (icon_id == "nav_back") {
+        const float my = y + sz * 0.5f;
+        rt_->DrawLine({x + sz - 2.0f, my}, {x + 2.5f, my}, br, sw);
+        rt_->DrawLine({x + 2.5f, my}, {x + 6.5f, my - 4.0f}, br, sw);
+        rt_->DrawLine({x + 2.5f, my}, {x + 6.5f, my + 4.0f}, br, sw);
+    } else if (icon_id == "nav_forward") {
+        const float my = y + sz * 0.5f;
+        rt_->DrawLine({x + 2.0f, my}, {x + sz - 2.5f, my}, br, sw);
+        rt_->DrawLine({x + sz - 2.5f, my}, {x + sz - 6.5f, my - 4.0f}, br, sw);
+        rt_->DrawLine({x + sz - 2.5f, my}, {x + sz - 6.5f, my + 4.0f}, br, sw);
+    } else if (icon_id == "nav_up") {
+        const float mx = x + sz * 0.5f;
+        rt_->DrawLine({mx, y + sz - 2.0f}, {mx, y + 2.5f}, br, sw);
+        rt_->DrawLine({mx, y + 2.5f}, {mx - 4.0f, y + 6.5f}, br, sw);
+        rt_->DrawLine({mx, y + 2.5f}, {mx + 4.0f, y + 6.5f}, br, sw);
+    } else if (icon_id == "nav_refresh") {
+        rt_->DrawEllipse(D2D1::Ellipse({x + sz * 0.5f, y + sz * 0.5f}, sz * 0.34f, sz * 0.34f), br, sw);
+        rt_->DrawLine({x + sz - 4.5f, y + 2.0f}, {x + sz - 1.5f, y + 4.5f}, br, sw);
+    } else if (icon_id == "download") {
+        const float mx = x + sz * 0.5f;
+        rt_->DrawLine({mx, y + 2.0f}, {mx, y + sz - 4.0f}, br, sw);
+        rt_->DrawLine({mx, y + sz - 4.0f}, {mx - 3.5f, y + sz - 7.5f}, br, sw);
+        rt_->DrawLine({mx, y + sz - 4.0f}, {mx + 3.5f, y + sz - 7.5f}, br, sw);
+        rt_->DrawLine({x + 2.5f, y + sz - 2.0f}, {x + sz - 2.5f, y + sz - 2.0f}, br, sw);
+    } else if (icon_id == "desktop") {
+        rt_->DrawRoundedRectangle({{x + 1.5f, y + 2.5f, x + sz - 1.5f, y + sz - 4.5f}, 1.5f, 1.5f}, br, sw);
+        rt_->DrawLine({x + 4.5f, y + sz - 2.0f}, {x + sz - 4.5f, y + sz - 2.0f}, br, sw);
+    } else if (icon_id == "image") {
+        rt_->DrawRectangle({x + 1.5f, y + 2.5f, x + sz - 1.5f, y + sz - 2.5f}, br, sw);
+        rt_->DrawLine({x + 3.0f, y + sz - 4.0f}, {x + sz * 0.45f, y + sz * 0.5f}, br, 1.2f);
+        rt_->DrawLine({x + sz * 0.45f, y + sz * 0.5f}, {x + sz - 3.0f, y + sz - 4.0f}, br, 1.2f);
+    } else if (icon_id == "music") {
+        rt_->DrawLine({x + 5.0f, y + sz - 3.5f}, {x + 5.0f, y + 3.0f}, br, sw);
+        rt_->DrawLine({x + 5.0f, y + 3.0f}, {x + sz - 3.0f, y + 2.0f}, br, sw);
+        rt_->DrawLine({x + sz - 3.0f, y + 2.0f}, {x + sz - 3.0f, y + sz - 4.5f}, br, sw);
+        rt_->FillEllipse(D2D1::Ellipse({x + 4.0f, y + sz - 3.5f}, 2.0f, 1.6f), br);
+        rt_->FillEllipse(D2D1::Ellipse({x + sz - 4.0f, y + sz - 4.5f}, 2.0f, 1.6f), br);
+    } else if (icon_id == "video") {
+        rt_->DrawRoundedRectangle({{x + 1.5f, y + 3.0f, x + sz - 1.5f, y + sz - 3.0f}, 2.0f, 2.0f}, br, sw);
+        rt_->DrawLine({x + 6.0f, y + 5.0f}, {x + sz - 4.5f, y + sz * 0.5f}, br, 1.2f);
+        rt_->DrawLine({x + sz - 4.5f, y + sz * 0.5f}, {x + 6.0f, y + sz - 5.0f}, br, 1.2f);
+        rt_->DrawLine({x + 6.0f, y + 5.0f}, {x + 6.0f, y + sz - 5.0f}, br, 1.2f);
     } else if (icon_id == "cloud") {
         rt_->DrawRoundedRectangle({{x + 1.5f, y + 5.0f, x + sz - 1.5f, y + sz - 2.5f}, 3.5f, 3.5f}, br, sw);
     } else if (icon_id == "network") {
@@ -556,6 +614,12 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_TIMER: {
+            if (wp == TIMER_PREVIEW_DEBOUNCE) {
+                KillTimer(hwnd_, TIMER_PREVIEW_DEBOUNCE);
+                vm_.refresh_preview();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
             if (wp == TIMER_SUBMENU_HOVER) {
                 KillTimer(hwnd_, TIMER_SUBMENU_HOVER);
                 if (vm_.is_context_menu_open() && pending_hover_depth_ >= 0) {
@@ -703,6 +767,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_DESTROY: {
             KillTimer(hwnd_, TIMER_SUBMENU_HOVER);
+            KillTimer(hwnd_, TIMER_PREVIEW_DEBOUNCE);
             UnregisterHotKey(hwnd_, HOTKEY_GLOBAL_SUMMON);
             vm_.persist_session();
             PostQuitMessage(0);
@@ -947,13 +1012,13 @@ void MainWindow::render_nav_toolbar(float width, float y, float h) {
     br->SetColor(to_d2d(th.colors.border));
     rt_->DrawLine({0, y + h - 1}, {width, y + h - 1}, br, 1.0f);
 
-    struct BtnSpec { const char* glyph; HitZone::Kind kind; };
+    struct BtnSpec { const char* icon_id; HitZone::Kind kind; };
     const BtnSpec nav_btns[] = {
-        {"<",  HitZone::Kind::NavBack},
-        {">",  HitZone::Kind::NavForward},
-        {"^",  HitZone::Kind::NavUp},
-        {"R",  HitZone::Kind::NavRefresh},
-        {"H",  HitZone::Kind::NavHome},
+        {"nav_back",    HitZone::Kind::NavBack},
+        {"nav_forward", HitZone::Kind::NavForward},
+        {"nav_up",      HitZone::Kind::NavUp},
+        {"nav_refresh", HitZone::Kind::NavRefresh},
+        {"home",        HitZone::Kind::NavHome},
     };
 
     float x = 8.0f;
@@ -962,7 +1027,7 @@ void MainWindow::render_nav_toolbar(float width, float y, float h) {
         const bool hov = (mouse_x_ >= r.left && mouse_x_ <= r.right && mouse_y_ >= r.top && mouse_y_ <= r.bottom);
         draw_rect_themed(rt_, br, th, r, th.metrics.button_radius,
                          hov ? th.colors.surface_alt : th.colors.surface, &th.colors.border);
-        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, nb.glyph, {r.left + 9.0f, r.top, r.right, r.bottom});
+        draw_vector_icon(br, nb.icon_id, r.left + 8.0f, r.top + (r.bottom - r.top - 14.0f) * 0.5f, 14.0f, th.colors.text_primary);
         hit_zones_.push_back({nb.kind, r.left, r.top, 30.0f, h - 12.0f, 0, {}, false, 0});
         x += 34.0f;
     }
@@ -1247,9 +1312,14 @@ void MainWindow::render_pane(vm::TabState& pane, bool is_right_pane, float x, fl
             if (got_bmp) {
                 draw_bgra_bitmap(thumb_bmp, {rrect.left + (rw - 56.0f) * 0.5f, rrect.top + 6.0f, rrect.left + (rw + 56.0f) * 0.5f, rrect.top + 62.0f});
             } else {
-                draw_vector_icon(br, entry.is_directory ? "folder" : "file",
-                                 rrect.left + (rw - 30.0f) * 0.5f, rrect.top + 16.0f, 30.0f,
-                                 entry.is_directory ? th.colors.accent : th.colors.text_secondary);
+                shell::RgbaIconBitmap large_ico;
+                if (vm_.thumbnails().load_shell_icon(entry.full_path, entry.is_directory, large_ico, true) && large_ico.width > 0) {
+                    draw_bgra_bitmap(large_ico, {rrect.left + (rw - 44.0f) * 0.5f, rrect.top + 10.0f, rrect.left + (rw + 44.0f) * 0.5f, rrect.top + 54.0f});
+                } else {
+                    draw_vector_icon(br, entry.is_directory ? "folder" : "file",
+                                     rrect.left + (rw - 30.0f) * 0.5f, rrect.top + 16.0f, 30.0f,
+                                     entry.is_directory ? th.colors.accent : th.colors.text_secondary);
+                }
             }
 
             draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary,
@@ -1710,8 +1780,9 @@ void MainWindow::render_settings_window(ID2D1SolidColorBrush* br, float win_w, f
         const bool act = sui.search_query.empty() && (s == active_idx);
         const D2D1_RECT_F sr{px + 10.0f, sy, px + rail_w - 10.0f, sy + 32.0f};
         if (act) draw_rect_themed(rt_, br, th, sr, 4.0f, th.colors.selection_bg, &th.colors.accent);
+        const std::string rail_lbl = (all_sections[s] == "Integration") ? "Explorer Replacement" : all_sections[s];
         draw_utf8_text(rt_, act ? fmt_bold_ : fmt_body_, br, th.colors.text_primary,
-                       all_sections[s], {sr.left + 12.0f, sr.top, sr.right - 6.0f, sr.bottom});
+                       rail_lbl, {sr.left + 12.0f, sr.top, sr.right - 6.0f, sr.bottom});
         hit_zones_.push_back({HitZone::Kind::SettingsSectionTab, sr.left, sr.top, sr.right - sr.left, 32.0f, s, {}, false, 0});
         sy += 36.0f;
     }
@@ -1720,6 +1791,24 @@ void MainWindow::render_settings_window(ID2D1SolidColorBrush* br, float win_w, f
     const D2D1_RECT_F body{px + rail_w + 14.0f, py + 58.0f, px + pw - 14.0f, py + ph - 12.0f};
     rt_->PushAxisAlignedClip(body, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     float cy = body.top + 4.0f - sui.scroll_y;
+
+    // Prominent Quick-Jump Hero Card in General section so Explorer Replacement (`Win+E` & `explorer.exe`) is impossible to miss!
+    if (sui.search_query.empty() && active_sec_name == "General") {
+        const D2D1_RECT_F jump_card{body.left, cy, body.right - 8.0f, cy + 68.0f};
+        draw_rect_themed(rt_, br, th, jump_card, 5.0f, th.colors.surface_alt, &th.colors.accent);
+        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary,
+                       "Explorer Replacement (Win+E Shortcut, Folders & explorer.exe)",
+                       {jump_card.left + 14.0f, jump_card.top + 8.0f, jump_card.right - 220.0f, jump_card.top + 32.0f});
+        draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary,
+                       "Current Status: " + sui.integration_status.state_label() + "  |  Configure Win+E, folder open, and explorer.exe redirect",
+                       {jump_card.left + 14.0f, jump_card.top + 32.0f, jump_card.right - 220.0f, jump_card.bottom - 8.0f});
+        const D2D1_RECT_F jbtn{jump_card.right - 208.0f, jump_card.top + 16.0f, jump_card.right - 14.0f, jump_card.bottom - 16.0f};
+        draw_rect_themed(rt_, br, th, jbtn, 4.0f, th.colors.accent);
+        draw_utf8_text(rt_, fmt_bold_, br, {255,255,255,255}, "Configure Replacement ->",
+                       {jbtn.left + 12.0f, jbtn.top, jbtn.right - 6.0f, jbtn.bottom});
+        hit_zones_.push_back({HitZone::Kind::SettingsActionBtn, jbtn.left, jbtn.top, 194.0f, 36.0f, 0, "jump_integration", false, 0});
+        cy += 78.0f;
+    }
 
     // Special rich cards for Appearance (Theme Gallery), Integration (Status + Restore Windows Defaults), and About!
     if (sui.search_query.empty() && active_sec_name == "Appearance") {
@@ -1741,30 +1830,48 @@ void MainWindow::render_settings_window(ID2D1SolidColorBrush* br, float win_w, f
         }
         cy += 58.0f;
     } else if (sui.search_query.empty() && active_sec_name == "Integration") {
-        const D2D1_RECT_F icard{body.left, cy, body.right - 8.0f, cy + 122.0f};
-        draw_rect_themed(rt_, br, th, icard, 5.0f, th.colors.surface_alt, &th.colors.border);
-        const bool is_active = sui.integration_status.folder_double_click_active || sui.integration_status.folder_context_open_active;
-        const std::string stat_txt = "Status: " + sui.integration_status.state_label();
-        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, stat_txt, {icard.left + 14.0f, icard.top + 10.0f, icard.right - 14.0f, icard.top + 34.0f});
-        draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary,
-                       "Safe opt-in integration writes ONLY under HKCU\\Software\\Classes\\Directory\\shell. No admin required. Undo anytime in one click:",
-                       {icard.left + 14.0f, icard.top + 36.0f, icard.right - 14.0f, icard.top + 64.0f});
+        const D2D1_RECT_F icard{body.left, cy, body.right - 8.0f, cy + 162.0f};
+        draw_rect_themed(rt_, br, th, icard, 5.0f, th.colors.surface_alt, &th.colors.accent);
+        const auto& ist = sui.integration_status;
+        const bool is_hkcu_active = ist.folder_double_click_active && ist.win_e_intercept_active;
 
-        const D2D1_RECT_F en_btn{icard.left + 14.0f, icard.top + 74.0f, icard.left + 240.0f, icard.top + 108.0f};
+        std::string stat_txt = "Default File Manager: " + ist.state_label() + "   |   Win+E: " +
+                               (ist.win_e_intercept_active ? "expstrap" : "Explorer") + "   |   Folders: " +
+                               (ist.folder_double_click_active ? "expstrap" : "Explorer") + "   |   explorer.exe IFEO: " +
+                               (ist.system_wide_ifeo_active ? "Active" : "Off");
+        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, stat_txt,
+                       {icard.left + 14.0f, icard.top + 10.0f, icard.right - 14.0f, icard.top + 34.0f});
+        draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary,
+                       "Per-user Win+E (OpenNewWindow CLSID) & Folder Open require ZERO admin and work even when expstrap is closed. Optional explorer.exe IFEO shim intercepts direct explorer.exe <folder> launches.",
+                       {icard.left + 14.0f, icard.top + 36.0f, icard.right - 14.0f, icard.top + 70.0f});
+
+        const D2D1_RECT_F en_btn{icard.left + 14.0f, icard.top + 78.0f, icard.left + 236.0f, icard.top + 112.0f};
         draw_rect_themed(rt_, br, th, en_btn, 4.0f, th.colors.accent);
         draw_utf8_text(rt_, fmt_bold_, br, {255,255,255,255},
-                       is_active ? "Disable HKCU Handler" : "Enable HKCU Folder Handler",
+                       is_hkcu_active ? "Disable Win+E & Folders" : "Replace Win+E & Folders",
                        {en_btn.left + 14.0f, en_btn.top, en_btn.right, en_btn.bottom});
-        hit_zones_.push_back({HitZone::Kind::SettingsActionBtn, en_btn.left, en_btn.top, 226.0f, 34.0f, 0, "toggle_hkcu", false, 0});
+        hit_zones_.push_back({HitZone::Kind::SettingsActionBtn, en_btn.left, en_btn.top, 222.0f, 34.0f, 0, "toggle_hkcu", false, 0});
 
-        const D2D1_RECT_F rst_btn{icard.left + 252.0f, icard.top + 74.0f, icard.left + 492.0f, icard.top + 108.0f};
+        const D2D1_RECT_F ifeo_btn{icard.left + 246.0f, icard.top + 78.0f, icard.left + 486.0f, icard.top + 112.0f};
+        draw_rect_themed(rt_, br, th, ifeo_btn, 4.0f, ist.system_wide_ifeo_active ? th.colors.selection_bg : th.colors.surface, &th.colors.accent);
+        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary,
+                       ist.system_wide_ifeo_active ? "Disable explorer.exe IFEO" : "Intercept explorer.exe (UAC)",
+                       {ifeo_btn.left + 12.0f, ifeo_btn.top, ifeo_btn.right, ifeo_btn.bottom});
+        hit_zones_.push_back({HitZone::Kind::SettingsActionBtn, ifeo_btn.left, ifeo_btn.top, 240.0f, 34.0f, 0, "toggle_ifeo", false, 0});
+
+        const D2D1_RECT_F rst_btn{icard.left + 496.0f, icard.top + 78.0f, std::min(icard.right - 12.0f, icard.left + 716.0f), icard.top + 112.0f};
         draw_rect_themed(rt_, br, th, rst_btn, 4.0f, th.colors.surface, &th.colors.danger);
         draw_utf8_text(rt_, fmt_bold_, br, th.colors.danger, "Restore Windows Defaults",
-                       {rst_btn.left + 18.0f, rst_btn.top, rst_btn.right, rst_btn.bottom});
-        hit_zones_.push_back({HitZone::Kind::SettingsActionBtn, rst_btn.left, rst_btn.top, 240.0f, 34.0f, 0, "restore_win_defaults", false, 0});
-        cy += 134.0f;
+                       {rst_btn.left + 14.0f, rst_btn.top, rst_btn.right, rst_btn.bottom});
+        hit_zones_.push_back({HitZone::Kind::SettingsActionBtn, rst_btn.left, rst_btn.top, rst_btn.right - rst_btn.left, 34.0f, 0, "restore_win_defaults", false, 0});
+
+        if (!sui.banner_note.empty()) {
+            draw_utf8_text(rt_, fmt_small_, br, th.colors.accent, sui.banner_note,
+                           {icard.left + 14.0f, icard.top + 120.0f, icard.right - 14.0f, icard.bottom - 8.0f});
+        }
+        cy += 174.0f;
     } else if (sui.search_query.empty() && active_sec_name == "About") {
-        draw_utf8_text(rt_, fmt_title_, br, th.colors.text_primary, "expstrap 0.0.2-alpha", {body.left, cy, body.right, cy + 30.0f});
+        draw_utf8_text(rt_, fmt_title_, br, th.colors.text_primary, "expstrap 0.0.2", {body.left, cy, body.right, cy + 30.0f});
         cy += 34.0f;
         draw_utf8_text(rt_, fmt_body_, br, th.colors.text_secondary,
                        "Portable native C++20 / Direct2D Windows file explorer  |  Zero telemetry  |  Out-of-process shell sandbox",
@@ -1796,7 +1903,8 @@ void MainWindow::render_settings_window(ID2D1SolidColorBrush* br, float win_w, f
             const std::string val_str = core::SettingsCatalog::format_value(st, d.id);
             const std::string def_str = core::SettingsCatalog::format_value(factory_defaults, d.id);
             const D2D1_RECT_F ctrl{row.right - 196.0f, row.top + 10.0f, row.right - 68.0f, row.bottom - 10.0f};
-            const bool is_on = (d.kind == core::SettingControlKind::Toggle && (val_str == "On" || val_str == "true"));
+            const bool is_on = (d.kind == core::SettingControlKind::Toggle &&
+                                (val_str == "ON" || val_str.rfind("ON ", 0) == 0 || val_str == "On" || val_str == "true"));
             draw_rect_themed(rt_, br, th, ctrl, 4.0f, is_on ? th.colors.selection_bg : th.colors.surface_alt,
                              is_on ? &th.colors.accent : &th.colors.border);
             draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, val_str,
@@ -2212,7 +2320,7 @@ void MainWindow::on_left_click(float px, float py, bool double_click, bool ctrl,
                     update_tray_and_win_e_hook();
                 } else if (it->payload == "open_data_dir") {
                     vm_.set_overlay(vm::ActiveOverlay::None);
-                    vm_.navigate_to(vm_.env().data_dir().string(), true);
+                    vm_.navigate_to(core::PathUtils::to_utf8(vm_.env().data_dir()), true);
                 }
                 return;
             case HitZone::Kind::MultiRenameField:
@@ -2315,9 +2423,11 @@ void MainWindow::on_left_click(float px, float py, bool double_click, bool ctrl,
                 vm_.close_context_menu();
                 vm_.set_right_pane_focused(it->right_pane);
                 if (double_click || vm_.env().settings().single_click_to_open) {
+                    KillTimer(hwnd_, TIMER_PREVIEW_DEBOUNCE);
                     vm_.activate_item(it->index, ctrl);
                 } else {
-                    vm_.select_single(it->index, shift, ctrl);
+                    vm_.select_single(it->index, shift, ctrl, true);
+                    SetTimer(hwnd_, TIMER_PREVIEW_DEBOUNCE, 35, nullptr);
                 }
                 return;
             case HitZone::Kind::PaletteRow:
@@ -2344,10 +2454,10 @@ void MainWindow::on_left_click(float px, float py, bool double_click, bool ctrl,
             case HitZone::Kind::EditorActionBtn: {
                 if (it->payload == "open_themes_dir") {
                     vm_.set_overlay(vm::ActiveOverlay::None);
-                    vm_.navigate_to(vm_.env().themes_dir().string(), true);
+                    vm_.navigate_to(core::PathUtils::to_utf8(vm_.env().themes_dir()), true);
                 } else if (it->payload == "open_menu_json") {
                     shell::ShellContextMenuExtractor::execute_shell_command(
-                        hwnd_, "notepad.exe", "\"" + vm_.env().context_menu_file().string() + "\"", "", false);
+                        hwnd_, "notepad.exe", "\"" + core::PathUtils::to_utf8(vm_.env().context_menu_file()) + "\"", "", false);
                 } else if (it->payload == "add_ps_item") {
                     core::CustomMenuItem ps;
                     ps.id = "powershell_" + std::to_string(vm_.env().context_menu().items.size() + 1);

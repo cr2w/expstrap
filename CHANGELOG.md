@@ -5,6 +5,13 @@ All notable changes to `expstrap` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.2] - 2026-12-07
+
+### Fixed
+- **Rapid-Click & Unicode Filename Crashes (`0xE06D7363`):** Eliminated all narrow `CP_ACP` `std::filesystem::path` conversions across `PreviewDetector`, `FileOperations`, `ZipArchive`, `ArchiveVfs`, `MultiRename`, `RemoteVfs`, `PluginHost`, `ExplorerState`, `MainWindow`, and sample plugins via `PathUtils::from_utf8` / `PathUtils::to_utf8` (`CP_UTF8`), added `35 ms` `WM_TIMER` preview debouncing on rapid click/arrow selection, and wrapped `MainWindow::wnd_proc` + `refresh_preview()` in C++ exception guards.
+- **File, Folder, Drive, Grid & Window Icons Not Loading:** Fixed `expstrap-thumbsvc` shell icon extraction using Windows 11 `IShellItemImageFactory` (`SIIGBF_ICONONLY`) + 32-bit top-down ARGB `CreateDIBSection` / `DrawIconEx` rendering (fixing transparent/blank `ii.hbmColor` `GetDIBits`), separated per-path cache keys for `.exe`/`.lnk`/`.ico`/`.url`/drives from extension keys, added safe zero-I/O `SHGFI_USEFILEATTRIBUTES` fallback without poisoning disk cache on transient worker timeouts, added large-icon fallback in Grid/Tiles view, replaced ASCII toolbar letters with crisp Direct2D vector glyphs, and embedded multi-size `expstrap.ico` (`IDI_ICON` 101).
+- **Explorer Replacement (`Win+E` & `explorer.exe`) in Settings (`Ctrl+,`):** Renamed and highlighted **Explorer Replacement** in the Settings navigation rail with a prominent quick-jump card in General, fixed `"ON"` toggle state highlighting and live registry binding on all `integration.*` controls, added zero-admin Windows 10/11 per-user `HKCU\Software\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow\command` `Win+E` override (works even when `expstrap.exe` is closed), registered `Folder\shell` alongside `Directory\shell` + `Drive\shell`, and wired UAC-elevated `--apply-ifeo` / `--remove-ifeo` + `DEBUG_ONLY_THIS_PROCESS` shell pass-through for `explorer.exe` redirection with 1-click **Restore Windows Defaults**.
+
 ## [0.0.2-alpha] - 2026-12-07
 
 ### Added

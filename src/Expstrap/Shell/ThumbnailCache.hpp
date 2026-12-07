@@ -39,8 +39,11 @@ public:
     /// @summary Composite 2x2 preview mosaic of the first up to 4 media files inside `folder_path` (§2.5).
     bool load_folder_composite_thumbnail(std::string_view folder_path, int max_edge_px, RgbaIconBitmap& out);
 
-    /// @summary Query real system shell icon + overlays (`SHGFI_ADDOVERLAYS`) via worker or user override in `expstrap/data/icons/`.
-    bool load_shell_icon(std::string_view path_or_ext, bool is_directory, RgbaIconBitmap& out);
+    /// @summary Query real system shell icon + overlays (`SHGFI_ADDOVERLAYS`) via worker, safe `SHGFI_USEFILEATTRIBUTES` fallback, or user override in `expstrap/data/icons/`.
+    bool load_shell_icon(std::string_view path_or_ext, bool is_directory, RgbaIconBitmap& out, bool large_icon = false);
+
+    /// @summary Compute deterministic icon cache key (per-path for `.exe`/`.lnk`/`.ico`/`.url`/drives/special folders, per-extension for regular files).
+    static std::string compute_icon_cache_key(std::string_view path_or_ext, bool is_directory, bool large_icon);
 
     /// @summary Test helper: send `SimulateCrashTest` to worker, verify main process survives, and verify backoff restart.
     bool send_worker_crash_probe_for_test();

@@ -467,7 +467,7 @@ bool ArchiveVirtualFs::read_toc(
     std::vector<RawArchiveItem>& items_out,
     std::string* notice_or_error_out) {
     items_out.clear();
-    const ArchiveFormat fmt = detect_format(archive_file.string());
+    const ArchiveFormat fmt = detect_format(PathUtils::to_utf8(archive_file));
     if (fmt == ArchiveFormat::Unknown) {
         if (notice_or_error_out) *notice_or_error_out = "Unsupported archive format";
         return false;
@@ -579,7 +579,7 @@ std::vector<FileEntry> ArchiveVirtualFs::list_virtual_directory(
 
     std::vector<RawArchiveItem> toc;
     std::string notice;
-    if (!read_toc(std::filesystem::path(parsed.archive_path), toc, &notice)) {
+    if (!read_toc(PathUtils::from_utf8(parsed.archive_path), toc, &notice)) {
         if (status_banner_out) *status_banner_out = notice;
         return out;
     }
@@ -649,13 +649,13 @@ bool ArchiveVirtualFs::extract_single_entry_to_cache(
         return false;
     }
 
-    const std::string cache_hash = Sha256::hash_string_hex(archive_file.string() + "|" + clean_inner).substr(0, 16);
+    const std::string cache_hash = Sha256::hash_string_hex(PathUtils::to_utf8(archive_file) + "|" + clean_inner).substr(0, 16);
     const std::filesystem::path out_dir = cache_root / "archive_extract" / cache_hash;
     std::error_code ec;
     std::filesystem::create_directories(out_dir, ec);
-    const std::filesystem::path dst = out_dir / std::filesystem::path(clean_inner).filename();
+    const std::filesystem::path dst = out_dir / PathUtils::from_utf8(clean_inner).filename();
 
-    const ArchiveFormat fmt = detect_format(archive_file.string());
+    const ArchiveFormat fmt = detect_format(PathUtils::to_utf8(archive_file));
     if (fmt == ArchiveFormat::Rar) {
         std::ofstream ofs(dst, std::ios::binary | std::ios::trunc);
         ofs << "RAR archives are displayed read-only in expstrap v0.0.2-alpha due to UnRAR licensing.\r\n"

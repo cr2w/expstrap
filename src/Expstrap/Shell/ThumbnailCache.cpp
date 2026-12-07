@@ -43,6 +43,75 @@ bool write_exact_bytes(HANDLE hPipe, const uint8_t* src, size_t total) {
     }
     return true;
 }
+
+bool render_safe_attribute_icon_inproc(std::string_view ext_or_dummy, bool is_dir, bool large_icon, RgbaIconBitmap& out) {
+    // Safe in-proc fallback using ONLY SHGFI_USEFILEATTRIBUTES:
+    // Windows resolves the stock system file-class icon purely from registry extension metadata
+    // without touching disk or invoking any third-party per-file shell handler!
+    SHFILEINFOW sfi{};
+    const DWORD attrs = is_dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+    std::wstring query = is_dir
+        ? L"folder"
+        : (ext_or_dummy.empty() ? L"file" : win::utf8_to_wide(ext_or_dummy));
+    const UINT flags = SHGFI_ICON | SHGFI_USEFILEATTRIBUTES | (large_icon ? SHGFI_LARGEICON : SHGFI_SMALLICON);
+    if (!SHGetFileInfoW(query.c_str(), attrs, &sfi, sizeof(sfi), flags) || !sfi.hIcon) {
+        return false;
+    }
+
+    const int px = large_icon ? 48 : 20;
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth       = px;
+    bi.bmiHeader.biHeight      = -px;
+    bi.bmiHeader.biPlanes      = 1;
+    bi.bmiHeader.biBitCount    = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    HDC sdc = GetDC(nullptr);
+    HDC mdc = CreateCompatibleDC(sdc);
+    HBITMAP dib = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    ReleaseDC(nullptr, sdc);
+
+    bool ok = false;
+    if (dib && bits && mdc) {
+        const size_t nbytes = static_cast<size_t>(px * px * 4);
+        std::memset(bits, 0, nbytes);
+        HGDIOBJ old = SelectObject(mdc, dib);
+        if (DrawIconEx(mdc, 0, 0, sfi.hIcon, px, px, 0, nullptr, DI_NORMAL)) {
+            GdiFlush();
+            out.width  = px;
+            out.height = px;
+            out.bgra_pixels.assign(static_cast<const uint8_t*>(bits), static_cast<const uint8_t*>(bits) + nbytes);
+            bool any_alpha = false;
+            bool any_color = false;
+            for (size_t i = 0; i < nbytes; i += 4) {
+                if (out.bgra_pixels[i + 3] != 0) any_alpha = true;
+                if (out.bgra_pixels[i + 0] != 0 || out.bgra_pixels[i + 1] != 0 || out.bgra_pixels[i + 2] != 0) any_color = true;
+            }
+            if (any_alpha) {
+                for (size_t i = 0; i < nbytes; i += 4) {
+                    const uint32_t a = out.bgra_pixels[i + 3];
+                    out.bgra_pixels[i + 0] = static_cast<uint8_t>((out.bgra_pixels[i + 0] * a) / 255u);
+                    out.bgra_pixels[i + 1] = static_cast<uint8_t>((out.bgra_pixels[i + 1] * a) / 255u);
+                    out.bgra_pixels[i + 2] = static_cast<uint8_t>((out.bgra_pixels[i + 2] * a) / 255u);
+                }
+                ok = true;
+            } else if (any_color) {
+                for (size_t i = 0; i < nbytes; i += 4) {
+                    const bool blk = (out.bgra_pixels[i + 0] == 0 && out.bgra_pixels[i + 1] == 0 && out.bgra_pixels[i + 2] == 0);
+                    out.bgra_pixels[i + 3] = blk ? 0 : 255;
+                }
+                ok = true;
+            }
+        }
+        SelectObject(mdc, old);
+    }
+    if (dib) DeleteObject(dib);
+    if (mdc) DeleteDC(mdc);
+    DestroyIcon(sfi.hIcon);
+    return ok;
+}
 #endif
 
 } // namespace
@@ -388,12 +457,13 @@ bool ThumbnailCache::load_folder_composite_thumbnail(std::string_view folder_pat
     std::error_code ec;
     std::vector<std::string> media_files;
     size_t scan_budget = 64;
-    for (const auto& ent : std::filesystem::directory_iterator(std::filesystem::path(folder_path), ec)) {
+    for (const auto& ent : std::filesystem::directory_iterator(core::PathUtils::from_utf8(folder_path), ec)) {
         if (scan_budget-- == 0 || media_files.size() >= 4) break;
         if (!ent.is_regular_file(ec)) continue;
-        const std::string ext = core::PathUtils::extension_lower(ent.path().string());
+        const std::string ent_u8 = core::PathUtils::to_utf8(ent.path());
+        const std::string ext = core::PathUtils::extension_lower(ent_u8);
         if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".bmp" || ext == ".gif") {
-            media_files.push_back(ent.path().string());
+            media_files.push_back(ent_u8);
         }
     }
     if (media_files.empty()) return false;
@@ -429,29 +499,49 @@ bool ThumbnailCache::load_folder_composite_thumbnail(std::string_view folder_pat
     return true;
 }
 
-bool ThumbnailCache::load_shell_icon(std::string_view path_or_ext, bool is_directory, RgbaIconBitmap& out) {
+std::string ThumbnailCache::compute_icon_cache_key(std::string_view path_or_ext, bool is_directory, bool large_icon) {
+    const std::string sz_prefix = large_icon ? "iconL:" : "iconS:";
+    if (is_directory) {
+        // Drive roots (`C:\`, `D:\`) and `shell:` special folders get unique per-path icons;
+        // regular folders share `__folder__` unless they are top-level user profile folders.
+        if (path_or_ext.size() <= 3 || path_or_ext.rfind("shell:", 0) == 0 || path_or_ext.rfind("::{", 0) == 0) {
+            return sz_prefix + "dir:" + std::string(path_or_ext);
+        }
+        return sz_prefix + "__folder__";
+    }
+    const std::string ext = core::PathUtils::extension_lower(path_or_ext);
+    // Per-instance icon formats (`.exe`, `.lnk`, `.ico`, `.url`, `.scr`, `.msc`, `.cur`, `.ani`, `.appref-ms`)
+    // carry embedded/target icons and MUST NOT share a single global bucket!
+    if (ext == ".exe" || ext == ".lnk" || ext == ".ico" || ext == ".url" ||
+        ext == ".scr" || ext == ".msc" || ext == ".cur" || ext == ".ani" || ext == ".appref-ms") {
+        return sz_prefix + "path:" + std::string(path_or_ext);
+    }
+    return sz_prefix + (ext.empty() ? std::string(path_or_ext) : ext);
+}
+
+bool ThumbnailCache::load_shell_icon(std::string_view path_or_ext, bool is_directory, RgbaIconBitmap& out, bool large_icon) {
     const std::string ext = is_directory ? "__folder__" : core::PathUtils::extension_lower(path_or_ext);
-    const std::string cache_key = "icon:" + (ext.empty() ? std::string(path_or_ext) : ext);
+    const std::string cache_key = compute_icon_cache_key(path_or_ext, is_directory, large_icon);
     if (try_get_cached(cache_key, out)) return true;
 
     // 1. Check user icon override folder (`expstrap/data/icons/<name>.png`) per §2.5!
     if (!icons_override_dir_.empty()) {
         const std::string clean_name = is_directory ? "folder" : (ext.size() > 1 ? ext.substr(1) : "file");
-        const auto cand = icons_override_dir_ / (clean_name + ".png");
+        const auto cand = icons_override_dir_ / core::PathUtils::from_utf8(clean_name + ".png");
         std::error_code ec;
-        if (std::filesystem::exists(cand, ec) && load_image_thumbnail(cand.string(), 16, out)) {
+        if (std::filesystem::exists(cand, ec) && load_image_thumbnail(core::PathUtils::to_utf8(cand), large_icon ? 48 : 20, out)) {
             return true;
         }
     }
 
-    // 2. Out-of-proc shell icon + overlay extraction
-    if (out_of_proc_enabled_.load()) {
+    // 2. Out-of-proc shell icon + overlay extraction (`IShellItemImageFactory` + `SHGetFileInfoW` + `DrawIconEx`)
+    if (out_of_proc_enabled_.load() && path_or_ext.find("://") == std::string::npos) {
         core::ipc::WorkerFrame req, resp;
         req.code          = static_cast<uint16_t>(core::ipc::WorkerOp::ExtractShellIcon);
         req.meta["path"]  = std::string(path_or_ext);
         req.meta["isDir"] = is_directory;
-        req.meta["large"] = false;
-        if (call_worker_rpc(req, resp, 800) &&
+        req.meta["large"] = large_icon;
+        if (call_worker_rpc(req, resp, 450) &&
             resp.code == static_cast<uint16_t>(core::ipc::WorkerStatus::Ok)) {
             const int w = static_cast<int>(resp.meta.get_int64("width", 0));
             const int h = static_cast<int>(resp.meta.get_int64("height", 0));
@@ -460,18 +550,27 @@ bool ThumbnailCache::load_shell_icon(std::string_view path_or_ext, bool is_direc
                 out.height      = h;
                 out.bgra_pixels = std::move(resp.blob);
                 std::lock_guard<std::mutex> lock(mutex_);
+                if (mem_cache_.size() > 1024) mem_cache_.clear();
                 mem_cache_[cache_key] = out;
+                write_disk_entry(disk_cache_path(cache_key), out);
                 return true;
             }
         }
     }
 
-    // 3. Built-in crisp fallback badge icon
-    out = synthesize_fallback_icon(ext, is_directory);
-    {
+#if defined(_WIN32)
+    // 3. Safe zero-I/O in-process Windows stock class icon (`SHGFI_USEFILEATTRIBUTES` — never touches file bytes or 3rd-party handlers!)
+    if (render_safe_attribute_icon_inproc(ext, is_directory, large_icon, out) && out.width > 0) {
+        // Cache under generic extension key if worker was unavailable, but do NOT poison per-path `.exe`/`.lnk` keys permanently on disk
         std::lock_guard<std::mutex> lock(mutex_);
+        if (mem_cache_.size() > 1024) mem_cache_.clear();
         mem_cache_[cache_key] = out;
+        return true;
     }
+#endif
+
+    // 4. Built-in crisp fallback badge icon (returned transiently without poisoning disk cache!)
+    out = synthesize_fallback_icon(ext, is_directory);
     return true;
 }
 

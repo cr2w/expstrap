@@ -1,5 +1,6 @@
 #include "PluginHost.hpp"
 #include "../Shell/WinUtils.hpp"
+#include "Expstrap/Core/PathUtils.hpp"
 
 #include <chrono>
 #include <fstream>
@@ -101,7 +102,7 @@ void PluginHost::load_all() {
         oss << ifs.rdbuf();
         core::JsonValue manifest;
         if (!core::JsonValue::parse(oss.str(), manifest) || !manifest.is_object()) {
-            env_.logger().log("WARN", "PluginHost", "Malformed plugin.json in " + subdir.path().string());
+            env_.logger().log("WARN", "PluginHost", "Malformed plugin.json in " + core::PathUtils::to_utf8(subdir.path()));
             continue;
         }
         if (!manifest.get_bool("enabled", true)) continue;
@@ -109,16 +110,15 @@ void PluginHost::load_all() {
         const std::string entry_dll = manifest.get_string("assembly", manifest.get_string("entry"));
         if (entry_dll.empty()) continue;
 
-        const auto dll_full = subdir.path() / entry_dll;
+        const auto dll_full = subdir.path() / core::PathUtils::from_utf8(entry_dll);
         if (!std::filesystem::exists(dll_full, ec)) continue;
 
         void* mod = nullptr;
         ExpstrapPluginQueryFn query_fn = nullptr;
 #if defined(_WIN32)
-        const std::wstring wdll = win::utf8_to_wide(dll_full.string());
-        HMODULE hMod = LoadLibraryW(wdll.c_str());
+        HMODULE hMod = LoadLibraryW(dll_full.c_str());
         if (!hMod) {
-            env_.logger().log("ERROR", "PluginHost", "LoadLibraryW failed for " + dll_full.string());
+            env_.logger().log("ERROR", "PluginHost", "LoadLibraryW failed for " + core::PathUtils::to_utf8(dll_full));
             continue;
         }
         mod = hMod;
@@ -131,7 +131,7 @@ void PluginHost::load_all() {
         }
 #endif
         if (!query_fn) {
-            env_.logger().log("ERROR", "PluginHost", "Missing expstrap_plugin_query_v1 in " + dll_full.string());
+            env_.logger().log("ERROR", "PluginHost", "Missing expstrap_plugin_query_v1 in " + core::PathUtils::to_utf8(dll_full));
 #if defined(_WIN32)
             FreeLibrary(static_cast<HMODULE>(mod));
 #else
@@ -143,7 +143,7 @@ void PluginHost::load_all() {
         try {
             const ExpstrapPluginDescriptor* desc = query_fn();
             if (!desc || desc->abi_version != EXPSTRAP_PLUGIN_ABI_VERSION || !desc->id) {
-                env_.logger().log("ERROR", "PluginHost", "ABI mismatch in " + dll_full.string());
+                env_.logger().log("ERROR", "PluginHost", "ABI mismatch in " + core::PathUtils::to_utf8(dll_full));
 #if defined(_WIN32)
                 FreeLibrary(static_cast<HMODULE>(mod));
 #else
@@ -165,14 +165,14 @@ void PluginHost::load_all() {
             lp.id            = desc->id;
             lp.name          = desc->name ? desc->name : desc->id;
             lp.version       = desc->version ? desc->version : "0.0.1";
-            lp.dll_path      = dll_full.string();
+            lp.dll_path      = core::PathUtils::to_utf8(dll_full);
             lp.module_handle = mod;
             lp.descriptor    = desc;
             lp.healthy       = true;
             plugins_.push_back(std::move(lp));
             env_.logger().log("INFO", "PluginHost", std::string("Loaded plugin: ") + desc->id);
         } catch (...) {
-            env_.logger().log("ERROR", "PluginHost", "Exception loading plugin " + dll_full.string());
+            env_.logger().log("ERROR", "PluginHost", "Exception loading plugin " + core::PathUtils::to_utf8(dll_full));
         }
     }
 }

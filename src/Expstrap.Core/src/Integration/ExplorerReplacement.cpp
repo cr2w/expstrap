@@ -115,13 +115,18 @@ IntegrationStatusCard ExplorerReplacementManager::query_status(
     bool win_e_hook_running,
     bool tray_mode) const {
     IntegrationStatusCard card;
-    card.win_e_intercept_active   = win_e_hook_running;
     card.background_tray_enabled  = tray_mode;
 
+    const std::string clsid_cmd = store_->read_string(
+        "HKCU",
+        "Software\\Classes\\CLSID\\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\\shell\\opennewwindow\\command",
+        "");
     const std::string def_verb = store_->read_string("HKCU", "Software\\Classes\\Directory\\shell", "");
     const std::string open_cmd = store_->read_string("HKCU", "Software\\Classes\\Directory\\shell\\open_in_expstrap\\command", "");
     const std::string ifeo_dbg = store_->read_string("HKLM", "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\explorer.exe", "Debugger");
 
+    card.win_e_clsid_active         = (clsid_cmd.find("expstrap") != std::string::npos);
+    card.win_e_intercept_active     = win_e_hook_running || card.win_e_clsid_active;
     card.folder_double_click_active = (def_verb == "open_in_expstrap" && !open_cmd.empty());
     card.folder_context_open_active = !open_cmd.empty();
     card.system_wide_ifeo_active    = (ifeo_dbg.find("expstrap") != std::string::npos);
@@ -129,11 +134,12 @@ IntegrationStatusCard ExplorerReplacementManager::query_status(
     const int active_channels =
         (card.win_e_intercept_active ? 1 : 0) +
         (card.folder_double_click_active ? 1 : 0) +
-        (card.folder_context_open_active ? 1 : 0);
+        (card.folder_context_open_active ? 1 : 0) +
+        (card.system_wide_ifeo_active ? 1 : 0);
 
     if (active_channels == 0) {
         card.overall_state = DefaultManagerState::WindowsExplorer;
-    } else if (card.win_e_intercept_active && card.folder_double_click_active && card.folder_context_open_active) {
+    } else if (card.win_e_intercept_active && card.folder_double_click_active) {
         card.overall_state = DefaultManagerState::Expstrap;
     } else {
         card.overall_state = DefaultManagerState::Mixed;
@@ -173,11 +179,36 @@ bool ExplorerReplacementManager::apply_per_user_registration(
 
     if (intercept_double_click) {
         store_->write_string("HKCU", "Software\\Classes\\Directory\\shell", "", "open_in_expstrap");
+        store_->write_string("HKCU", "Software\\Classes\\Folder\\shell\\open_in_expstrap", "", "Open in expstrap");
+        store_->write_string("HKCU", "Software\\Classes\\Folder\\shell\\open_in_expstrap", "Icon", std::string(expstrap_exe_path));
+        store_->write_string("HKCU", "Software\\Classes\\Folder\\shell\\open_in_expstrap\\command", "", cmd_val);
+        store_->write_string("HKCU", "Software\\Classes\\Folder\\shell", "", "open_in_expstrap");
         store_->write_string("HKCU", "Software\\Classes\\Drive\\shell", "", "open_in_expstrap");
         store_->write_string("HKCU", "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\expstrap.exe", "", std::string(expstrap_exe_path));
     } else {
         store_->write_string("HKCU", "Software\\Classes\\Directory\\shell", "", "none");
+        store_->delete_tree("HKCU", "Software\\Classes\\Folder\\shell");
         store_->write_string("HKCU", "Software\\Classes\\Drive\\shell", "", "none");
+    }
+    return true;
+}
+
+bool ExplorerReplacementManager::apply_win_e_clsid_override(
+    std::string_view expstrap_exe_path,
+    bool enable,
+    std::string* error_out) {
+    const std::string clsid_root = "Software\\Classes\\CLSID\\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}";
+    if (!enable) {
+        return store_->delete_tree("HKCU", clsid_root);
+    }
+    std::string cmd_val = "\"";
+    cmd_val.append(expstrap_exe_path);
+    cmd_val.append("\"");
+    const std::string cmd_key = clsid_root + "\\shell\\opennewwindow\\command";
+    if (!store_->write_string("HKCU", cmd_key, "", cmd_val) ||
+        !store_->write_string("HKCU", cmd_key, "DelegateExecute", "")) {
+        if (error_out) *error_out = "Failed writing HKCU Win+E OpenNewWindow CLSID override";
+        return false;
     }
     return true;
 }
@@ -204,9 +235,11 @@ bool ExplorerReplacementManager::apply_system_wide_ifeo_redirect(
 bool ExplorerReplacementManager::restore_windows_defaults(std::string* /*error_out*/) {
     store_->write_string("HKCU", "Software\\Classes\\Directory\\shell", "", "none");
     store_->write_string("HKCU", "Software\\Classes\\Drive\\shell", "", "none");
+    store_->delete_tree("HKCU", "Software\\Classes\\Folder\\shell");
     store_->delete_tree("HKCU", "Software\\Classes\\Directory\\shell\\open_in_expstrap");
     store_->delete_tree("HKCU", "Software\\Classes\\Directory\\Background\\shell\\open_in_expstrap");
     store_->delete_tree("HKCU", "Software\\Classes\\Drive\\shell\\open_in_expstrap");
+    store_->delete_tree("HKCU", "Software\\Classes\\CLSID\\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}");
     store_->delete_tree("HKCU", "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\expstrap.exe");
     store_->delete_tree("HKLM", "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\explorer.exe");
     return true;

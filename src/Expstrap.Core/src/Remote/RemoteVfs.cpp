@@ -61,8 +61,10 @@ public:
         std::string* error_out) override {
         std::error_code ec;
         std::filesystem::create_directories(local_dest.parent_path(), ec);
+        std::string dst_slash = PathUtils::to_utf8(local_dest);
+        for (char& c : dst_slash) { if (c == '\\') c = '/'; }
         const std::string batch_cmd =
-            "get \"" + escape_quotes(uri.remote_path) + "\" \"" + escape_quotes(local_dest.generic_string()) + "\"\nquit\n";
+            "get \"" + escape_quotes(uri.remote_path) + "\" \"" + escape_quotes(dst_slash) + "\"\nquit\n";
         std::string stdout_text;
         return run_sftp_batch(uri, prof, batch_cmd, stdout_text, error_out);
     }
@@ -152,9 +154,9 @@ private:
         if (prof && !prof->key_file_path.empty()) {
             cmd += " -i \"" + prof->key_file_path + "\"";
         }
-        cmd += " -b \"" + tmp_batch.string() + "\" ";
+        cmd += " -b \"" + PathUtils::to_utf8(tmp_batch) + "\" ";
         if (!uri.user.empty()) cmd += uri.user + "@";
-        cmd += uri.host + " > \"" + tmp_out.string() + "\" 2>&1";
+        cmd += uri.host + " > \"" + PathUtils::to_utf8(tmp_out) + "\" 2>&1";
 
         const int rc = std::system(cmd.c_str());
         {

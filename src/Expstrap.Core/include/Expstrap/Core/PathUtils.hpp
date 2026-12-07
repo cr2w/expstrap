@@ -2,6 +2,7 @@
 /// @file PathUtils.hpp
 /// @brief Windows path normalization, \\?\ long-path safety, %ENV%, shell:, ::{CLSID}, breadcrumbs, and autocomplete.
 
+#include <filesystem>
 #include <functional>
 #include <string>
 #include <string_view>
@@ -17,6 +18,12 @@ struct BreadcrumbSegment {
 class PathUtils {
 public:
     using EnvLookupFn = std::function<std::string(std::string_view)>;
+
+    /// @summary Construct `std::filesystem::path` safely from UTF-8 on Windows & POSIX (NEVER uses narrow ANSI codepage!).
+    static std::filesystem::path from_utf8(std::string_view utf8_path);
+
+    /// @summary Convert `std::filesystem::path` safely to UTF-8 `std::string` (NEVER throws error 1113 `No mapping for the Unicode character`!).
+    static std::string to_utf8(const std::filesystem::path& p);
 
     /// @summary Normalize slashes to `\`, collapse `.` and `..`, preserve drive roots (`C:\`), UNC (`\\server\share`), and `shell:`/`::{...}`.
     static std::string normalize_windows_path(std::string_view raw_path);

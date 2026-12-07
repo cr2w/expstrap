@@ -1,9 +1,9 @@
 /// @file Program.cpp
-/// @brief Entry point for `expstrap.exe` (`0.0.2-alpha`).
+/// @brief Entry point for `expstrap.exe` (`0.0.2`).
 ///        Installs atomic single-instance crash coordinator (`crash-YYYYMMDD-HHMMSS.log`, zero mojibake,
-///        Open Folder & Restart actions), handles `--ifeo-shim` Explorer integration forwarding,
-///        initializes COM STA + portable data dir, supports `--headless-smoke-test` for CI verification,
-///        measures cold startup time, and opens directly to the interactive Home page.
+///        Open Folder & Restart actions), handles `--ifeo-shim` (`DEBUG_ONLY_THIS_PROCESS` bypass!),
+///        `--apply-ifeo` / `--remove-ifeo` elevated helpers, initializes COM STA + portable data dir,
+///        supports `--headless-smoke-test` for CI verification, measures cold startup time, and opens to Home.
 
 #include "Services/PortableEnvironment.hpp"
 #include "Shell/WinUtils.hpp"
@@ -11,6 +11,7 @@
 #include "Views/MainWindow.hpp"
 #include "Expstrap/Core/Crash/CrashGuard.hpp"
 #include "Expstrap/Core/Integration/ExplorerReplacement.hpp"
+#include "Expstrap/Core/PathUtils.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -76,7 +77,7 @@ void show_single_crash_dialog(const std::filesystem::path& crash_log_path, std::
     const std::wstring title = expstrap::core::crash::CrashCoordinator::canonical_dialog_title_wide();
 
     std::string body = "expstrap encountered an unexpected error and saved a diagnostic report:\n\n";
-    body += crash_log_path.string();
+    body += expstrap::core::PathUtils::to_utf8(crash_log_path);
     body += "\n\n";
     body += std::string(summary);
     body += "\n\nYes = Restart expstrap   |   No = Open Logs Folder   |   Cancel = Close";
@@ -99,41 +100,102 @@ void show_single_crash_dialog(const std::filesystem::path& crash_log_path, std::
 }
 #endif
 
+#if defined(_WIN32)
+void launch_real_explorer_bypassing_ifeo(const std::vector<std::string>& forward_args) {
+    wchar_t win_dir[MAX_PATH]{};
+    const UINT wlen = GetWindowsDirectoryW(win_dir, MAX_PATH);
+    std::wstring real_exp = (wlen > 0 && wlen < MAX_PATH)
+        ? (std::wstring(win_dir) + L"\\explorer.exe")
+        : L"C:\\Windows\\explorer.exe";
+
+    std::wstring cmd_line = L"\"" + real_exp + L"\"";
+    for (const auto& a : forward_args) {
+        cmd_line += L" \"" + expstrap::win::utf8_to_wide(a) + L"\"";
+    }
+    std::vector<wchar_t> mutable_cmd(cmd_line.begin(), cmd_line.end());
+    mutable_cmd.push_back(L'\0');
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    // CRITICAL: Creating a process with `DEBUG_ONLY_THIS_PROCESS` instructs the NT kernel (`NtCreateUserProcess`)
+    // NOT to recursively invoke the IFEO `Debugger` value on `explorer.exe`, then `DebugSetProcessKillOnExit(FALSE)`
+    // + `DebugActiveProcessStop` immediately detaches so real `explorer.exe` runs freely!
+    if (CreateProcessW(real_exp.c_str(), mutable_cmd.data(), nullptr, nullptr, FALSE,
+                       DEBUG_ONLY_THIS_PROCESS, nullptr, nullptr, &si, &pi)) {
+        DebugSetProcessKillOnExit(FALSE);
+        DebugActiveProcessStop(pi.dwProcessId);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+}
+#endif
+
 int app_main(const std::vector<std::string>& args, int cmd_show) {
     const auto boot_start = std::chrono::steady_clock::now();
 
+    std::string ifeo_parsed_folder;
     for (size_t i = 1; i < args.size(); ++i) {
         const auto& a = args[i];
         if (a == "--headless-smoke-test") {
             return run_headless_smoke_test();
         }
         if (a == "--version" || a == "-v") {
-            std::printf("expstrap 0.0.2-alpha\n");
+            std::printf("expstrap 0.0.2\n");
             return 0;
         }
+        if (a == "--apply-ifeo" || a == "--remove-ifeo") {
+            const std::string self_exe = expstrap::core::PathUtils::to_utf8(
+                expstrap::win::executable_directory() / "expstrap.exe");
+            expstrap::core::integration::ExplorerReplacementManager mgr;
+            std::string err;
+            return mgr.apply_system_wide_ifeo_redirect(self_exe, a == "--apply-ifeo", &err) ? 0 : 1;
+        }
         if (a == "--ifeo-shim") {
-            // §2.8: Advanced IFEO Explorer shim: forward shell startup / desktop / Special CLSID invocations
-            // to real `C:\Windows\explorer.exe`, and only open folder paths in expstrap!
-            bool handle_here = false;
-            for (size_t j = i + 1; j < args.size(); ++j) {
-                const auto& tok = args[j];
-                if (!tok.empty() && tok[0] != '/' && tok[0] != '-' && tok.find("::{") == std::string::npos) {
-                    handle_here = true;
+            // §2.8: Advanced IFEO Explorer shim:
+            // `args[i + 1]` is the target image path (`C:\Windows\explorer.exe`), followed by explorer's arguments.
+            // Pass desktop shell startup, `/factory,...` COM activations, and `::{CLSID}` special views to real
+            // `explorer.exe` via `DEBUG_ONLY_THIS_PROCESS` bypass; open folder/file/select targets in `expstrap`!
+            std::vector<std::string> exp_args;
+            for (size_t j = i + 2; j < args.size(); ++j) {
+                exp_args.push_back(args[j]);
+            }
+
+            bool pass_to_real_explorer = exp_args.empty();
+            for (const auto& tok : exp_args) {
+                if (tok.rfind("/factory", 0) == 0 || tok.rfind("-factory", 0) == 0 ||
+                    tok.rfind("/idlist", 0) == 0  || tok.find("::{") != std::string::npos) {
+                    pass_to_real_explorer = true;
                     break;
                 }
             }
-            if (!handle_here) {
-#if defined(_WIN32)
-                std::wstring joined;
-                for (size_t j = i + 1; j < args.size(); ++j) {
-                    if (!joined.empty()) joined += L" ";
-                    joined += L"\"" + expstrap::win::utf8_to_wide(args[j]) + L"\"";
+
+            if (!pass_to_real_explorer) {
+                for (const auto& tok : exp_args) {
+                    if (tok.rfind("/select,", 0) == 0 && tok.size() > 8) {
+                        ifeo_parsed_folder = expstrap::core::PathUtils::parent_path(tok.substr(8));
+                        break;
+                    }
+                    if (tok.rfind("/root,", 0) == 0 && tok.size() > 6) {
+                        ifeo_parsed_folder = tok.substr(6);
+                        break;
+                    }
+                    if (tok == "/e" || tok == "/n" || tok == "," || (!tok.empty() && (tok[0] == '/' || tok[0] == '-'))) {
+                        continue;
+                    }
+                    ifeo_parsed_folder = tok;
+                    break;
                 }
-                ShellExecuteW(nullptr, L"open", L"C:\\Windows\\explorer.exe",
-                              joined.empty() ? nullptr : joined.c_str(), nullptr, SW_SHOWNORMAL);
+                if (ifeo_parsed_folder.empty()) {
+                    ifeo_parsed_folder = "shell:Home";
+                }
+            } else {
+#if defined(_WIN32)
+                launch_real_explorer_bypassing_ifeo(exp_args);
 #endif
                 return 0;
             }
+            break;
         }
     }
 
@@ -160,12 +222,14 @@ int app_main(const std::vector<std::string>& args, int cmd_show) {
         });
         crash_coord.install_process_handlers();
 
-        std::string initial_folder;
-        for (size_t i = 1; i < args.size(); ++i) {
-            if (args[i] == "--ifeo-shim") continue;
-            if (!args[i].empty() && args[i][0] != '-') {
-                initial_folder = args[i];
-                break;
+        std::string initial_folder = ifeo_parsed_folder;
+        if (initial_folder.empty()) {
+            for (size_t i = 1; i < args.size(); ++i) {
+                if (args[i] == "--ifeo-shim") break;
+                if (!args[i].empty() && args[i][0] != '-') {
+                    initial_folder = args[i];
+                    break;
+                }
             }
         }
 

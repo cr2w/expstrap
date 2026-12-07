@@ -309,6 +309,7 @@ struct AppSettings {
     bool replace_folder_double_click  = false;
     bool add_folder_context_verb      = false;
     bool background_tray_mode         = false;
+    bool system_ifeo_redirect         = false;
     bool always_on_top                = false;
     bool enable_global_hotkey         = false;
     std::string global_hotkey         = "Win+Shift+E";

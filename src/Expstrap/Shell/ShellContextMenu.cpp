@@ -500,7 +500,7 @@ BuiltContextMenu ShellContextMenuExtractor::build_menu(
     auto bin_exists = [](std::string_view p) -> bool {
         const std::string expanded = core::PathUtils::expand_env_vars(p);
         std::error_code ec;
-        return std::filesystem::exists(std::filesystem::path(expanded), ec);
+        return std::filesystem::exists(core::PathUtils::from_utf8(expanded), ec);
     };
 
     auto convert_custom_recursive = [&](const core::CustomMenuItem& citem, auto& self_ref, int depth) -> UnifiedMenuItem {

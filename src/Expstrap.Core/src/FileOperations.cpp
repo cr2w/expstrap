@@ -13,13 +13,14 @@ namespace expstrap::core {
 namespace {
 
 std::filesystem::path resolve_conflict_path(const std::filesystem::path& candidate) {
-    if (!std::filesystem::exists(candidate)) return candidate;
-    const std::string stem = candidate.stem().string();
-    const std::string ext  = candidate.extension().string();
+    std::error_code ec;
+    if (!std::filesystem::exists(candidate, ec)) return candidate;
+    const std::string stem = PathUtils::to_utf8(candidate.stem());
+    const std::string ext  = PathUtils::to_utf8(candidate.extension());
     const auto parent      = candidate.parent_path();
     for (int i = 1; i < 10000; ++i) {
-        auto next = parent / (stem + " (" + std::to_string(i) + ")" + ext);
-        if (!std::filesystem::exists(next)) return next;
+        auto next = parent / PathUtils::from_utf8(stem + " (" + std::to_string(i) + ")" + ext);
+        if (!std::filesystem::exists(next, ec)) return next;
     }
     return candidate;
 }
@@ -368,7 +369,7 @@ FileOpResult FileOperationCoordinator::undo() {
             break;
         case UndoActionKind::BatchRenamed:
             for (auto it = rec.batch_rename_pairs.rbegin(); it != rec.batch_rename_pairs.rend(); ++it) {
-                const auto cur = (std::filesystem::path(rec.original_dir) / it->second).string();
+                const auto cur = PathUtils::to_utf8(PathUtils::from_utf8(rec.original_dir) / PathUtils::from_utf8(it->second));
                 res = backend_.rename_item(cur, it->first);
                 if (!res.success) break;
             }
@@ -405,7 +406,7 @@ FileOpResult FileOperationCoordinator::redo() {
             break;
         case UndoActionKind::BatchRenamed:
             for (const auto& [old_n, new_n] : rec.batch_rename_pairs) {
-                const auto cur = (std::filesystem::path(rec.original_dir) / old_n).string();
+                const auto cur = PathUtils::to_utf8(PathUtils::from_utf8(rec.original_dir) / PathUtils::from_utf8(old_n));
                 res = backend_.rename_item(cur, new_n);
                 if (!res.success) break;
             }
@@ -434,13 +435,13 @@ FileOpResult StdFsFileOperationBackend::copy_items(
     FileOpProgressCallback progress) {
     FileOpResult out;
     std::error_code ec;
-    const std::filesystem::path dst_root(destination_dir);
+    const std::filesystem::path dst_root = PathUtils::from_utf8(destination_dir);
     std::filesystem::create_directories(dst_root, ec);
 
     for (size_t i = 0; i < sources.size(); ++i) {
-        const std::filesystem::path src(sources[i]);
+        const std::filesystem::path src = PathUtils::from_utf8(sources[i]);
         if (progress) {
-            FileOpProgress p{"Copying items", src.filename().string(), i, sources.size(), 0, 0, false};
+            FileOpProgress p{"Copying items", PathUtils::to_utf8(src.filename()), i, sources.size(), 0, 0, false};
             if (!progress(p)) {
                 out.success = false;
                 out.aborted = true;
@@ -449,7 +450,7 @@ FileOpResult StdFsFileOperationBackend::copy_items(
             }
         }
         std::filesystem::path dst = dst_root / src.filename();
-        if (std::filesystem::exists(dst)) {
+        if (std::filesystem::exists(dst, ec)) {
             if (conflict_policy == ConflictResolution::Cancel) {
                 out.success = false;
                 out.aborted = true;
@@ -470,7 +471,7 @@ FileOpResult StdFsFileOperationBackend::copy_items(
             out.error_message = ec.message();
             return out;
         }
-        out.produced_paths.push_back(dst.string());
+        out.produced_paths.push_back(PathUtils::to_utf8(dst));
     }
     return out;
 }
@@ -482,13 +483,13 @@ FileOpResult StdFsFileOperationBackend::move_items(
     FileOpProgressCallback progress) {
     FileOpResult out;
     std::error_code ec;
-    const std::filesystem::path dst_root(destination_dir);
+    const std::filesystem::path dst_root = PathUtils::from_utf8(destination_dir);
     std::filesystem::create_directories(dst_root, ec);
 
     for (size_t i = 0; i < sources.size(); ++i) {
-        const std::filesystem::path src(sources[i]);
+        const std::filesystem::path src = PathUtils::from_utf8(sources[i]);
         if (progress) {
-            FileOpProgress p{"Moving items", src.filename().string(), i, sources.size(), 0, 0, false};
+            FileOpProgress p{"Moving items", PathUtils::to_utf8(src.filename()), i, sources.size(), 0, 0, false};
             if (!progress(p)) {
                 out.success = false;
                 out.aborted = true;
@@ -496,7 +497,7 @@ FileOpResult StdFsFileOperationBackend::move_items(
             }
         }
         std::filesystem::path dst = dst_root / src.filename();
-        if (std::filesystem::exists(dst)) {
+        if (std::filesystem::exists(dst, ec)) {
             if (conflict_policy == ConflictResolution::Cancel) {
                 out.success = false;
                 out.aborted = true;
@@ -520,7 +521,7 @@ FileOpResult StdFsFileOperationBackend::move_items(
             out.error_message = ec.message();
             return out;
         }
-        out.produced_paths.push_back(dst.string());
+        out.produced_paths.push_back(PathUtils::to_utf8(dst));
     }
     return out;
 }
@@ -540,7 +541,7 @@ FileOpResult StdFsFileOperationBackend::delete_items(
                 return out;
             }
         }
-        std::filesystem::remove_all(targets[i], ec);
+        std::filesystem::remove_all(PathUtils::from_utf8(targets[i]), ec);
         if (ec) {
             out.success = false;
             out.error_message = ec.message();
@@ -553,42 +554,42 @@ FileOpResult StdFsFileOperationBackend::delete_items(
 FileOpResult StdFsFileOperationBackend::rename_item(std::string_view target_path, std::string_view new_leaf_name) {
     FileOpResult out;
     std::error_code ec;
-    const std::filesystem::path src(target_path);
-    const std::filesystem::path dst = src.parent_path() / std::filesystem::path(new_leaf_name);
+    const std::filesystem::path src = PathUtils::from_utf8(target_path);
+    const std::filesystem::path dst = src.parent_path() / PathUtils::from_utf8(new_leaf_name);
     std::filesystem::rename(src, dst, ec);
     if (ec) {
         out.success = false;
         out.error_message = ec.message();
         return out;
     }
-    out.produced_paths.push_back(dst.string());
+    out.produced_paths.push_back(PathUtils::to_utf8(dst));
     return out;
 }
 
 FileOpResult StdFsFileOperationBackend::create_folder(std::string_view folder_path) {
     FileOpResult out;
     std::error_code ec;
-    const std::filesystem::path target = resolve_conflict_path(std::filesystem::path(folder_path));
+    const std::filesystem::path target = resolve_conflict_path(PathUtils::from_utf8(folder_path));
     std::filesystem::create_directories(target, ec);
     if (ec) {
         out.success = false;
         out.error_message = ec.message();
         return out;
     }
-    out.produced_paths.push_back(target.string());
+    out.produced_paths.push_back(PathUtils::to_utf8(target));
     return out;
 }
 
 FileOpResult StdFsFileOperationBackend::create_empty_file(std::string_view file_path) {
     FileOpResult out;
-    const std::filesystem::path target = resolve_conflict_path(std::filesystem::path(file_path));
+    const std::filesystem::path target = resolve_conflict_path(PathUtils::from_utf8(file_path));
     std::ofstream ofs(target, std::ios::binary);
     if (!ofs) {
         out.success = false;
         out.error_message = "Unable to create file";
         return out;
     }
-    out.produced_paths.push_back(target.string());
+    out.produced_paths.push_back(PathUtils::to_utf8(target));
     return out;
 }
 
@@ -785,16 +786,17 @@ bool ZipArchive::compress_to_zip(
             const auto base_parent = root_item.parent_path();
             for (const auto& dir_ent : std::filesystem::recursive_directory_iterator(root_item, ec)) {
                 if (dir_ent.is_regular_file(ec)) {
-                    const auto rel = std::filesystem::relative(dir_ent.path(), base_parent, ec).generic_string();
+                    std::string rel = PathUtils::to_utf8(std::filesystem::relative(dir_ent.path(), base_parent, ec));
+                    for (char& c : rel) { if (c == '\\') c = '/'; }
                     if (!add_single_file(dir_ent.path(), rel)) {
-                        if (error_out) *error_out = "Failed archiving file: " + dir_ent.path().string();
+                        if (error_out) *error_out = "Failed archiving file: " + PathUtils::to_utf8(dir_ent.path());
                         return false;
                     }
                 }
             }
         } else if (std::filesystem::is_regular_file(root_item, ec)) {
-            if (!add_single_file(root_item, root_item.filename().generic_string())) {
-                if (error_out) *error_out = "Failed archiving file: " + root_item.string();
+            if (!add_single_file(root_item, PathUtils::to_utf8(root_item.filename()))) {
+                if (error_out) *error_out = "Failed archiving file: " + PathUtils::to_utf8(root_item);
                 return false;
             }
         }
@@ -894,9 +896,11 @@ bool ZipArchive::extract_zip(
         cd_pos += 46 + name_len + extra_len + comm_len;
 
         // Zip-slip path traversal guard
-        const auto target_path = std::filesystem::weakly_canonical(destination_dir / rel_name, ec);
-        const auto target_str = target_path.generic_string();
-        const auto root_str   = canon_dest.generic_string();
+        const auto target_path = std::filesystem::weakly_canonical(destination_dir / PathUtils::from_utf8(rel_name), ec);
+        std::string target_str = PathUtils::to_utf8(target_path);
+        std::string root_str   = PathUtils::to_utf8(canon_dest);
+        for (char& c : target_str) { if (c == '\\') c = '/'; }
+        for (char& c : root_str)   { if (c == '\\') c = '/'; }
         if (target_str.rfind(root_str, 0) != 0) {
             if (error_out) *error_out = "Blocked unsafe zip entry path: " + rel_name;
             return false;
@@ -941,7 +945,7 @@ bool ZipArchive::extract_zip(
         std::filesystem::create_directories(target_path.parent_path(), ec);
         std::ofstream out_file(target_path, std::ios::binary);
         if (!out_file) {
-            if (error_out) *error_out = "Unable to write extracted file: " + target_path.string();
+            if (error_out) *error_out = "Unable to write extracted file: " + PathUtils::to_utf8(target_path);
             return false;
         }
         if (!plain.empty()) {
@@ -973,8 +977,8 @@ void RotatingLogger::rotate_if_needed_unlocked() {
     if (ec || sz < max_bytes_) return;
 
     for (int i = max_files_ - 1; i >= 1; --i) {
-        const auto older = std::filesystem::path(log_path_.string() + "." + std::to_string(i));
-        const auto newer = (i == 1) ? log_path_ : std::filesystem::path(log_path_.string() + "." + std::to_string(i - 1));
+        const auto older = PathUtils::from_utf8(PathUtils::to_utf8(log_path_) + "." + std::to_string(i));
+        const auto newer = (i == 1) ? log_path_ : PathUtils::from_utf8(PathUtils::to_utf8(log_path_) + "." + std::to_string(i - 1));
         if (std::filesystem::exists(newer, ec)) {
             std::filesystem::remove(older, ec);
             std::filesystem::rename(newer, older, ec);
@@ -1126,6 +1130,7 @@ bool AppSettings::from_json_string(std::string_view text, AppSettings& out, std:
     s.replace_folder_double_click     = root.get_bool("replaceFolderDoubleClick", false);
     s.add_folder_context_verb         = root.get_bool("addFolderContextVerb", false);
     s.background_tray_mode            = root.get_bool("backgroundTrayMode", false);
+    s.system_ifeo_redirect            = root.get_bool("systemIfeoRedirect", false);
     s.dual_pane                       = root.get_bool("dualPane", false);
     s.always_on_top                   = root.get_bool("alwaysOnTop", false);
     s.enable_global_hotkey            = root.get_bool("enableGlobalHotkey", false);
@@ -1248,6 +1253,7 @@ std::string AppSettings::to_json_string(int indent) const {
     root["replaceFolderDoubleClick"]   = replace_folder_double_click;
     root["addFolderContextVerb"]       = add_folder_context_verb;
     root["backgroundTrayMode"]         = background_tray_mode;
+    root["systemIfeoRedirect"]         = system_ifeo_redirect;
     root["dualPane"]                   = dual_pane;
     root["alwaysOnTop"]                = always_on_top;
     root["enableGlobalHotkey"]         = enable_global_hotkey;

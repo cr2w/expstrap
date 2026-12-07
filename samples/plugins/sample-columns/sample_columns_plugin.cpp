@@ -4,8 +4,16 @@
 #define EXPSTRAP_PLUGIN_EXPORT_BUILD
 #include "expstrap_plugin.h"
 
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#endif
+
 #include <algorithm>
 #include <cctype>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <string_view>
@@ -13,6 +21,19 @@
 namespace {
 
 const ExpstrapHostApi* g_host = nullptr;
+
+std::filesystem::path plugin_path_from_utf8(const char* utf8) {
+    if (!utf8 || !*utf8) return {};
+#if defined(_WIN32)
+    const int n = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, nullptr, 0);
+    if (n <= 1) return {};
+    std::wstring w(static_cast<size_t>(n - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8, -1, w.data(), n);
+    return std::filesystem::path(w);
+#else
+    return std::filesystem::path(utf8);
+#endif
+}
 
 bool is_text_extension(std::string_view path) noexcept {
     const size_t dot = path.find_last_of('.');
@@ -29,7 +50,7 @@ bool is_text_extension(std::string_view path) noexcept {
 
 bool count_file_lines(const char* path_utf8, uint64_t& out_lines) {
     if (!path_utf8 || !is_text_extension(path_utf8)) return false;
-    std::ifstream ifs(path_utf8, std::ios::binary);
+    std::ifstream ifs(plugin_path_from_utf8(path_utf8), std::ios::binary);
     if (!ifs) return false;
 
     uint64_t lines = 0;

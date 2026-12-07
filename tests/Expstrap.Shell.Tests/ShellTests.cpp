@@ -10,7 +10,9 @@
 #include "Services/PortableEnvironment.hpp"
 #include "Shell/ShellContextMenu.hpp"
 #include "Shell/ShellEnumerator.hpp"
+#include "Shell/ThumbnailCache.hpp"
 #include "Shell/WinUtils.hpp"
+#include "Expstrap/Core/PathUtils.hpp"
 
 #include <chrono>
 #include <filesystem>
@@ -295,9 +297,31 @@ void test_dynamic_sample_plugins_loading() {
     CHECK_EQ(clip_captured, "3");
 
     core::PreviewData md_prev;
-    CHECK_TRUE(host.try_render_preview(sample_md.string(), ".md", md_prev));
+    CHECK_TRUE(host.try_render_preview(core::PathUtils::to_utf8(sample_md), ".md", md_prev));
     CHECK_EQ(md_prev.title, "Sample Title");
     CHECK_TRUE(md_prev.text_body.find("══ Sample Title ══") != std::string::npos);
+
+    // Verify Unicode non-ASCII filename through C-ABI plugins + ThumbnailCache per-path/per-extension keys
+    const auto uni_md = tmp / core::PathUtils::from_utf8("notes_\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E.md");
+    {
+        std::ofstream(uni_md, std::ios::binary) << "# Unicode Heading\n- bullet\n";
+    }
+    CHECK_EQ(host.compute_column_cell("sample.lines", core::PathUtils::to_utf8(uni_md), false), "2");
+    core::PreviewData uni_prev;
+    CHECK_TRUE(host.try_render_preview(core::PathUtils::to_utf8(uni_md), ".md", uni_prev));
+    CHECK_EQ(uni_prev.title, "Unicode Heading");
+
+    CHECK_TRUE(shell::ThumbnailCache::compute_icon_cache_key("C:\\Apps\\a.exe", false, false) !=
+               shell::ThumbnailCache::compute_icon_cache_key("C:\\Apps\\b.exe", false, false));
+    CHECK_EQ(shell::ThumbnailCache::compute_icon_cache_key("C:\\Docs\\a.txt", false, false),
+             shell::ThumbnailCache::compute_icon_cache_key("C:\\Docs\\b.txt", false, false));
+    CHECK_TRUE(shell::ThumbnailCache::compute_icon_cache_key("C:\\Docs\\a.txt", false, false) !=
+               shell::ThumbnailCache::compute_icon_cache_key("C:\\Docs\\a.txt", false, true));
+
+    shell::ThumbnailCache tcache(tmp / "cache");
+    shell::RgbaIconBitmap ico_bmp;
+    CHECK_TRUE(tcache.load_shell_icon(core::PathUtils::to_utf8(uni_md), false, ico_bmp, false));
+    CHECK_TRUE(ico_bmp.width > 0 && ico_bmp.height > 0);
 
     host.unload_all();
     std::filesystem::remove_all(tmp, ec);

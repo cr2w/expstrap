@@ -448,9 +448,29 @@ void test_multi_rename_archive_remote_and_integration() {
     integration::ExplorerReplacementManager imgr(&mem_reg);
     CHECK_TRUE(imgr.query_status("C:\\Apps\\expstrap.exe", false, false).overall_state == integration::DefaultManagerState::WindowsExplorer);
     CHECK_TRUE(imgr.apply_per_user_registration("C:\\Apps\\expstrap.exe", true, true));
-    CHECK_TRUE(imgr.query_status("C:\\Apps\\expstrap.exe", true, true).overall_state == integration::DefaultManagerState::Expstrap);
+    CHECK_TRUE(imgr.apply_win_e_clsid_override("C:\\Apps\\expstrap.exe", true));
+    CHECK_TRUE(imgr.query_status("C:\\Apps\\expstrap.exe", false, false).win_e_clsid_active);
+    CHECK_TRUE(imgr.query_status("C:\\Apps\\expstrap.exe", false, false).overall_state == integration::DefaultManagerState::Expstrap);
     CHECK_TRUE(imgr.restore_windows_defaults());
+    CHECK_TRUE(!imgr.query_status("C:\\Apps\\expstrap.exe", false, false).win_e_clsid_active);
     CHECK_TRUE(imgr.query_status("C:\\Apps\\expstrap.exe", false, false).overall_state == integration::DefaultManagerState::WindowsExplorer);
+
+    // 5. UTF-8 non-ASCII path round-trip & PreviewInspector regression test for 0xE06D7363 (`CP_ACP` crash on Unicode filenames!)
+    const std::string uni_name = "track_\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E_\xD1\x84\xD0\xB0\xD0\xB9\xD0\xBB_\xF0\x9F\x8E\xB5.lrc";
+    const auto uni_dir = std::filesystem::temp_directory_path() / PathUtils::from_utf8("expstrap_utf8_\xE6\x97\xA5\xE6\x9C\xAC");
+    std::filesystem::remove_all(uni_dir, ec);
+    std::filesystem::create_directories(uni_dir, ec);
+    const auto uni_file = uni_dir / PathUtils::from_utf8(uni_name);
+    {
+        std::ofstream uofs(uni_file, std::ios::binary);
+        uofs << "[00:01.00] Unicode path test\n";
+    }
+    CHECK_EQ(PathUtils::to_utf8(uni_file.filename()), uni_name);
+    const auto uni_prev = PreviewInspector::inspect_path(uni_file);
+    CHECK_TRUE(uni_prev.type == PreviewType::LyricsLrc);
+    CHECK_EQ(uni_prev.title, uni_name);
+    CHECK_EQ(uni_prev.lrc_lines.size(), size_t(1));
+    std::filesystem::remove_all(uni_dir, ec);
 }
 
 void test_virtualization_and_perf_and_sha256() {

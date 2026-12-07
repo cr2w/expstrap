@@ -367,7 +367,7 @@ std::vector<MultiRenamePreviewRow> MultiRenameEngine::compute_preview(
         }
         if (r.changed && originals_in_batch.count(key) == 0) {
             std::error_code ec;
-            const std::filesystem::path cand = std::filesystem::path(r.original_full_path).parent_path() / r.proposed_name;
+            const std::filesystem::path cand = PathUtils::from_utf8(r.original_full_path).parent_path() / PathUtils::from_utf8(r.proposed_name);
             if (std::filesystem::exists(cand, ec)) {
                 r.has_conflict    = true;
                 r.conflict_reason = "Target file already exists on disk";
@@ -407,11 +407,11 @@ FileOpResult MultiRenameEngine::execute_batch(
         }
         if (undo_out) {
             if (undo_out->directory.empty()) {
-                undo_out->directory = std::filesystem::path(r.original_full_path).parent_path().string();
+                undo_out->directory = PathUtils::to_utf8(PathUtils::from_utf8(r.original_full_path).parent_path());
             }
             undo_out->old_to_new_leaf_names.push_back({r.original_name, r.proposed_name});
         }
-        const auto dst_path = (std::filesystem::path(r.original_full_path).parent_path() / r.proposed_name).string();
+        const auto dst_path = PathUtils::to_utf8(PathUtils::from_utf8(r.original_full_path).parent_path() / PathUtils::from_utf8(r.proposed_name));
         overall.produced_paths.push_back(dst_path);
     }
 
@@ -428,7 +428,7 @@ FileOpResult MultiRenameEngine::undo_batch(
     for (auto it = undo_record.old_to_new_leaf_names.rbegin();
          it != undo_record.old_to_new_leaf_names.rend();
          ++it) {
-        const auto cur_path = (std::filesystem::path(undo_record.directory) / it->second).string();
+        const auto cur_path = PathUtils::to_utf8(PathUtils::from_utf8(undo_record.directory) / PathUtils::from_utf8(it->second));
         const auto res = backend.rename_item(cur_path, it->first);
         if (!res.success) {
             overall.success = false;

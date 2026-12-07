@@ -391,14 +391,15 @@ const std::vector<SettingDescriptor>& SettingsCatalog::all_descriptors() {
         {"plugins.dev_mode",            "Plugins", "Plugin Developer Mode",          "Log per-call plugin timings and reload diagnostics", SettingControlKind::Toggle, {}},
         {"plugins.timeout_ms",          "Plugins", "Plugin Menu Timeout (ms)",       "Quarantine plugins exceeding this budget", SettingControlKind::Number, {"15", "30", "50", "100"}},
 
-        // 10. Integration (7)
-        {"integration.default_fm",      "Integration", "Set expstrap as Default File Manager (Per-User)", "Register HKCU Directory\\shell handler (reversible, no admin)", SettingControlKind::Toggle, {}},
-        {"integration.win_e",           "Integration", "Intercept Win+E Shortcut",   "Capture Win+E via WH_KEYBOARD_LL while expstrap runs in background", SettingControlKind::Toggle, {}},
-        {"integration.double_click",    "Integration", "Handle Folder Double-Click", "Open desktop/shell folders in expstrap", SettingControlKind::Toggle, {}},
+        // 10. Integration (8)
+        {"integration.default_fm",      "Integration", "Set expstrap as Default File Manager (Per-User)", "Register HKCU Directory\\shell, Folder\\shell & Win+E handler (reversible, no admin)", SettingControlKind::Toggle, {}},
+        {"integration.win_e",           "Integration", "Replace Win+E Shortcut",      "Open expstrap on Win+E via native Windows HKCU OpenNewWindow CLSID + optional tray hook", SettingControlKind::Toggle, {}},
+        {"integration.double_click",    "Integration", "Open Folders & Drives in expstrap", "Redirect folder/drive double-click & shell open verbs to expstrap (HKCU)", SettingControlKind::Toggle, {}},
         {"integration.context_verb",    "Integration", "Add 'Open in expstrap' Shell Verb","Add context menu entry on Windows folders & drives", SettingControlKind::Toggle, {}},
-        {"integration.tray_mode",       "Integration", "Persistent System Tray Icon","Keep lightweight tray icon alive for instant Win+E summon", SettingControlKind::Toggle, {}},
-        {"integration.always_on_top",   "Integration", "Always on Top Window",       "Pin expstrap above normal desktop windows", SettingControlKind::Toggle, {}},
-        {"integration.global_hotkey",   "Integration", "Enable Win+Shift+E Summon",  "Register global summon hotkey", SettingControlKind::Toggle, {}},
+        {"integration.system_ifeo",     "Integration", "Redirect explorer.exe Launches (IFEO, Admin)", "Intercept direct explorer.exe <folder> invocations via safe --ifeo-shim (prompts UAC)", SettingControlKind::Toggle, {}},
+        {"integration.tray_mode",       "Integration", "Persistent System Tray Icon", "Keep lightweight tray icon alive for instant background summon", SettingControlKind::Toggle, {}},
+        {"integration.always_on_top",   "Integration", "Always on Top Window",        "Pin expstrap above normal desktop windows", SettingControlKind::Toggle, {}},
+        {"integration.global_hotkey",   "Integration", "Enable Win+Shift+E Summon",   "Register secondary global summon hotkey", SettingControlKind::Toggle, {}},
 
         // 11. Advanced (5)
         {"advanced.out_of_proc_guard",  "Advanced", "Run Shell Extensions Out of Process (Safety Lock)", "Master isolation toggle — turning OFF shows native crash risk warning", SettingControlKind::Toggle, {}},
@@ -408,7 +409,7 @@ const std::vector<SettingDescriptor>& SettingsCatalog::all_descriptors() {
         {"advanced.dual_pane",          "Advanced", "Dual-Pane Split View Active",    "Show side-by-side commander panes (F3)", SettingControlKind::Toggle, {}},
 
         // 12. About (2)
-        {"about.version",               "About", "expstrap Version",                 "0.0.2-alpha (Portable x64 + ARM64)", SettingControlKind::Action, {}},
+        {"about.version",               "About", "expstrap Version",                 "0.0.2 (Portable x64 + ARM64)", SettingControlKind::Action, {}},
         {"about.license",               "About", "Open-Source License",              "MIT License — Copyright (c) 2026 cr2w (Zero Telemetry)", SettingControlKind::Action, {}},
     };
     return kAll;
@@ -517,6 +518,7 @@ std::string SettingsCatalog::format_value(const AppSettings& s, std::string_view
     if (id == "integration.win_e")           return yn(s.intercept_win_e_hotkey);
     if (id == "integration.double_click")    return yn(s.replace_folder_double_click);
     if (id == "integration.context_verb")    return yn(s.add_folder_context_verb);
+    if (id == "integration.system_ifeo")     return yn(s.system_ifeo_redirect);
     if (id == "integration.tray_mode")       return yn(s.background_tray_mode);
     if (id == "integration.always_on_top")   return yn(s.always_on_top);
     if (id == "integration.global_hotkey")   return yn(s.enable_global_hotkey);
@@ -526,7 +528,7 @@ std::string SettingsCatalog::format_value(const AppSettings& s, std::string_view
     if (id == "advanced.customize_mode")     return yn(s.customize_mode_overlay);
     if (id == "advanced.dual_pane")          return yn(s.dual_pane);
 
-    if (id == "about.version")               return "0.0.2-alpha";
+    if (id == "about.version")               return "0.0.2";
     if (id == "about.license")               return "MIT";
     return "";
 }
@@ -618,10 +620,12 @@ void SettingsCatalog::cycle_or_toggle(AppSettings& s, std::string_view id) {
         s.default_file_manager_per_user = !s.default_file_manager_per_user;
         s.replace_folder_double_click   = s.default_file_manager_per_user;
         s.add_folder_context_verb       = s.default_file_manager_per_user;
+        s.intercept_win_e_hotkey        = s.default_file_manager_per_user;
     }
     else if (id == "integration.win_e") s.intercept_win_e_hotkey = !s.intercept_win_e_hotkey;
     else if (id == "integration.double_click") s.replace_folder_double_click = !s.replace_folder_double_click;
     else if (id == "integration.context_verb") s.add_folder_context_verb = !s.add_folder_context_verb;
+    else if (id == "integration.system_ifeo") s.system_ifeo_redirect = !s.system_ifeo_redirect;
     else if (id == "integration.tray_mode") s.background_tray_mode = !s.background_tray_mode;
     else if (id == "integration.always_on_top") s.always_on_top = !s.always_on_top;
     else if (id == "integration.global_hotkey") s.enable_global_hotkey = !s.enable_global_hotkey;
@@ -705,6 +709,7 @@ void SettingsCatalog::reset_single_to_default(AppSettings& s, std::string_view i
     else if (id == "integration.win_e") s.intercept_win_e_hotkey = def.intercept_win_e_hotkey;
     else if (id == "integration.double_click") s.replace_folder_double_click = def.replace_folder_double_click;
     else if (id == "integration.context_verb") s.add_folder_context_verb = def.add_folder_context_verb;
+    else if (id == "integration.system_ifeo") s.system_ifeo_redirect = def.system_ifeo_redirect;
     else if (id == "integration.tray_mode") s.background_tray_mode = def.background_tray_mode;
     else if (id == "integration.always_on_top") s.always_on_top = def.always_on_top;
     else if (id == "integration.global_hotkey") s.enable_global_hotkey = def.enable_global_hotkey;

@@ -56,7 +56,7 @@ endif()
 
 # Main executable: expstrap (.exe on Windows)
 set(EXPSTRAP_EXE_SOURCES Program.cpp)
-if (WIN32 AND MSVC)
+if (WIN32)
     list(APPEND EXPSTRAP_EXE_SOURCES Assets/expstrap.rc)
 endif()
 

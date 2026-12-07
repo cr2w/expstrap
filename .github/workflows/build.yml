@@ -133,12 +133,21 @@ jobs:
           $exists = ($LASTEXITCODE -eq 0)
           $ErrorActionPreference = "Stop"
 
+          $isPrerelease = ($tag -match "-")
           if ($exists) {
             gh release upload $tag @assets --clobber
             if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
-            gh release edit $tag --title "expstrap $ver" --notes-file release_out/RELEASE_NOTES.md --prerelease
+            if ($isPrerelease) {
+              gh release edit $tag --title "expstrap $ver" --notes-file release_out/RELEASE_NOTES.md --prerelease
+            } else {
+              gh release edit $tag --title "expstrap $ver" --notes-file release_out/RELEASE_NOTES.md --prerelease=false
+            }
             if ($LASTEXITCODE -ne 0) { throw "gh release edit failed" }
           } else {
-            gh release create $tag @assets --target "${{ github.sha }}" --title "expstrap $ver" --notes-file release_out/RELEASE_NOTES.md --prerelease
+            if ($isPrerelease) {
+              gh release create $tag @assets --target "${{ github.sha }}" --title "expstrap $ver" --notes-file release_out/RELEASE_NOTES.md --prerelease
+            } else {
+              gh release create $tag @assets --target "${{ github.sha }}" --title "expstrap $ver" --notes-file release_out/RELEASE_NOTES.md
+            }
             if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
           }

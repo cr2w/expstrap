@@ -22,6 +22,7 @@ enum class DefaultManagerState {
 struct IntegrationStatusCard {
     DefaultManagerState overall_state = DefaultManagerState::WindowsExplorer;
     bool win_e_intercept_active       = false;
+    bool win_e_clsid_active           = false;
     bool folder_double_click_active   = false;
     bool folder_context_open_active   = false;
     bool background_tray_enabled      = false;
@@ -50,6 +51,14 @@ public:
         std::string_view expstrap_exe_path,
         bool intercept_double_click,
         bool add_context_open_verb,
+        std::string* error_out = nullptr);
+
+    /// @summary Register or remove native Windows 10/11 per-user `Win+E` OpenNewWindow CLSID override
+    ///          (`HKCU\Software\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow\command`).
+    ///          Works even when `expstrap.exe` is completely closed — zero admin required!
+    bool apply_win_e_clsid_override(
+        std::string_view expstrap_exe_path,
+        bool enable,
         std::string* error_out = nullptr);
 
     /// @summary Advanced system-wide IFEO redirect (requires administrator elevation; safe wrapper passing shell launch args through to real `explorer.exe`).

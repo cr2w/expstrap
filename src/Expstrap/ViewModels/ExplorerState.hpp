@@ -158,7 +158,7 @@ public:
     void refresh_current();
 
     // Selection & item activation
-    void select_single(size_t index, bool extend_shift, bool toggle_ctrl);
+    void select_single(size_t index, bool extend_shift, bool toggle_ctrl, bool defer_preview = false);
     void select_all();
     void clear_selection();
     void activate_item(size_t index, bool in_new_tab = false);
@@ -229,6 +229,9 @@ public:
     void open_settings(size_t initial_section_idx = 0);
     void refresh_integration_status();
     void toggle_explorer_integration(bool enable);
+    void apply_integration_setting_change(std::string_view setting_id);
+    void toggle_win_e_override(bool enable);
+    void toggle_system_ifeo_redirect(bool enable);
     void restore_windows_explorer_defaults();
 
     // Customize Mode (§3.4)

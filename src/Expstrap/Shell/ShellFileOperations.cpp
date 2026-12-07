@@ -602,7 +602,7 @@ bool Win32ShellFileOperation::compute_file_sha256(std::string_view path, std::st
         CloseHandle(hFile);
     }
 #endif
-    return core::Sha256::hash_file_hex(std::filesystem::path(path), out_hex, error_out);
+    return core::Sha256::hash_file_hex(core::PathUtils::from_utf8(path), out_hex, error_out);
 }
 
 } // namespace expstrap::shell

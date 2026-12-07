@@ -4,12 +4,33 @@
 #define EXPSTRAP_PLUGIN_EXPORT_BUILD
 #include "expstrap_plugin.h"
 
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#endif
+
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
 #include <string_view>
 
 namespace {
+
+std::filesystem::path plugin_path_from_utf8(const char* utf8) {
+    if (!utf8 || !*utf8) return {};
+#if defined(_WIN32)
+    const int n = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, nullptr, 0);
+    if (n <= 1) return {};
+    std::wstring w(static_cast<size_t>(n - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8, -1, w.data(), n);
+    return std::filesystem::path(w);
+#else
+    return std::filesystem::path(utf8);
+#endif
+}
 
 int32_t can_preview(const char* /*item_path_utf8*/, const char* ext_utf8) {
     if (!ext_utf8) return 0;
@@ -26,7 +47,7 @@ int32_t render_preview(
     size_t out_buf_cap) {
     if (!item_path_utf8 || !out_kind) return -1;
 
-    std::ifstream ifs(item_path_utf8, std::ios::binary);
+    std::ifstream ifs(plugin_path_from_utf8(item_path_utf8), std::ios::binary);
     if (!ifs) return -1;
 
     std::string raw(16 * 1024, '\0');

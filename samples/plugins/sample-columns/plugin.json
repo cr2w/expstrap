@@ -1,0 +1,9 @@
+{
+  "id": "sample-columns",
+  "name": "Line Count Column & Menu",
+  "version": "0.0.1",
+  "author": "expstrap",
+  "description": "Adds a 'Lines' column for text/source files and a 'Copy Line Count' context menu action.",
+  "assembly": "sample-columns.dll",
+  "enabled": true
+}

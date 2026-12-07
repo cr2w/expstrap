@@ -1,0 +1,9 @@
+{
+  "id": "sample-preview",
+  "name": "Markdown Preview Handler",
+  "version": "0.0.1",
+  "author": "expstrap",
+  "description": "Renders formatted Markdown (.md / .markdown) previews with heading outline in the Preview Pane.",
+  "assembly": "sample-preview.dll",
+  "enabled": true
+}

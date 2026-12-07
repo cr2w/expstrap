@@ -1,0 +1,9 @@
+{
+  "id": "template",
+  "name": "Template Plugin",
+  "version": "0.0.1",
+  "author": "your-name",
+  "description": "Starter template for building an expstrap native plugin.",
+  "assembly": "template.dll",
+  "enabled": true
+}

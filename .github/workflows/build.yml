@@ -6,6 +6,12 @@ on:
     tags: [ "v*.*.*" ]
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional tag (e.g. v0.0.2-alpha) to publish as a GitHub Release"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -87,7 +93,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release (x64 + arm64)
     needs: build-matrix
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
     runs-on: windows-latest
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -100,7 +106,7 @@ jobs:
       - name: Consolidate SHA256SUMS & publish GitHub Release
         shell: pwsh
         run: |
-          $tag = $env:GITHUB_REF_NAME
+          $tag = if ("${{ inputs.release_tag }}" -ne "") { "${{ inputs.release_tag }}" } else { $env:GITHUB_REF_NAME }
           $ver = $tag.TrimStart('v')
           New-Item -ItemType Directory -Force -Path release_out | Out-Null
           Get-ChildItem -Path artifacts -Recurse -File | ForEach-Object {
@@ -118,5 +124,5 @@ jobs:
             gh release upload $tag @assets --clobber
             gh release edit $tag --title "expstrap $ver" --notes-file release_out/RELEASE_NOTES.md --prerelease
           } else {
-            gh release create $tag @assets --title "expstrap $ver" --notes-file release_out/RELEASE_NOTES.md --prerelease
+            gh release create $tag @assets --target "${{ github.sha }}" --title "expstrap $ver" --notes-file release_out/RELEASE_NOTES.md --prerelease
           }

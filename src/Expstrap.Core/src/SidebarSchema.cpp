@@ -646,7 +646,11 @@ std::vector<DuplicateGroup> DuplicateAndHashTools::find_duplicates(
     const std::function<bool()>& is_cancelled) {
     std::vector<DuplicateGroup> results;
     std::error_code ec;
-    if (!std::filesystem::exists(root_dir, ec) || !std::filesystem::is_directory(root_dir, ec)) {
+    // Enumerate through extended-length (\\?\) paths so >260-char (§1.8) trees are fully walked
+    // on Windows regardless of the process manifest / LongPathsEnabled policy (no-op for POSIX paths).
+    const std::filesystem::path root_fs =
+        PathUtils::from_utf8(PathUtils::to_extended_long_path(PathUtils::to_utf8(root_dir)));
+    if (!std::filesystem::exists(root_fs, ec) || !std::filesystem::is_directory(root_fs, ec)) {
         return results;
     }
 
@@ -662,7 +666,7 @@ std::vector<DuplicateGroup> DuplicateAndHashTools::find_duplicates(
 
     if (recursive) {
         std::filesystem::recursive_directory_iterator it(
-            root_dir, std::filesystem::directory_options::skip_permission_denied, ec);
+            root_fs, std::filesystem::directory_options::skip_permission_denied, ec);
         const std::filesystem::recursive_directory_iterator end;
         while (!ec && it != end) {
             if (is_cancelled && is_cancelled()) return results;
@@ -676,7 +680,7 @@ std::vector<DuplicateGroup> DuplicateAndHashTools::find_duplicates(
         }
     } else {
         for (const auto& de : std::filesystem::directory_iterator(
-                 root_dir, std::filesystem::directory_options::skip_permission_denied, ec)) {
+                 root_fs, std::filesystem::directory_options::skip_permission_denied, ec)) {
             if (is_cancelled && is_cancelled()) return results;
             collect_entry(de);
         }
@@ -698,7 +702,7 @@ std::vector<DuplicateGroup> DuplicateAndHashTools::find_duplicates(
                 if (is_cancelled && is_cancelled()) return results;
                 std::string sha;
                 if (Sha256::hash_file_hex(cp, sha)) {
-                    by_sha[sha].push_back(PathUtils::to_utf8(cp));
+                    by_sha[sha].push_back(PathUtils::strip_extended_prefix(PathUtils::to_utf8(cp)));
                 }
             }
             for (auto& [sha, dup_paths] : by_sha) {

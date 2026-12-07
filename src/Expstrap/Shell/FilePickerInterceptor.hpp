@@ -24,6 +24,7 @@
 #include <vector>
 
 #if defined(_WIN32)
+  #include <windows.h>
   #include <atomic>
   #include <cstdint>
   #include <mutex>
@@ -137,8 +138,8 @@ private:
     std::vector<std::pair<uint64_t, uint64_t>> handled_hwnds_; // hwnd value, GetTickCount64()
 
     void hook_thread_main();
-    static void CALLBACK winevent_proc(void* hook_handle, uint32_t event, void* hwnd, long id_object, long id_child,
-                                       uint32_t event_thread, uint32_t event_time);
+    static void CALLBACK winevent_proc(HWINEVENTHOOK hook_handle, DWORD event, HWND hwnd, LONG id_object, LONG id_child,
+                                       DWORD event_thread, DWORD event_time);
     void on_dialog_shown(void* hwnd);
     bool already_handled(uint64_t hwnd_value);   // debounce with 10 s expiry, caller holds handled_mutex_
 #endif

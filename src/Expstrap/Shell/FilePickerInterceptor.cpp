@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cwchar>
 #include <chrono>
 #include <cstring>
 #include <iterator>
@@ -322,9 +323,9 @@ bool FilePickerInterceptor::already_handled(uint64_t hwnd_value) {
     return false;
 }
 
-void CALLBACK FilePickerInterceptor::winevent_proc(void* /*hook_handle*/, uint32_t event, void* hwnd,
-                                                   long id_object, long id_child,
-                                                   uint32_t /*event_thread*/, uint32_t /*event_time*/) {
+void CALLBACK FilePickerInterceptor::winevent_proc(HWINEVENTHOOK /*hook_handle*/, DWORD event, HWND hwnd,
+                                                   LONG id_object, LONG id_child,
+                                                   DWORD /*event_thread*/, DWORD /*event_time*/) {
     if (!hwnd) return;
     if (event != kEventObjectShow && event != kEventObjectCreate) return;
     if (id_object != kObjIdWindow || id_child != kChildIdSelf) return;

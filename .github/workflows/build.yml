@@ -55,6 +55,28 @@ jobs:
           cmake --build build-${{ matrix.arch }} --config Release --parallel 2>&1 | Tee-Object -FilePath build-ci-${{ matrix.arch }}.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Surface compiler diagnostics as annotations
+        if: failure()
+        shell: pwsh
+        run: |
+          $log = Get-Content build-ci-${{ matrix.arch }}.log -ErrorAction SilentlyContinue
+          # MSVC / Ninja error lines -> ::error annotations (visible via the Checks API & PR checks UI)
+          $patterns = @('error C[0-9]+', 'error :', 'FAILED:')
+          $emitted = 0
+          foreach ($line in $log) {
+            foreach ($p in $patterns) {
+              if ($line -match $p) {
+                $msg = $line -replace '\r', ''
+                if ($msg.Length -gt 400) { $msg = $msg.Substring(0, 400) }
+                Write-Host "::error file=build-ci-${{ matrix.arch }}.log::$msg"
+                $emitted++
+                break
+              }
+            }
+            if ($emitted -ge 20) { break }
+          }
+          if ($emitted -eq 0) { Write-Host "::error::build failed without diagnosable error lines; see build-ci-${{ matrix.arch }}.log artifact" }
+
       - name: Upload build log on failure
         if: failure()
         uses: actions/upload-artifact@v4

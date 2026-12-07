@@ -8,6 +8,8 @@
 #include <cstdio>
 
 #if defined(_WIN32)
+  #include <windows.h>
+  #include <psapi.h>
   #include <shellapi.h>
 #endif
 

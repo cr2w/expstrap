@@ -44,6 +44,7 @@ if (WIN32)
             uxtheme
             bcrypt
             advapi32
+            psapi
     )
 elseif (UNIX AND NOT APPLE)
     target_link_libraries(ExpstrapRuntime PUBLIC dl pthread)

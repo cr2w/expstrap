@@ -797,7 +797,9 @@ public:
 
         auto write_virtual_item = [&](LONG idx, const std::string& rel_path, DWORD file_attrs) {
             if (rel_path.empty()) return;
-            const std::string full_target = core::PathUtils::join(dest_dir, sanitize_rel(rel_path));
+            const std::string rel_sanitized = sanitize_rel(rel_path);
+            const std::string full_target = dest_dir +
+                (dest_dir.empty() || dest_dir.back() == '\\' ? "" : "\\") + rel_sanitized;
             if ((file_attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
                 std::error_code ec;
                 std::filesystem::create_directories(core::PathUtils::from_utf8(full_target), ec);

@@ -1,0 +1,36 @@
+# Build artifacts
+build/
+dist/
+out/
+artifacts/
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.res
+*.exe
+*.dll
+*.so
+*.dylib
+*.zip
+
+# IDE & OS
+.vs/
+.vscode/
+.idea/
+.cache/
+__pycache__/
+*.swp
+*~
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Portable runtime generated data during local dev
+expstrap/data/logs/
+expstrap/data/cache/
+expstrap/data/settings.json
+expstrap/data/history.json
+expstrap/data/session.json

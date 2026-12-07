@@ -1,0 +1,576 @@
+#include "ShellContextMenu.hpp"
+#include "WinUtils.hpp"
+#include "Expstrap/Core/PathUtils.hpp"
+
+#include <chrono>
+#include <cstring>
+#include <filesystem>
+#include <unordered_set>
+
+#if defined(_WIN32)
+  #include <shlobj.h>
+  #include <shobjidl.h>
+  #include <shlwapi.h>
+  #include <shellapi.h>
+#endif
+
+namespace expstrap::shell {
+
+namespace {
+
+std::string lower_ascii(std::string_view sv) {
+    std::string out(sv.size(), '\0');
+    for (size_t i = 0; i < sv.size(); ++i) {
+        const char c = sv[i];
+        out[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+    }
+    return out;
+}
+
+#if defined(_WIN32)
+RgbaIconBitmap hbitmap_to_bgra(HBITMAP hbmp) {
+    RgbaIconBitmap out;
+    if (!hbmp) return out;
+    BITMAP bm{};
+    if (GetObjectW(hbmp, sizeof(bm), &bm) == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0) {
+        return out;
+    }
+    const int w = bm.bmWidth;
+    const int h = std::abs(bm.bmHeight);
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth       = w;
+    bi.bmiHeader.biHeight      = -h; // top-down
+    bi.bmiHeader.biPlanes      = 1;
+    bi.bmiHeader.biBitCount    = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    out.width  = w;
+    out.height = h;
+    out.bgra_pixels.resize(static_cast<size_t>(w * h * 4), 0);
+
+    HDC hdc = GetDC(nullptr);
+    if (GetDIBits(hdc, hbmp, 0, static_cast<UINT>(h), out.bgra_pixels.data(), &bi, DIB_RGB_COLORS) == 0) {
+        out.bgra_pixels.clear();
+        out.width = out.height = 0;
+    } else {
+        // Premultiply alpha (if all alpha bytes are 0 on legacy GDI bitmaps, promote non-black pixels to opaque)
+        bool any_alpha = false;
+        for (size_t i = 3; i < out.bgra_pixels.size(); i += 4) {
+            if (out.bgra_pixels[i] != 0) { any_alpha = true; break; }
+        }
+        for (size_t i = 0; i < out.bgra_pixels.size(); i += 4) {
+            if (!any_alpha) {
+                if (out.bgra_pixels[i] || out.bgra_pixels[i + 1] || out.bgra_pixels[i + 2]) {
+                    out.bgra_pixels[i + 3] = 255;
+                }
+            } else {
+                const uint32_t a = out.bgra_pixels[i + 3];
+                out.bgra_pixels[i + 0] = static_cast<uint8_t>((out.bgra_pixels[i + 0] * a) / 255u);
+                out.bgra_pixels[i + 1] = static_cast<uint8_t>((out.bgra_pixels[i + 1] * a) / 255u);
+                out.bgra_pixels[i + 2] = static_cast<uint8_t>((out.bgra_pixels[i + 2] * a) / 255u);
+            }
+        }
+    }
+    ReleaseDC(nullptr, hdc);
+    return out;
+}
+
+void harvest_hmenu(
+    HMENU hMenu,
+    UINT id_first,
+    std::vector<UnifiedMenuItem>& dest,
+    int depth = 0) {
+    if (!hMenu || depth > 3) return;
+    const int count = GetMenuItemCount(hMenu);
+    for (int i = 0; i < count; ++i) {
+        MENUITEMINFOW mii{};
+        mii.cbSize = sizeof(mii);
+        mii.fMask  = MIIM_FTYPE | MIIM_ID | MIIM_STATE | MIIM_STRING | MIIM_SUBMENU | MIIM_BITMAP;
+        wchar_t label_buf[512]{};
+        mii.dwTypeData = label_buf;
+        mii.cch        = static_cast<UINT>(std::size(label_buf));
+
+        if (!GetMenuItemInfoW(hMenu, static_cast<UINT>(i), TRUE, &mii)) continue;
+
+        if ((mii.fType & MFT_SEPARATOR) != 0) {
+            if (!dest.empty() && dest.back().origin != MenuEntryOrigin::Separator) {
+                UnifiedMenuItem sep;
+                sep.origin = MenuEntryOrigin::Separator;
+                dest.push_back(std::move(sep));
+            }
+            continue;
+        }
+
+        const std::string clean = ShellContextMenuExtractor::strip_mnemonics(win::wide_to_utf8(label_buf));
+        if (clean.empty()) continue;
+
+        UnifiedMenuItem item;
+        item.origin            = MenuEntryOrigin::NativeShellCom;
+        item.label             = clean;
+        item.native_cmd_offset = (mii.wID >= id_first) ? (mii.wID - id_first) : 0;
+        item.id                = "native_" + std::to_string(item.native_cmd_offset);
+        item.is_default        = (mii.fState & MFS_DEFAULT) != 0;
+        item.disabled          = (mii.fState & (MFS_DISABLED | MFS_GRAYED)) != 0;
+
+        // Split embedded tab shortcut if present
+        const size_t tab_pos = item.label.find('\t');
+        if (tab_pos != std::string::npos) {
+            item.shortcut_hint = item.label.substr(tab_pos + 1);
+            item.label.resize(tab_pos);
+        }
+
+        if (mii.hbmpItem && mii.hbmpItem != HBMMENU_CALLBACK &&
+            reinterpret_cast<uintptr_t>(mii.hbmpItem) > 16) {
+            item.icon_bitmap = hbitmap_to_bgra(mii.hbmpItem);
+        }
+
+        if (mii.hSubMenu) {
+            harvest_hmenu(mii.hSubMenu, id_first, item.children, depth + 1);
+        }
+        dest.push_back(std::move(item));
+    }
+}
+#endif
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Win32RegistryReader
+// ---------------------------------------------------------------------------
+
+std::vector<std::string> Win32RegistryReader::enum_subkeys(std::string_view key_path) const {
+    std::vector<std::string> names;
+#if defined(_WIN32)
+    std::string rel(key_path);
+    if (rel.rfind("HKCR\\", 0) == 0) rel = rel.substr(5);
+    HKEY hKey = nullptr;
+    const std::wstring wrel = win::utf8_to_wide(rel);
+    if (RegOpenKeyExW(HKEY_CLASSES_ROOT, wrel.c_str(), 0, KEY_READ, &hKey) != ERROR_SUCCESS) {
+        return names;
+    }
+    wchar_t sub[256]{};
+    for (DWORD idx = 0; idx < 256; ++idx) {
+        DWORD len = static_cast<DWORD>(std::size(sub));
+        if (RegEnumKeyExW(hKey, idx, sub, &len, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) {
+            break;
+        }
+        names.push_back(win::wide_to_utf8(std::wstring_view(sub, len)));
+    }
+    RegCloseKey(hKey);
+#else
+    (void)key_path;
+#endif
+    return names;
+}
+
+std::string Win32RegistryReader::read_string(std::string_view key_path, std::string_view value_name) const {
+#if defined(_WIN32)
+    std::string rel(key_path);
+    if (rel.rfind("HKCR\\", 0) == 0) rel = rel.substr(5);
+    const std::wstring wrel = win::utf8_to_wide(rel);
+    const std::wstring wval = win::utf8_to_wide(value_name);
+    wchar_t buf[2048]{};
+    DWORD cb = sizeof(buf);
+    if (SHRegGetValueW(HKEY_CLASSES_ROOT, wrel.c_str(), value_name.empty() ? nullptr : wval.c_str(),
+                       SRRF_RT_REG_SZ | SRRF_RT_REG_EXPAND_SZ, nullptr, buf, &cb) == ERROR_SUCCESS) {
+        wchar_t indirect[512]{};
+        if (buf[0] == L'@' && SUCCEEDED(SHLoadIndirectString(buf, indirect, static_cast<UINT>(std::size(indirect)), nullptr))) {
+            return win::wide_to_utf8(indirect);
+        }
+        return win::wide_to_utf8(buf);
+    }
+#else
+    (void)key_path; (void)value_name;
+#endif
+    return {};
+}
+
+// ---------------------------------------------------------------------------
+// ShellContextMenuExtractor
+// ---------------------------------------------------------------------------
+
+struct ShellContextMenuExtractor::NativeSession {
+#if defined(_WIN32)
+    IContextMenu*  cm  = nullptr;
+    IContextMenu2* cm2 = nullptr;
+    IContextMenu3* cm3 = nullptr;
+    HMENU          hmenu = nullptr;
+    UINT           id_first = 1;
+
+    ~NativeSession() {
+        if (hmenu) DestroyMenu(hmenu);
+        if (cm3) cm3->Release();
+        if (cm2) cm2->Release();
+        if (cm)  cm->Release();
+    }
+#endif
+};
+
+ShellContextMenuExtractor::ShellContextMenuExtractor() = default;
+ShellContextMenuExtractor::~ShellContextMenuExtractor() = default;
+
+std::string ShellContextMenuExtractor::strip_mnemonics(std::string_view raw_label) {
+    std::string out;
+    out.reserve(raw_label.size());
+    for (size_t i = 0; i < raw_label.size(); ++i) {
+        if (raw_label[i] == '&') {
+            if (i + 1 < raw_label.size() && raw_label[i + 1] == '&') {
+                out.push_back('&');
+                ++i;
+                continue;
+            }
+            // Strip Windows/CJK parenthesized mnemonic suffix such as "(&O)"
+            if (!out.empty() && out.back() == '(' && i + 2 < raw_label.size() && raw_label[i + 2] == ')') {
+                out.pop_back();
+                if (!out.empty() && out.back() == ' ') out.pop_back();
+                i += 2;
+                continue;
+            }
+            continue;
+        }
+        out.push_back(raw_label[i]);
+    }
+    return out;
+}
+
+std::vector<UnifiedMenuItem> ShellContextMenuExtractor::extract_registry_verbs(
+    const core::MenuTargetContext& ctx,
+    const IRegistryReader& reg) {
+    std::vector<UnifiedMenuItem> out;
+    std::vector<std::string> roots;
+
+    if (ctx.kind == core::MenuSelectionKind::Background) {
+        roots.push_back("HKCR\\Directory\\Background\\shell");
+    } else if (ctx.kind == core::MenuSelectionKind::SingleFolder ||
+               (ctx.kind == core::MenuSelectionKind::MultiSelection && ctx.selected_all_folders)) {
+        roots.push_back("HKCR\\Directory\\shell");
+        roots.push_back("HKCR\\Folder\\shell");
+    } else {
+        roots.push_back("HKCR\\*\\shell");
+        if (!ctx.selected_paths.empty()) {
+            const std::string ext = core::PathUtils::extension_lower(ctx.selected_paths.front());
+            if (!ext.empty()) {
+                roots.push_back("HKCR\\SystemFileAssociations\\" + ext + "\\shell");
+                const std::string prog_id = reg.read_string("HKCR\\" + ext, "");
+                if (!prog_id.empty()) {
+                    roots.push_back("HKCR\\" + prog_id + "\\shell");
+                }
+            }
+        }
+    }
+
+    std::unordered_set<std::string> seen_verbs;
+
+    auto read_verb_tree = [&](const std::string& shell_root, auto& self_ref, int depth) -> std::vector<UnifiedMenuItem> {
+        std::vector<UnifiedMenuItem> branch;
+        if (depth > 2) return branch;
+        for (const auto& verb_key : reg.enum_subkeys(shell_root)) {
+            const std::string full_verb_key = shell_root + "\\" + verb_key;
+            // Skip LegacyDisable entries
+            if (!reg.read_string(full_verb_key, "LegacyDisable").empty()) continue;
+
+            std::string label = reg.read_string(full_verb_key, "MUIVerb");
+            if (label.empty()) label = reg.read_string(full_verb_key, "");
+            if (label.empty()) label = verb_key;
+            label = strip_mnemonics(label);
+
+            const std::string ext_sub = reg.read_string(full_verb_key, "ExtendedSubCommandsKey");
+            const std::string cmd_str = reg.read_string(full_verb_key + "\\command", "");
+            const std::string delegate_exec = reg.read_string(full_verb_key + "\\command", "DelegateExecute");
+
+            if (cmd_str.empty() && delegate_exec.empty() && ext_sub.empty()) {
+                continue;
+            }
+
+            if (depth == 0 && !seen_verbs.insert(lower_ascii(verb_key)).second) {
+                continue;
+            }
+
+            UnifiedMenuItem item;
+            item.origin = MenuEntryOrigin::RegistryStaticVerb;
+            item.id     = "reg_" + verb_key;
+            item.label  = label;
+            item.registry_command_template = cmd_str;
+            item.icon_glyph = reg.read_string(full_verb_key, "Icon");
+
+            if (!ext_sub.empty()) {
+                item.children = self_ref("HKCR\\" + ext_sub + "\\shell", self_ref, depth + 1);
+            }
+            branch.push_back(std::move(item));
+        }
+        return branch;
+    };
+
+    for (const auto& r : roots) {
+        auto items = read_verb_tree(r, read_verb_tree, 0);
+        for (auto& it : items) out.push_back(std::move(it));
+    }
+    return out;
+}
+
+BuiltContextMenu ShellContextMenuExtractor::build_menu(
+    void* owner_hwnd,
+    const core::MenuTargetContext& ctx,
+    const core::ContextMenuConfig& custom_cfg,
+    bool include_native_shell_extensions,
+    const std::vector<UnifiedMenuItem>& plugin_items) {
+    const auto t0 = std::chrono::steady_clock::now();
+    BuiltContextMenu built;
+    active_session_.reset();
+
+    auto append_sep = [&]() {
+        if (!built.items.empty() && built.items.back().origin != MenuEntryOrigin::Separator) {
+            UnifiedMenuItem sep;
+            sep.origin = MenuEntryOrigin::Separator;
+            built.items.push_back(std::move(sep));
+        }
+    };
+
+    // -----------------------------------------------------------------------
+    // Layer A: Real Windows Shell Context Menu (`IContextMenu`) or Standard + Registry Fallback
+    // -----------------------------------------------------------------------
+    bool extracted_com_menu = false;
+#if defined(_WIN32)
+    if (include_native_shell_extensions) {
+        auto sess = std::make_unique<NativeSession>();
+        if (ctx.kind == core::MenuSelectionKind::Background && !ctx.current_dir.empty() &&
+            ctx.current_dir.rfind("shell:", 0) != 0) {
+            PIDLIST_ABSOLUTE dir_pidl = nullptr;
+            const std::wstring wdir = win::utf8_to_wide(core::PathUtils::normalize_windows_path(ctx.current_dir));
+            if (SUCCEEDED(SHParseDisplayName(wdir.c_str(), nullptr, &dir_pidl, 0, nullptr)) && dir_pidl) {
+                IShellFolder* folder = nullptr;
+                if (SUCCEEDED(SHBindToObject(nullptr, dir_pidl, nullptr, IID_PPV_ARGS(&folder))) && folder) {
+                    if (SUCCEEDED(folder->CreateViewObject(static_cast<HWND>(owner_hwnd), IID_PPV_ARGS(&sess->cm))) && sess->cm) {
+                        sess->cm->QueryInterface(IID_PPV_ARGS(&sess->cm2));
+                        sess->cm->QueryInterface(IID_PPV_ARGS(&sess->cm3));
+                        sess->hmenu = CreatePopupMenu();
+                        if (SUCCEEDED(sess->cm->QueryContextMenu(sess->hmenu, 0, sess->id_first, 0x7FFF, CMF_NORMAL | CMF_EXPLORE))) {
+                            harvest_hmenu(sess->hmenu, sess->id_first, built.items);
+                            extracted_com_menu = !built.items.empty();
+                        }
+                    }
+                    folder->Release();
+                }
+                ILFree(dir_pidl);
+            }
+        } else if (!ctx.selected_paths.empty()) {
+            // Bind parent folder + child PIDL array via IShellFolder::GetUIObjectOf -> IContextMenu
+            const std::string first_norm = core::PathUtils::normalize_windows_path(ctx.selected_paths.front());
+            PIDLIST_ABSOLUTE first_pidl = nullptr;
+            const std::wstring wfirst = win::utf8_to_wide(first_norm);
+            if (SUCCEEDED(SHParseDisplayName(wfirst.c_str(), nullptr, &first_pidl, 0, nullptr)) && first_pidl) {
+                IShellFolder* parent_folder = nullptr;
+                PCUITEMID_CHILD first_child = nullptr;
+                if (SUCCEEDED(SHBindToParent(first_pidl, IID_PPV_ARGS(&parent_folder), &first_child)) && parent_folder) {
+                    std::vector<PIDLIST_ABSOLUTE> full_pidls;
+                    std::vector<PCUITEMID_CHILD> child_pidls;
+                    full_pidls.push_back(first_pidl);
+                    child_pidls.push_back(first_child);
+
+                    for (size_t i = 1; i < ctx.selected_paths.size(); ++i) {
+                        PIDLIST_ABSOLUTE p = nullptr;
+                        const std::wstring wp = win::utf8_to_wide(core::PathUtils::normalize_windows_path(ctx.selected_paths[i]));
+                        if (SUCCEEDED(SHParseDisplayName(wp.c_str(), nullptr, &p, 0, nullptr)) && p) {
+                            full_pidls.push_back(p);
+                            child_pidls.push_back(ILFindLastID(p));
+                        }
+                    }
+
+                    if (SUCCEEDED(parent_folder->GetUIObjectOf(
+                            static_cast<HWND>(owner_hwnd),
+                            static_cast<UINT>(child_pidls.size()),
+                            child_pidls.data(),
+                            IID_IContextMenu,
+                            nullptr,
+                            reinterpret_cast<void**>(&sess->cm))) && sess->cm) {
+                        sess->cm->QueryInterface(IID_PPV_ARGS(&sess->cm2));
+                        sess->cm->QueryInterface(IID_PPV_ARGS(&sess->cm3));
+                        sess->hmenu = CreatePopupMenu();
+                        if (SUCCEEDED(sess->cm->QueryContextMenu(
+                                sess->hmenu, 0, sess->id_first, 0x7FFF,
+                                CMF_NORMAL | CMF_EXPLORE | CMF_CANRENAME))) {
+                            harvest_hmenu(sess->hmenu, sess->id_first, built.items);
+                            extracted_com_menu = !built.items.empty();
+                        }
+                    }
+                    parent_folder->Release();
+                    for (size_t i = 1; i < full_pidls.size(); ++i) ILFree(full_pidls[i]);
+                }
+                ILFree(first_pidl);
+            }
+        }
+
+        if (extracted_com_menu) {
+            active_session_ = std::move(sess);
+        }
+    }
+#else
+    (void)owner_hwnd;
+#endif
+
+    if (!extracted_com_menu) {
+        // Fast built-in Explorer-equivalent actions + HKCR static verbs fallback
+        auto add_std = [&](const char* id, const char* label, const char* sc, const char* icon, bool def = false) {
+            UnifiedMenuItem it;
+            it.id = id;
+            it.label = label;
+            it.shortcut_hint = sc;
+            it.icon_glyph = icon;
+            it.origin = MenuEntryOrigin::BuiltInStandard;
+            it.is_default = def;
+            built.items.push_back(std::move(it));
+        };
+
+        if (ctx.kind == core::MenuSelectionKind::Background) {
+            add_std("std:new_folder", "New Folder", "Ctrl+Shift+N", "folder-plus");
+            add_std("std:new_file",   "New Text File", "", "file-plus");
+            append_sep();
+            add_std("std:paste",      "Paste", "Ctrl+V", "paste");
+            add_std("std:refresh",    "Refresh", "F5", "refresh");
+            add_std("std:properties", "Properties", "Alt+Enter", "info");
+        } else {
+            add_std("std:open",       "Open", "Enter", "open", true);
+            if (ctx.kind == core::MenuSelectionKind::SingleFolder) {
+                add_std("std:open_new_tab", "Open in New Tab", "Ctrl+Enter", "tab");
+                add_std("std:pin_quick",    "Pin to Quick Access", "", "pin");
+            }
+            append_sep();
+            add_std("std:cut",        "Cut", "Ctrl+X", "cut");
+            add_std("std:copy",       "Copy", "Ctrl+C", "copy");
+            add_std("std:paste",      "Paste", "Ctrl+V", "paste");
+            append_sep();
+            add_std("std:zip",        "Compress to ZIP...", "", "zip");
+            if (ctx.kind == core::MenuSelectionKind::SingleFile &&
+                core::PathUtils::extension_lower(ctx.selected_paths.front()) == ".zip") {
+                add_std("std:unzip",  "Extract All...", "", "unzip");
+            }
+            add_std("std:rename",     "Rename", "F2", "edit");
+            add_std("std:delete",     "Delete", "Del", "trash");
+            add_std("std:properties", "Properties", "Alt+Enter", "info");
+        }
+
+        if (include_native_shell_extensions) {
+            Win32RegistryReader reg;
+            auto reg_verbs = extract_registry_verbs(ctx, reg);
+            if (!reg_verbs.empty()) {
+                append_sep();
+                for (auto& rv : reg_verbs) built.items.push_back(std::move(rv));
+            }
+        }
+    } else {
+        // Even when native IContextMenu succeeded, offer quick "Open in New Tab" + built-in ZIP actions at top for folders/archives
+        if (ctx.kind == core::MenuSelectionKind::SingleFolder) {
+            UnifiedMenuItem open_tab;
+            open_tab.id = "std:open_new_tab";
+            open_tab.label = "Open in New Tab";
+            open_tab.shortcut_hint = "Ctrl+Enter";
+            open_tab.icon_glyph = "tab";
+            open_tab.origin = MenuEntryOrigin::BuiltInStandard;
+            built.items.insert(built.items.begin(), std::move(open_tab));
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Layer B: expstrap custom user items (`contextmenu.json`) + plugins
+    // -----------------------------------------------------------------------
+    auto bin_exists = [](std::string_view p) -> bool {
+        const std::string expanded = core::PathUtils::expand_env_vars(p);
+        std::error_code ec;
+        return std::filesystem::exists(std::filesystem::path(expanded), ec);
+    };
+
+    bool added_custom_header = false;
+    for (const auto& citem : custom_cfg.items) {
+        if (!citem.matches(ctx, bin_exists)) continue;
+        if (!added_custom_header) {
+            append_sep();
+            added_custom_header = true;
+        }
+        UnifiedMenuItem u;
+        u.id          = "custom:" + citem.id;
+        u.label       = citem.label;
+        u.icon_glyph  = citem.icon;
+        u.origin      = MenuEntryOrigin::CustomUserJson;
+        u.custom_spec = citem;
+        built.items.push_back(std::move(u));
+        if (citem.separator_after) append_sep();
+    }
+
+    if (!plugin_items.empty()) {
+        append_sep();
+        for (const auto& pi : plugin_items) {
+            built.items.push_back(pi);
+        }
+    }
+
+    append_sep();
+    {
+        UnifiedMenuItem edit_item;
+        edit_item.id            = "std:edit_context_menu";
+        edit_item.label         = "Edit Context Menu...";
+        edit_item.icon_glyph    = "settings";
+        edit_item.origin        = MenuEntryOrigin::BuiltInStandard;
+        built.items.push_back(std::move(edit_item));
+    }
+
+    // Trim trailing separator if any
+    while (!built.items.empty() && built.items.back().origin == MenuEntryOrigin::Separator) {
+        built.items.pop_back();
+    }
+
+    built.extraction_time_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+    return built;
+}
+
+bool ShellContextMenuExtractor::invoke_native_command(
+    void* owner_hwnd,
+    uint32_t cmd_offset,
+    int screen_x,
+    int screen_y) {
+#if defined(_WIN32)
+    if (!active_session_ || !active_session_->cm) return false;
+    CMINVOKECOMMANDINFOEX ici{};
+    ici.cbSize   = sizeof(ici);
+    ici.fMask    = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE;
+    ici.hwnd     = static_cast<HWND>(owner_hwnd);
+    ici.lpVerb   = MAKEINTRESOURCEA(cmd_offset);
+    ici.lpVerbW  = MAKEINTRESOURCEW(cmd_offset);
+    ici.nShow    = SW_SHOWNORMAL;
+    ici.ptInvoke = POINT{screen_x, screen_y};
+    return SUCCEEDED(active_session_->cm->InvokeCommand(reinterpret_cast<LPCMINVOKECOMMANDINFO>(&ici)));
+#else
+    (void)owner_hwnd; (void)cmd_offset; (void)screen_x; (void)screen_y;
+    return false;
+#endif
+}
+
+bool ShellContextMenuExtractor::execute_shell_command(
+    void* owner_hwnd,
+    std::string_view executable,
+    std::string_view arguments,
+    std::string_view working_dir,
+    bool run_as_admin) {
+#if defined(_WIN32)
+    const std::wstring wexe  = win::utf8_to_wide(executable);
+    const std::wstring wargs = win::utf8_to_wide(arguments);
+    const std::wstring wdir  = win::utf8_to_wide(working_dir);
+
+    SHELLEXECUTEINFOW sei{};
+    sei.cbSize       = sizeof(sei);
+    sei.fMask        = SEE_MASK_NOASYNC;
+    sei.hwnd         = static_cast<HWND>(owner_hwnd);
+    sei.lpVerb       = run_as_admin ? L"runas" : L"open";
+    sei.lpFile       = wexe.c_str();
+    sei.lpParameters = wargs.empty() ? nullptr : wargs.c_str();
+    sei.lpDirectory  = wdir.empty() ? nullptr : wdir.c_str();
+    sei.nShow        = SW_SHOWNORMAL;
+    return ShellExecuteExW(&sei) != FALSE;
+#else
+    (void)owner_hwnd; (void)executable; (void)arguments; (void)working_dir; (void)run_as_admin;
+    return false;
+#endif
+}
+
+} // namespace expstrap::shell

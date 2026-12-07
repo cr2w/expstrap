@@ -1,0 +1,85 @@
+#pragma once
+/// @file PortableEnvironment.hpp
+/// @brief Manages the self-contained portable data folder (`expstrap/data/` next to `expstrap.exe`),
+///        settings, session state, themes, custom `contextmenu.json`, and rotating logs.
+///        Never writes outside `expstrap/data/`.
+
+#include "Expstrap/Core/ContextMenuSchema.hpp"
+#include "Expstrap/Core/FileModel.hpp"
+#include "Expstrap/Core/FileOperations.hpp"
+#include "Expstrap/Core/ThemeSchema.hpp"
+
+#include <filesystem>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace expstrap::services {
+
+struct SessionState {
+    std::vector<std::string> tab_paths;
+    size_t active_tab = 0;
+    std::string secondary_pane_path;
+    bool dual_pane = false;
+    std::unordered_map<std::string, std::vector<core::ColumnState>> folder_columns;
+};
+
+class PortableEnvironment {
+public:
+    explicit PortableEnvironment(std::filesystem::path base_exe_dir = {});
+
+    /// @summary Initialize `expstrap/data/{themes,plugins,logs,cache}` and seed defaults on first run.
+    void initialize();
+
+    const std::filesystem::path& data_dir() const noexcept { return data_dir_; }
+    const std::filesystem::path& themes_dir() const noexcept { return themes_dir_; }
+    const std::filesystem::path& plugins_dir() const noexcept { return plugins_dir_; }
+    const std::filesystem::path& logs_dir() const noexcept { return logs_dir_; }
+    const std::filesystem::path& cache_dir() const noexcept { return cache_dir_; }
+    const std::filesystem::path& context_menu_file() const noexcept { return context_menu_path_; }
+    const std::filesystem::path& settings_file() const noexcept { return settings_path_; }
+
+    core::AppSettings& settings() noexcept { return settings_; }
+    const core::AppSettings& settings() const noexcept { return settings_; }
+    void save_settings();
+
+    core::ContextMenuConfig& context_menu() noexcept { return context_menu_; }
+    const core::ContextMenuConfig& context_menu() const noexcept { return context_menu_; }
+    void reload_context_menu();
+    void save_context_menu();
+
+    const std::vector<core::ThemeDefinition>& themes() const noexcept { return themes_; }
+    const core::ThemeDefinition& active_theme() const noexcept { return active_theme_; }
+    bool set_active_theme(std::string_view theme_id);
+    void register_or_update_theme(const core::ThemeDefinition& theme, bool persist_to_disk);
+    void reload_themes();
+
+    SessionState load_session() const;
+    void save_session(const SessionState& session) const;
+
+    void record_recent_folder(std::string_view folder_path);
+    void toggle_pinned_folder(std::string_view folder_path);
+    bool is_pinned(std::string_view folder_path) const;
+
+    core::RotatingLogger& logger() noexcept { return logger_; }
+
+private:
+    std::filesystem::path exe_dir_;
+    std::filesystem::path data_dir_;
+    std::filesystem::path themes_dir_;
+    std::filesystem::path plugins_dir_;
+    std::filesystem::path logs_dir_;
+    std::filesystem::path cache_dir_;
+    std::filesystem::path settings_path_;
+    std::filesystem::path context_menu_path_;
+    std::filesystem::path session_path_;
+
+    core::AppSettings settings_;
+    core::ContextMenuConfig context_menu_;
+    std::vector<core::ThemeDefinition> themes_;
+    core::ThemeDefinition active_theme_;
+    core::RotatingLogger logger_;
+};
+
+} // namespace expstrap::services

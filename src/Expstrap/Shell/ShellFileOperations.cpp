@@ -1,0 +1,608 @@
+#include "ShellFileOperations.hpp"
+#include "WinUtils.hpp"
+#include "Expstrap/Core/PathUtils.hpp"
+
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+
+#if defined(_WIN32)
+  #include <shlobj.h>
+  #include <shobjidl.h>
+  #include <shellapi.h>
+  #include <ole2.h>
+  #include <bcrypt.h>
+#endif
+
+namespace expstrap::shell {
+
+#if defined(_WIN32)
+namespace {
+
+class ProgressSink final : public IFileOperationProgressSink {
+public:
+    ProgressSink(
+        std::string title,
+        core::FileOpProgressCallback cb,
+        std::vector<std::string>& produced_out)
+        : title_(std::move(title)), cb_(std::move(cb)), produced_(produced_out) {}
+
+    // IUnknown
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IFileOperationProgressSink) {
+            *ppv = static_cast<IFileOperationProgressSink*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++ref_count_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG r = --ref_count_;
+        if (r == 0) delete this;
+        return r;
+    }
+
+    // IFileOperationProgressSink
+    HRESULT STDMETHODCALLTYPE StartOperations() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE FinishOperations(HRESULT) override { return S_OK; }
+
+    HRESULT STDMETHODCALLTYPE PreRenameItem(DWORD, IShellItem*, LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PostRenameItem(DWORD, IShellItem*, LPCWSTR, HRESULT hrRename, IShellItem* psiNewlyCreated) override {
+        if (SUCCEEDED(hrRename) && psiNewlyCreated) record_item(psiNewlyCreated);
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE PreMoveItem(DWORD, IShellItem* psiItem, IShellItem*, LPCWSTR) override {
+        return report_item(psiItem);
+    }
+    HRESULT STDMETHODCALLTYPE PostMoveItem(DWORD, IShellItem*, IShellItem*, LPCWSTR, HRESULT hrMove, IShellItem* psiNewlyCreated) override {
+        if (SUCCEEDED(hrMove) && psiNewlyCreated) record_item(psiNewlyCreated);
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE PreCopyItem(DWORD, IShellItem* psiItem, IShellItem*, LPCWSTR) override {
+        return report_item(psiItem);
+    }
+    HRESULT STDMETHODCALLTYPE PostCopyItem(DWORD, IShellItem*, IShellItem*, LPCWSTR, HRESULT hrCopy, IShellItem* psiNewlyCreated) override {
+        if (SUCCEEDED(hrCopy) && psiNewlyCreated) record_item(psiNewlyCreated);
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE PreDeleteItem(DWORD, IShellItem* psiItem) override {
+        return report_item(psiItem);
+    }
+    HRESULT STDMETHODCALLTYPE PostDeleteItem(DWORD, IShellItem*, HRESULT, IShellItem*) override { return S_OK; }
+
+    HRESULT STDMETHODCALLTYPE PreNewItem(DWORD, IShellItem*, LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PostNewItem(DWORD, IShellItem*, LPCWSTR, LPCWSTR, DWORD, HRESULT hrNew, IShellItem* psiNewItem) override {
+        if (SUCCEEDED(hrNew) && psiNewItem) record_item(psiNewItem);
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE UpdateProgress(UINT iWorkTotal, UINT iWorkSoFar) override {
+        total_work_ = iWorkTotal;
+        done_work_  = iWorkSoFar;
+        if (cb_) {
+            core::FileOpProgress p;
+            p.operation_title = title_;
+            p.current_item = current_item_;
+            p.completed_items = done_work_;
+            p.total_items = total_work_;
+            if (!cb_(p)) {
+                cancelled_ = true;
+                return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+            }
+        }
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE ResetTimer() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PauseTimer() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE ResumeTimer() override { return S_OK; }
+
+    bool was_cancelled() const noexcept { return cancelled_; }
+
+private:
+    std::atomic<ULONG> ref_count_{1};
+    std::string title_;
+    core::FileOpProgressCallback cb_;
+    std::vector<std::string>& produced_;
+    std::string current_item_;
+    UINT total_work_ = 0;
+    UINT done_work_  = 0;
+    bool cancelled_  = false;
+
+    HRESULT report_item(IShellItem* psi) {
+        if (psi) {
+            PWSTR name = nullptr;
+            if (SUCCEEDED(psi->GetDisplayName(SIGDN_NORMALDISPLAY, &name)) && name) {
+                current_item_ = win::wide_to_utf8(name);
+                CoTaskMemFree(name);
+            }
+        }
+        if (cb_) {
+            core::FileOpProgress p{title_, current_item_, done_work_, total_work_, 0, 0, false};
+            if (!cb_(p)) {
+                cancelled_ = true;
+                return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+            }
+        }
+        return S_OK;
+    }
+
+    void record_item(IShellItem* psi) {
+        PWSTR fpath = nullptr;
+        if (SUCCEEDED(psi->GetDisplayName(SIGDN_FILESYSPATH, &fpath)) && fpath) {
+            produced_.push_back(core::PathUtils::normalize_windows_path(win::wide_to_utf8(fpath)));
+            CoTaskMemFree(fpath);
+        }
+    }
+};
+
+IShellItem* create_shell_item(std::string_view utf8_path) {
+    const std::string norm = core::PathUtils::normalize_windows_path(utf8_path);
+    const std::wstring wide = win::utf8_to_wide(norm);
+    IShellItem* item = nullptr;
+    if (SUCCEEDED(SHCreateItemFromParsingName(wide.c_str(), nullptr, IID_PPV_ARGS(&item)))) {
+        return item;
+    }
+    // Try \\?\ extended path for >260 char paths
+    const std::wstring wlong = win::utf8_to_wide(core::PathUtils::to_extended_long_path(norm));
+    SHCreateItemFromParsingName(wlong.c_str(), nullptr, IID_PPV_ARGS(&item));
+    return item;
+}
+
+DWORD build_fof_flags(core::ConflictResolution policy, bool allow_undo) noexcept {
+    // Use FOF_NO_UI because expstrap displays its own themed progress & conflict resolution UI
+    DWORD flags = FOF_NO_UI | FOFX_EARLYFAILURE;
+    if (allow_undo) {
+        flags |= FOFX_ADDUNDORECORD | FOF_ALLOWUNDO;
+    }
+    if (policy == core::ConflictResolution::RenameWithSuffix) {
+        flags |= FOF_RENAMEONCOLLISION;
+    } else if (policy == core::ConflictResolution::Overwrite) {
+        flags |= FOF_NOCONFIRMATION;
+    }
+    return flags;
+}
+
+} // namespace
+#endif
+
+core::FileOpResult Win32ShellFileOperation::copy_items(
+    const std::vector<std::string>& sources,
+    std::string_view destination_dir,
+    core::ConflictResolution conflict_policy,
+    core::FileOpProgressCallback progress) {
+#if defined(_WIN32)
+    IFileOperation* pfo = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&pfo))) && pfo) {
+        core::FileOpResult res;
+        if (owner_hwnd_) pfo->SetOwnerWindow(static_cast<HWND>(owner_hwnd_));
+        pfo->SetOperationFlags(build_fof_flags(conflict_policy, true));
+
+        auto* sink = new ProgressSink("Copying Items", std::move(progress), res.produced_paths);
+        DWORD cookie = 0;
+        pfo->Advise(sink, &cookie);
+
+        IShellItem* dst_item = create_shell_item(destination_dir);
+        if (!dst_item) {
+            pfo->Unadvise(cookie);
+            sink->Release();
+            pfo->Release();
+            return fallback_.copy_items(sources, destination_dir, conflict_policy, nullptr);
+        }
+
+        for (const auto& s : sources) {
+            if (IShellItem* si = create_shell_item(s)) {
+                pfo->CopyItem(si, dst_item, nullptr, nullptr);
+                si->Release();
+            }
+        }
+        const HRESULT hr = pfo->PerformOperations();
+        BOOL aborted = FALSE;
+        pfo->GetAnyOperationsAborted(&aborted);
+        res.aborted = aborted || sink->was_cancelled();
+        res.success = SUCCEEDED(hr) && !res.aborted;
+        if (!res.success && !res.aborted) {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "IFileOperation::CopyItem failed (0x%08lX)", static_cast<unsigned long>(hr));
+            res.error_message = buf;
+        }
+
+        dst_item->Release();
+        pfo->Unadvise(cookie);
+        sink->Release();
+        pfo->Release();
+        return res;
+    }
+#endif
+    return fallback_.copy_items(sources, destination_dir, conflict_policy, std::move(progress));
+}
+
+core::FileOpResult Win32ShellFileOperation::move_items(
+    const std::vector<std::string>& sources,
+    std::string_view destination_dir,
+    core::ConflictResolution conflict_policy,
+    core::FileOpProgressCallback progress) {
+#if defined(_WIN32)
+    IFileOperation* pfo = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&pfo))) && pfo) {
+        core::FileOpResult res;
+        if (owner_hwnd_) pfo->SetOwnerWindow(static_cast<HWND>(owner_hwnd_));
+        pfo->SetOperationFlags(build_fof_flags(conflict_policy, true));
+
+        auto* sink = new ProgressSink("Moving Items", std::move(progress), res.produced_paths);
+        DWORD cookie = 0;
+        pfo->Advise(sink, &cookie);
+
+        IShellItem* dst_item = create_shell_item(destination_dir);
+        if (!dst_item) {
+            pfo->Unadvise(cookie);
+            sink->Release();
+            pfo->Release();
+            return fallback_.move_items(sources, destination_dir, conflict_policy, nullptr);
+        }
+
+        for (const auto& s : sources) {
+            if (IShellItem* si = create_shell_item(s)) {
+                pfo->MoveItem(si, dst_item, nullptr, nullptr);
+                si->Release();
+            }
+        }
+        const HRESULT hr = pfo->PerformOperations();
+        BOOL aborted = FALSE;
+        pfo->GetAnyOperationsAborted(&aborted);
+        res.aborted = aborted || sink->was_cancelled();
+        res.success = SUCCEEDED(hr) && !res.aborted;
+        if (!res.success && !res.aborted) {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "IFileOperation::MoveItem failed (0x%08lX)", static_cast<unsigned long>(hr));
+            res.error_message = buf;
+        }
+
+        dst_item->Release();
+        pfo->Unadvise(cookie);
+        sink->Release();
+        pfo->Release();
+        return res;
+    }
+#endif
+    return fallback_.move_items(sources, destination_dir, conflict_policy, std::move(progress));
+}
+
+core::FileOpResult Win32ShellFileOperation::delete_items(
+    const std::vector<std::string>& targets,
+    bool recycle_bin,
+    core::FileOpProgressCallback progress) {
+#if defined(_WIN32)
+    IFileOperation* pfo = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&pfo))) && pfo) {
+        core::FileOpResult res;
+        if (owner_hwnd_) pfo->SetOwnerWindow(static_cast<HWND>(owner_hwnd_));
+        DWORD flags = FOF_NO_UI | FOF_NOCONFIRMATION;
+        if (recycle_bin) {
+            flags |= FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD;
+        }
+        pfo->SetOperationFlags(flags);
+
+        auto* sink = new ProgressSink(recycle_bin ? "Recycling Items" : "Deleting Permanently", std::move(progress), res.produced_paths);
+        DWORD cookie = 0;
+        pfo->Advise(sink, &cookie);
+
+        for (const auto& t : targets) {
+            if (IShellItem* si = create_shell_item(t)) {
+                pfo->DeleteItem(si, nullptr);
+                si->Release();
+            }
+        }
+        const HRESULT hr = pfo->PerformOperations();
+        BOOL aborted = FALSE;
+        pfo->GetAnyOperationsAborted(&aborted);
+        res.aborted = aborted || sink->was_cancelled();
+        res.success = SUCCEEDED(hr) && !res.aborted;
+
+        pfo->Unadvise(cookie);
+        sink->Release();
+        pfo->Release();
+        return res;
+    }
+#endif
+    return fallback_.delete_items(targets, recycle_bin, std::move(progress));
+}
+
+core::FileOpResult Win32ShellFileOperation::rename_item(
+    std::string_view target_path,
+    std::string_view new_leaf_name) {
+#if defined(_WIN32)
+    IFileOperation* pfo = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&pfo))) && pfo) {
+        core::FileOpResult res;
+        if (owner_hwnd_) pfo->SetOwnerWindow(static_cast<HWND>(owner_hwnd_));
+        pfo->SetOperationFlags(FOF_NO_UI | FOFX_ADDUNDORECORD | FOF_ALLOWUNDO);
+
+        auto* sink = new ProgressSink("Renaming", nullptr, res.produced_paths);
+        DWORD cookie = 0;
+        pfo->Advise(sink, &cookie);
+
+        if (IShellItem* si = create_shell_item(target_path)) {
+            const std::wstring wnew = win::utf8_to_wide(new_leaf_name);
+            pfo->RenameItem(si, wnew.c_str(), nullptr);
+            si->Release();
+        }
+        const HRESULT hr = pfo->PerformOperations();
+        res.success = SUCCEEDED(hr);
+
+        pfo->Unadvise(cookie);
+        sink->Release();
+        pfo->Release();
+        if (res.success) return res;
+    }
+#endif
+    return fallback_.rename_item(target_path, new_leaf_name);
+}
+
+core::FileOpResult Win32ShellFileOperation::create_folder(std::string_view folder_path) {
+#if defined(_WIN32)
+    const std::string parent = core::PathUtils::parent_path(folder_path);
+    const std::string leaf   = core::PathUtils::file_name(folder_path);
+    IFileOperation* pfo = nullptr;
+    if (!parent.empty() && SUCCEEDED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&pfo))) && pfo) {
+        core::FileOpResult res;
+        pfo->SetOperationFlags(FOF_NO_UI | FOF_RENAMEONCOLLISION | FOFX_ADDUNDORECORD | FOF_ALLOWUNDO);
+        auto* sink = new ProgressSink("New Folder", nullptr, res.produced_paths);
+        DWORD cookie = 0;
+        pfo->Advise(sink, &cookie);
+
+        if (IShellItem* parent_si = create_shell_item(parent)) {
+            const std::wstring wleaf = win::utf8_to_wide(leaf);
+            pfo->NewItem(parent_si, FILE_ATTRIBUTE_DIRECTORY, wleaf.c_str(), nullptr, nullptr);
+            parent_si->Release();
+        }
+        const HRESULT hr = pfo->PerformOperations();
+        res.success = SUCCEEDED(hr);
+        pfo->Unadvise(cookie);
+        sink->Release();
+        pfo->Release();
+        if (res.success) return res;
+    }
+#endif
+    return fallback_.create_folder(folder_path);
+}
+
+core::FileOpResult Win32ShellFileOperation::create_empty_file(std::string_view file_path) {
+#if defined(_WIN32)
+    const std::string parent = core::PathUtils::parent_path(file_path);
+    const std::string leaf   = core::PathUtils::file_name(file_path);
+    IFileOperation* pfo = nullptr;
+    if (!parent.empty() && SUCCEEDED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&pfo))) && pfo) {
+        core::FileOpResult res;
+        pfo->SetOperationFlags(FOF_NO_UI | FOF_RENAMEONCOLLISION | FOFX_ADDUNDORECORD | FOF_ALLOWUNDO);
+        auto* sink = new ProgressSink("New File", nullptr, res.produced_paths);
+        DWORD cookie = 0;
+        pfo->Advise(sink, &cookie);
+
+        if (IShellItem* parent_si = create_shell_item(parent)) {
+            const std::wstring wleaf = win::utf8_to_wide(leaf);
+            pfo->NewItem(parent_si, FILE_ATTRIBUTE_NORMAL, wleaf.c_str(), nullptr, nullptr);
+            parent_si->Release();
+        }
+        const HRESULT hr = pfo->PerformOperations();
+        res.success = SUCCEEDED(hr);
+        pfo->Unadvise(cookie);
+        sink->Release();
+        pfo->Release();
+        if (res.success) return res;
+    }
+#endif
+    return fallback_.create_empty_file(file_path);
+}
+
+bool Win32ShellFileOperation::show_system_properties(void* owner_hwnd, std::string_view target_path) {
+#if defined(_WIN32)
+    const std::wstring wpath = win::utf8_to_wide(core::PathUtils::normalize_windows_path(target_path));
+    SHELLEXECUTEINFOW sei{};
+    sei.cbSize = sizeof(sei);
+    sei.fMask  = SEE_MASK_INVOKEIDLIST;
+    sei.hwnd   = static_cast<HWND>(owner_hwnd);
+    sei.lpVerb = L"properties";
+    sei.lpFile = wpath.c_str();
+    sei.nShow  = SW_SHOW;
+    return ShellExecuteExW(&sei) != FALSE;
+#else
+    (void)owner_hwnd;
+    (void)target_path;
+    return false;
+#endif
+}
+
+bool Win32ShellFileOperation::clipboard_set_files(void* owner_hwnd, const std::vector<std::string>& paths, bool is_cut) {
+#if defined(_WIN32)
+    if (paths.empty()) return false;
+    std::wstring double_null_list;
+    for (const auto& p : paths) {
+        double_null_list += win::utf8_to_wide(core::PathUtils::normalize_windows_path(p));
+        double_null_list.push_back(L'\0');
+    }
+    double_null_list.push_back(L'\0');
+
+    const size_t drop_bytes = sizeof(DROPFILES) + double_null_list.size() * sizeof(wchar_t);
+    HGLOBAL hMem = GlobalAlloc(GHND, drop_bytes);
+    if (!hMem) return false;
+
+    auto* df = static_cast<DROPFILES*>(GlobalLock(hMem));
+    if (!df) {
+        GlobalFree(hMem);
+        return false;
+    }
+    df->pFiles = sizeof(DROPFILES);
+    df->fWide  = TRUE;
+    std::memcpy(reinterpret_cast<uint8_t*>(df) + sizeof(DROPFILES),
+                double_null_list.data(),
+                double_null_list.size() * sizeof(wchar_t));
+    GlobalUnlock(hMem);
+
+    if (!OpenClipboard(static_cast<HWND>(owner_hwnd))) {
+        GlobalFree(hMem);
+        return false;
+    }
+    EmptyClipboard();
+    SetClipboardData(CF_HDROP, hMem);
+
+    const UINT cf_effect = RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT);
+    if (HGLOBAL hEff = GlobalAlloc(GHND, sizeof(DWORD))) {
+        if (auto* pdw = static_cast<DWORD*>(GlobalLock(hEff))) {
+            *pdw = is_cut ? DROPEFFECT_MOVE : DROPEFFECT_COPY;
+            GlobalUnlock(hEff);
+            SetClipboardData(cf_effect, hEff);
+        } else {
+            GlobalFree(hEff);
+        }
+    }
+    CloseClipboard();
+    return true;
+#else
+    (void)owner_hwnd; (void)paths; (void)is_cut;
+    return false;
+#endif
+}
+
+std::vector<std::string> Win32ShellFileOperation::clipboard_get_files(void* owner_hwnd, bool* is_cut_out) {
+    std::vector<std::string> out;
+    if (is_cut_out) *is_cut_out = false;
+#if defined(_WIN32)
+    if (!IsClipboardFormatAvailable(CF_HDROP)) return out;
+    if (!OpenClipboard(static_cast<HWND>(owner_hwnd))) return out;
+
+    if (HANDLE hDrop = GetClipboardData(CF_HDROP)) {
+        const UINT count = DragQueryFileW(static_cast<HDROP>(hDrop), 0xFFFFFFFF, nullptr, 0);
+        for (UINT i = 0; i < count; ++i) {
+            const UINT len = DragQueryFileW(static_cast<HDROP>(hDrop), i, nullptr, 0);
+            std::wstring wbuf(len + 1, L'\0');
+            DragQueryFileW(static_cast<HDROP>(hDrop), i, wbuf.data(), len + 1);
+            wbuf.resize(len);
+            out.push_back(core::PathUtils::normalize_windows_path(win::wide_to_utf8(wbuf)));
+        }
+    }
+
+    if (is_cut_out) {
+        const UINT cf_effect = RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT);
+        if (HANDLE hEff = GetClipboardData(cf_effect)) {
+            if (const auto* pdw = static_cast<const DWORD*>(GlobalLock(hEff))) {
+                *is_cut_out = (*pdw & DROPEFFECT_MOVE) != 0;
+                GlobalUnlock(hEff);
+            }
+        }
+    }
+    CloseClipboard();
+#else
+    (void)owner_hwnd;
+#endif
+    return out;
+}
+
+bool Win32ShellFileOperation::clipboard_set_text(void* owner_hwnd, std::string_view text) {
+#if defined(_WIN32)
+    const std::wstring wide = win::utf8_to_wide(text);
+    const size_t bytes = (wide.size() + 1) * sizeof(wchar_t);
+    HGLOBAL hMem = GlobalAlloc(GHND, bytes);
+    if (!hMem) return false;
+    if (auto* dst = static_cast<wchar_t*>(GlobalLock(hMem))) {
+        std::memcpy(dst, wide.c_str(), bytes);
+        GlobalUnlock(hMem);
+    }
+    if (!OpenClipboard(static_cast<HWND>(owner_hwnd))) {
+        GlobalFree(hMem);
+        return false;
+    }
+    EmptyClipboard();
+    SetClipboardData(CF_UNICODETEXT, hMem);
+    CloseClipboard();
+    return true;
+#else
+    (void)owner_hwnd; (void)text;
+    return false;
+#endif
+}
+
+bool Win32ShellFileOperation::begin_shell_drag_drop(const std::vector<std::string>& paths) {
+#if defined(_WIN32)
+    if (paths.empty()) return false;
+    std::vector<PIDLIST_ABSOLUTE> pidls;
+    pidls.reserve(paths.size());
+    for (const auto& p : paths) {
+        PIDLIST_ABSOLUTE pidl = nullptr;
+        const std::wstring wp = win::utf8_to_wide(core::PathUtils::normalize_windows_path(p));
+        if (SUCCEEDED(SHParseDisplayName(wp.c_str(), nullptr, &pidl, 0, nullptr)) && pidl) {
+            pidls.push_back(pidl);
+        }
+    }
+    if (pidls.empty()) return false;
+
+    IShellItemArray* arr = nullptr;
+    bool ok = false;
+    if (SUCCEEDED(SHCreateShellItemArrayFromIDLists(
+            static_cast<UINT>(pidls.size()),
+            const_cast<LPCITEMIDLIST*>(reinterpret_cast<PIDLIST_ABSOLUTE*>(pidls.data())),
+            &arr)) && arr) {
+        IDataObject* data_obj = nullptr;
+        if (SUCCEEDED(arr->BindToHandler(nullptr, BHID_DataObject, IID_PPV_ARGS(&data_obj))) && data_obj) {
+            DWORD effect = 0;
+            SHDoDragDrop(nullptr, data_obj, nullptr, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK, &effect);
+            data_obj->Release();
+            ok = true;
+        }
+        arr->Release();
+    }
+    for (auto pidl : pidls) ILFree(pidl);
+    return ok;
+#else
+    (void)paths;
+    return false;
+#endif
+}
+
+bool Win32ShellFileOperation::compute_file_sha256(std::string_view path, std::string& out_hex, std::string* error_out) {
+#if defined(_WIN32)
+    const std::wstring wpath = win::utf8_to_wide(core::PathUtils::to_extended_long_path(path));
+    HANDLE hFile = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (hFile != INVALID_HANDLE_VALUE) {
+        BCRYPT_ALG_HANDLE hAlg = nullptr;
+        if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) == 0) {
+            BCRYPT_HASH_HANDLE hHash = nullptr;
+            if (BCryptCreateHash(hAlg, &hHash, nullptr, 0, nullptr, 0, 0) == 0) {
+                std::vector<uint8_t> buf(128 * 1024);
+                DWORD read_bytes = 0;
+                bool ok = true;
+                while (ReadFile(hFile, buf.data(), static_cast<DWORD>(buf.size()), &read_bytes, nullptr) && read_bytes > 0) {
+                    if (BCryptHashData(hHash, buf.data(), read_bytes, 0) != 0) {
+                        ok = false;
+                        break;
+                    }
+                }
+                uint8_t digest[32]{};
+                if (ok && BCryptFinishHash(hHash, digest, 32, 0) == 0) {
+                    char hex[65];
+                    for (int i = 0; i < 32; ++i) std::snprintf(hex + i * 2, 3, "%02x", digest[i]);
+                    hex[64] = '\0';
+                    out_hex = hex;
+                    BCryptDestroyHash(hHash);
+                    BCryptCloseAlgorithmProvider(hAlg, 0);
+                    CloseHandle(hFile);
+                    return true;
+                }
+                BCryptDestroyHash(hHash);
+            }
+            BCryptCloseAlgorithmProvider(hAlg, 0);
+        }
+        CloseHandle(hFile);
+    }
+#endif
+    return core::Sha256::hash_file_hex(std::filesystem::path(path), out_hex, error_out);
+}
+
+} // namespace expstrap::shell

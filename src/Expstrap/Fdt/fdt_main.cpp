@@ -6,7 +6,9 @@
 ///        - No DLL injection of FOREIGN code into system processes: this DLL *is* the payload, injected by the
 ///          OS itself via SetWindowsHookEx(WH_GETMESSAGE, ..., global). Detours are done by INTERPOSING
 ///          IMPORT ADDRESS TABLE (IAT) entries only — no instruction relocation, no trampolines.
-///        - System processes (Session 0), System-integrity processes, and expstrap.exe itself are never patched.
+///        - Session 0, expstrap.exe itself, and a fixed name-based denylist of critical/shell/security
+///          processes (dwm, winlogon, lsass, csrss, smss, services, sihost, msmpeng, Explorer, ...) are
+///          never patched; elevated apps are unhookable by construction (UIPI blocks DLL mapping entirely).
 ///        - If ANY step fails, the process keeps the stock dialog (fail-safe); if expstrap.exe is missing,
 ///          COM activation falls back to the real dialog.
 ///        - COM dialogs: CoCreateInstance is detoured for CLSID_FileOpenDialog / CLSID_FileSaveDialog only.

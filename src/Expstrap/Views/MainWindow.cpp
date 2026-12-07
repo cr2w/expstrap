@@ -26,6 +26,7 @@ constexpr UINT WM_EXPSTRAP_TRAY_EVENT = WM_APP + 43;
 constexpr UINT WM_EXPSTRAP_LIGHT_REPAINT = WM_APP + 44;
 constexpr UINT_PTR TIMER_SUBMENU_HOVER = 0xE571;
 constexpr UINT_PTR TIMER_PREVIEW_DEBOUNCE = 0xE572;
+constexpr UINT_PTR TIMER_FS_DEBOUNCE      = 0xE573;
 constexpr int  HOTKEY_GLOBAL_SUMMON   = 0xE570;
 
 // Optional low-level Win+E hook (ONLY installed when user explicitly enables Settings -> Integration -> Intercept Win+E!)
@@ -620,6 +621,13 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_TIMER: {
+            if (wp == TIMER_FS_DEBOUNCE) {
+                KillTimer(hwnd_, TIMER_FS_DEBOUNCE);
+                vm_.refresh_current();
+                vm_.apply_pending_folder_sizes();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
             if (wp == TIMER_PREVIEW_DEBOUNCE) {
                 KillTimer(hwnd_, TIMER_PREVIEW_DEBOUNCE);
                 vm_.refresh_preview();
@@ -743,9 +751,10 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_EXPSTRAP_FS_CHANGED: {
-            vm_.refresh_current();
+            // Coalesce file-system change bursts (e.g. mass writes) into one refresh after 200 ms.
             vm_.apply_pending_folder_sizes();
             InvalidateRect(hwnd_, nullptr, FALSE);
+            SetTimer(hwnd_, TIMER_FS_DEBOUNCE, 200, nullptr);
             return 0;
         }
         case WM_EXPSTRAP_LIGHT_REPAINT: {
@@ -782,6 +791,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
         case WM_DESTROY: {
             KillTimer(hwnd_, TIMER_SUBMENU_HOVER);
             KillTimer(hwnd_, TIMER_PREVIEW_DEBOUNCE);
+            KillTimer(hwnd_, TIMER_FS_DEBOUNCE);
             UnregisterHotKey(hwnd_, HOTKEY_GLOBAL_SUMMON);
             shell::FilePickerInterceptor::instance().stop(); // §5: unhook file-picker interception promptly
             shell::FileDialogInjection::instance().unregister_hook(); // §5 (Method 2): drop the global hook promptly

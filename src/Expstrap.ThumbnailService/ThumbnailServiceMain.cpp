@@ -323,7 +323,7 @@ WorkerFrame process_request_frame(const WorkerFrame& req) {
     if (op == WorkerOp::Ping) {
         resp.code = static_cast<uint16_t>(WorkerStatus::Ok);
         resp.meta["service"] = "expstrap-thumbsvc";
-        resp.meta["version"] = "0.0.2";
+        resp.meta["version"] = "0.0.3-alpha";
         return resp;
     }
 

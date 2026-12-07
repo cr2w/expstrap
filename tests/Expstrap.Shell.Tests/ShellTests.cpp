@@ -8,6 +8,7 @@
 
 #include "Services/PluginHost.hpp"
 #include "Services/PortableEnvironment.hpp"
+#include "Shell/FilePickerInterceptor.hpp"
 #include "Shell/ShellContextMenu.hpp"
 #include "Shell/ShellEnumerator.hpp"
 #include "Shell/ShellFileOperations.hpp"
@@ -513,6 +514,79 @@ void test_fast_first_paint_menu_and_tag_submenu() {
     std::filesystem::remove_all(tmp, ec);
 }
 
+void test_file_picker_interceptor_helpers() {
+    using namespace expstrap;
+    // §5 EXPERIMENTAL file-dialog interception: pure helpers are unit-tested even though the WinEventHook is Windows-only.
+    CHECK_EQ(static_cast<int>(shell::parse_file_dialog_scope("open-and-save")), static_cast<int>(shell::FileDialogScope::OpenAndSave));
+    CHECK_EQ(static_cast<int>(shell::parse_file_dialog_scope("open-only")), static_cast<int>(shell::FileDialogScope::OpenOnly));
+    CHECK_EQ(static_cast<int>(shell::parse_file_dialog_scope("save-only")), static_cast<int>(shell::FileDialogScope::SaveOnly));
+    CHECK_EQ(static_cast<int>(shell::parse_file_dialog_scope("garbage")), static_cast<int>(shell::FileDialogScope::OpenAndSave));
+    CHECK_TRUE(shell::file_dialog_kind_in_scope(shell::FileDialogKind::Open, shell::FileDialogScope::OpenAndSave));
+    CHECK_TRUE(shell::file_dialog_kind_in_scope(shell::FileDialogKind::Save, shell::FileDialogScope::OpenAndSave));
+    CHECK_TRUE(shell::file_dialog_kind_in_scope(shell::FileDialogKind::Open, shell::FileDialogScope::OpenOnly));
+    CHECK_TRUE(!shell::file_dialog_kind_in_scope(shell::FileDialogKind::Save, shell::FileDialogScope::OpenOnly));
+    CHECK_TRUE(shell::file_dialog_kind_in_scope(shell::FileDialogKind::Save, shell::FileDialogScope::SaveOnly));
+    CHECK_TRUE(!shell::file_dialog_kind_in_scope(shell::FileDialogKind::Open, shell::FileDialogScope::SaveOnly));
+
+    const auto exts = shell::parse_filter_extensions("PNG images (*.png;*.jpg;*.webp)");
+    CHECK_EQ(exts.size(), size_t(3));
+    CHECK_EQ(exts[0], ".png");
+    CHECK_EQ(exts[1], ".jpg");
+    CHECK_EQ(exts[2], ".webp");
+    CHECK_TRUE(shell::parse_filter_extensions("All Files (*.*)").empty());
+    CHECK_TRUE(shell::parse_filter_extensions("*.*").empty());
+    const auto mixed = shell::parse_filter_extensions("Documents (*.txt;*.md;*.RTF)");
+    CHECK_EQ(mixed.size(), size_t(3));
+    CHECK_EQ(mixed[2], ".rtf");
+
+    CHECK_TRUE(shell::matches_any_glob("photo.PNG", {".png"}));
+    CHECK_TRUE(shell::matches_any_glob("photo.png", {".png", ".jpg"}));
+    CHECK_TRUE(!shell::matches_any_glob("notes.txt", {".png", ".jpg"}));
+    CHECK_TRUE(shell::matches_any_glob("anything.bin", {})); // empty filter = match all
+    CHECK_TRUE(shell::glob_component_matches("a.jpg", "*.j?g"));
+    CHECK_TRUE(!shell::glob_component_matches("a.jpeg", "*.j?g"));
+
+    CHECK_EQ(static_cast<int>(shell::classify_dialog_button_caption("&Open")), static_cast<int>(shell::FileDialogKind::Open));
+    CHECK_EQ(static_cast<int>(shell::classify_dialog_button_caption("Open &Upload")), static_cast<int>(shell::FileDialogKind::Open));
+    CHECK_EQ(static_cast<int>(shell::classify_dialog_button_caption("&Save")), static_cast<int>(shell::FileDialogKind::Save));
+    CHECK_EQ(static_cast<int>(shell::classify_dialog_button_caption("Сохранить")), static_cast<int>(shell::FileDialogKind::Save));
+    CHECK_EQ(static_cast<int>(shell::classify_dialog_button_caption("відкрити")), static_cast<int>(shell::FileDialogKind::Open));
+    CHECK_EQ(static_cast<int>(shell::classify_dialog_filter_text("PNG images (*.png)")), static_cast<int>(shell::FileDialogKind::None));
+
+    shell::FilePickerInterceptor::PickerLaunch launch;
+    launch.kind = shell::FileDialogKind::Save;
+    launch.parent_hwnd = "12345";
+    launch.origin_x = 100; launch.origin_y = 200; launch.width = 640; launch.height = 480;
+    launch.filter_text = "PNG \\\"quoted\\\" (*.png)";
+    launch.default_name = "report.png";
+    launch.title = "Save As";
+    launch.initial_dir = "C:\\Users\\test\\Pictures";
+    const std::wstring cmd = shell::FilePickerInterceptor::build_picker_command_line(launch, L"C:\\Apps\\expstrap\\expstrap.exe");
+    std::string cmd8;
+    for (wchar_t ch : cmd) cmd8.push_back(ch < 128 ? static_cast<char>(ch) : '?');
+    CHECK_TRUE(cmd8.find("--picker-mode") != std::string::npos);
+    CHECK_TRUE(cmd8.find("--mode=save") != std::string::npos);
+    CHECK_TRUE(cmd8.find("--parent-hwnd=12345") != std::string::npos);
+    CHECK_TRUE(cmd8.find("--origin=100,200,640,480") != std::string::npos);
+    CHECK_TRUE(cmd8.find("--default-name=\"report.png\"") != std::string::npos);
+    CHECK_TRUE(cmd8.find("--title=\"Save As\"") != std::string::npos);
+    CHECK_TRUE(cmd8.find("\\\"quoted\\\"") == std::string::npos); // raw quotes in values must be degraded
+
+    // AppSettings round-trip for the new experimental keys.
+    core::AppSettings settings;
+    settings.replace_file_dialogs = true;
+    settings.file_dialog_scope = "open-only";
+    const std::string dumped = settings.to_json_string();
+    core::AppSettings restored;
+    std::string err;
+    CHECK_TRUE(core::AppSettings::from_json_string(dumped, restored, &err));
+    CHECK_TRUE(restored.replace_file_dialogs);
+    CHECK_EQ(restored.file_dialog_scope, "open-only");
+    const core::AppSettings defaults;
+    CHECK_TRUE(!defaults.replace_file_dialogs);
+    CHECK_EQ(defaults.file_dialog_scope, "open-and-save");
+}
+
 void test_hresult_humanizer_and_ops_log() {
     using namespace expstrap;
     const std::string access_denied = shell::Win32ShellFileOperation::describe_hresult_human(static_cast<long>(0x80070005));
@@ -563,6 +637,7 @@ int main() {
     test_three_tier_search_uses_local_index();
     test_fast_first_paint_menu_and_tag_submenu();
     test_hresult_humanizer_and_ops_log();
+    test_file_picker_interceptor_helpers();
 
     std::cout << "Expstrap.Shell.Tests: " << g_passed << " assertions passed, "
               << g_failures << " failed.\n";

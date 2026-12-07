@@ -340,6 +340,11 @@ struct AppSettings {
     bool always_on_top                = false;
     bool enable_global_hotkey         = false;
     std::string global_hotkey         = "Win+Shift+E";
+    /// EXPERIMENTAL (§5): Intercept system-wide Open/Save file dialogs via SetWinEventHook and re-open
+    /// them in expstrap (Method 1 — no DLL injection, Windows 10 & 11). Off by default.
+    bool replace_file_dialogs         = false;
+    /// EXPERIMENTAL scope selector: "open-and-save" (default), "open-only", or "save-only".
+    std::string file_dialog_scope     = "open-and-save";
 
     // 11. Advanced & Crash Diagnostics
     bool logging_enabled              = true;

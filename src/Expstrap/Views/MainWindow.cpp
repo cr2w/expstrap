@@ -1,5 +1,6 @@
 #include "MainWindow.hpp"
 #include "../Shell/WinUtils.hpp"
+#include "../Shell/FilePickerInterceptor.hpp"
 #include "Expstrap/Core/SettingsCatalog.hpp"
 
 #include <algorithm>
@@ -769,6 +770,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
             KillTimer(hwnd_, TIMER_SUBMENU_HOVER);
             KillTimer(hwnd_, TIMER_PREVIEW_DEBOUNCE);
             UnregisterHotKey(hwnd_, HOTKEY_GLOBAL_SUMMON);
+            shell::FilePickerInterceptor::instance().stop(); // §5: unhook file-picker interception promptly
             vm_.persist_session();
             PostQuitMessage(0);
             return 0;
@@ -1871,7 +1873,7 @@ void MainWindow::render_settings_window(ID2D1SolidColorBrush* br, float win_w, f
         }
         cy += 174.0f;
     } else if (sui.search_query.empty() && active_sec_name == "About") {
-        draw_utf8_text(rt_, fmt_title_, br, th.colors.text_primary, "expstrap 0.0.2", {body.left, cy, body.right, cy + 30.0f});
+        draw_utf8_text(rt_, fmt_title_, br, th.colors.text_primary, "expstrap 0.0.3-alpha", {body.left, cy, body.right, cy + 30.0f});
         cy += 34.0f;
         draw_utf8_text(rt_, fmt_body_, br, th.colors.text_secondary,
                        "Portable native C++20 / Direct2D Windows file explorer  |  Zero telemetry  |  Out-of-process shell sandbox",

@@ -1,0 +1,707 @@
+/// @file FilePickerWindow.cpp
+/// @brief EXPERIMENTAL (§5): expstrap-native file picker — see FilePickerWindow.hpp.
+
+#include "FilePickerWindow.hpp"
+
+#if defined(_WIN32)
+
+#include "../Shell/ShellEnumerator.hpp"
+#include "../Shell/WinChildSearch.hpp"
+#include "../Shell/WinUtils.hpp"
+#include "Expstrap/Core/FileModel.hpp"
+#include "Expstrap/Core/PathUtils.hpp"
+#include "Expstrap/Core/UnicodeText.hpp"
+
+#include <windows.h>
+#include <commctrl.h>
+#include <shellapi.h>
+#include <shlobj.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <iterator>
+#include <memory>
+#include <numeric>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace expstrap::views {
+
+namespace {
+
+constexpr wchar_t kClassName[] = L"expstrap-file-picker-wnd";
+
+constexpr int kIdBackBtn    = 1002;
+constexpr int kIdFwdBtn     = 1003;
+constexpr int kIdUpBtn      = 1004;
+constexpr int kIdNewFolder  = 1005;
+constexpr int kIdPlaces     = 1006;
+constexpr int kIdListView   = 1007;
+constexpr int kIdNameEdit   = 1008;
+constexpr int kIdFilterCombo = 1009;
+constexpr int kIdPathCombo  = 1010;
+constexpr int kIdOkBtn      = IDOK;
+constexpr int kIdCancelBtn  = IDCANCEL;
+
+struct PickerState {
+    FilePickerOptions opts;
+    std::wstring current_dir;                 // wide for Win32 APIs
+    std::string  current_dir_utf8;
+    std::vector<core::FileEntry> entries;     // enumeration order (raw, unfiltered); display order comes from sorted_order()
+    std::vector<std::string> history;         // utf8 paths
+    int history_index = -1;
+    int sort_col = 0;                          // 0=name 1=size 2=type 3=modified
+    bool sort_ascending = true;
+    std::vector<std::pair<std::string, std::string>> places; // utf8 label, utf8 path
+    std::vector<std::vector<std::string>> filter_choices;    // per filter-combo index
+    int dpi_scale = 96;   // DPI of the picker window (set in WM_CREATE via GetDpiForWindow)
+
+    HWND path_combo = nullptr;
+    HWND back_btn = nullptr, fwd_btn = nullptr, up_btn = nullptr, new_folder_btn = nullptr;
+    HWND places_list = nullptr, list_view = nullptr;
+    HWND name_edit = nullptr, filter_combo = nullptr;
+    HWND ok_btn = nullptr, cancel_btn = nullptr;
+    HWND name_label = nullptr, filter_label = nullptr;
+    HIMAGELIST image_list = nullptr;
+    std::unordered_map<std::string, int> icon_index_by_ext;
+    int placeholder_icon = -1;
+    /// 42 = result delivered to a live intercepted dialog; 43 = cancel delivered to a live intercepted dialog.
+    /// Any other code means "not delivered" and the interceptor restores the hidden native dialog.
+    int exit_code = 0;
+};
+
+std::wstring expand_and_normalize(const std::wstring& input) {
+    wchar_t buf[32768]{};
+    const DWORD n = ExpandEnvironmentStringsW(input.c_str(), buf, static_cast<DWORD>(std::size(buf)));
+    return (n > 0 && n <= std::size(buf)) ? std::wstring(buf, n - 1) : input;
+}
+
+bool is_absolute_path(const std::wstring& p) {
+    if (p.size() >= 2 && p[1] == L':') return true;      // drive-absolute path
+    if (p.size() >= 2 && p[0] == L'\\' && p[1] == L'\\') return true; // UNC path
+    if (!p.empty() && p[0] == L'/') return true;
+    return false;
+}
+
+void set_control_font(HWND hwnd, HFONT font) {
+    if (hwnd) SendMessageW(hwnd, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+}
+
+int icon_index_for(PickerState* state, const core::FileEntry& e) {
+    const std::string key = e.is_directory ? "__dir__" : (e.extension.empty() ? "__file__" : e.extension);
+    const auto it = state->icon_index_by_ext.find(key);
+    if (it != state->icon_index_by_ext.end()) return it->second;
+
+    SHFILEINFOW sfi{};
+    const std::wstring probe = e.is_directory ? L"folder"
+        : L"file" + win::utf8_to_wide(e.extension.empty() ? ".bin" : e.extension);
+    const UINT flags = SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES;
+    const DWORD attr = e.is_directory ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+    if (SHGetFileInfoW(probe.c_str(), attr, &sfi, sizeof(sfi), flags) != 0 && sfi.hIcon) {
+        const int idx = ImageList_AddIcon(state->image_list, sfi.hIcon);
+        DestroyIcon(sfi.hIcon);
+        state->icon_index_by_ext[key] = idx;
+        return idx;
+    }
+    return state->placeholder_icon;
+}
+
+void populate_places(PickerState* state) {
+    state->places.clear();
+    state->places.emplace_back("Home", shell::ShellEnumerator::user_profile_directory());
+    for (const auto& q : shell::ShellEnumerator::list_quick_links()) {
+        if (q.target_path.rfind("shell:", 0) == 0) continue; // skip synthetic shell targets (Recycle Bin etc.)
+        state->places.emplace_back(q.label, q.target_path);
+    }
+    for (const auto& d : shell::ShellEnumerator::list_drives()) {
+        state->places.emplace_back(d.label.empty() ? d.root_path : d.label, d.root_path);
+    }
+}
+
+std::vector<std::string> active_filter(PickerState* state) {
+    const int sel = static_cast<int>(SendMessageW(state->filter_combo, CB_GETCURSEL, 0, 0));
+    if (sel >= 0 && sel < static_cast<int>(state->filter_choices.size())) return state->filter_choices[static_cast<size_t>(sel)];
+    return {};
+}
+
+// Indices into `entries` in display order (folders first, then active sort). lParam in the ListView
+// always stores the *entries* index, never the display row, so the mapping is sort-stable.
+std::vector<size_t> sorted_order(const PickerState* state) {
+    std::vector<size_t> order(state->entries.size());
+    std::iota(order.begin(), order.end(), static_cast<size_t>(0));
+    const bool asc = state->sort_ascending;
+    const auto& v = state->entries;
+    auto cmp = [&](size_t ai, size_t bi) {
+        const auto& a = v[ai];
+        const auto& b = v[bi];
+        if (a.is_directory != b.is_directory) return a.is_directory > b.is_directory; // folders first
+        int r = 0;
+        switch (state->sort_col) {
+            case 1: r = (a.size_bytes < b.size_bytes) ? -1 : (a.size_bytes > b.size_bytes ? 1 : 0); break;
+            case 2: r = core::UnicodeText::natural_compare_ci(a.type_label, b.type_label); break;
+            case 3: r = (a.modified_unix_sec < b.modified_unix_sec) ? -1 : (a.modified_unix_sec > b.modified_unix_sec ? 1 : 0); break;
+            case 0:
+            default: r = core::UnicodeText::natural_compare_ci(a.name, b.name); break;
+        }
+        if (r == 0) r = core::UnicodeText::natural_compare_ci(a.name, b.name);
+        return asc ? (r < 0) : (r > 0);
+    };
+    std::stable_sort(order.begin(), order.end(), cmp);
+    return order;
+}
+
+void refresh_listview(PickerState* state) {
+    ListView_DeleteAllItems(state->list_view);
+    const auto filter = active_filter(state);
+    const auto order = sorted_order(state);
+    int i = 0;
+    for (const size_t entry_index : order) {
+        const auto& e = state->entries[entry_index];
+        if (!e.is_directory && !shell::matches_any_glob(e.name, filter)) continue;
+        LVITEMW item{};
+        item.mask = LVIF_TEXT | LVIF_IMAGE | LVIF_PARAM;
+        item.iItem = i;
+        item.iSubItem = 0;
+        const std::wstring wdisp = win::utf8_to_wide(e.display_name(true));
+        item.pszText = const_cast<wchar_t*>(wdisp.c_str());
+        item.iImage = icon_index_for(state, e);
+        item.lParam = static_cast<LPARAM>(entry_index);
+        const int inserted = ListView_InsertItem(state->list_view, &item);
+        if (inserted >= 0) {
+            const std::wstring wsize = e.is_directory ? std::wstring(L"—") : win::utf8_to_wide(e.formatted_size());
+            const std::wstring wtype = win::utf8_to_wide(e.type_label);
+            const std::wstring wdate = win::utf8_to_wide(e.formatted_modified());
+            ListView_SetItemText(state->list_view, inserted, 1, const_cast<wchar_t*>(wsize.c_str()));
+            ListView_SetItemText(state->list_view, inserted, 2, const_cast<wchar_t*>(wtype.c_str()));
+            ListView_SetItemText(state->list_view, inserted, 3, const_cast<wchar_t*>(wdate.c_str()));
+        }
+        ++i;
+    }
+}
+
+void update_nav_buttons(PickerState* state) {
+    EnableWindow(state->back_btn, state->history_index > 0);
+    EnableWindow(state->fwd_btn, state->history_index >= 0 && state->history_index < static_cast<int>(state->history.size()) - 1);
+}
+
+void navigate_to(PickerState* state, const std::string& dir_utf8, bool push_history = true) {
+    const std::wstring wdir = win::utf8_to_wide(dir_utf8);
+    const std::wstring expanded = expand_and_normalize(wdir);
+    const DWORD attrs = GetFileAttributesW(expanded.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        MessageBeep(MB_ICONWARNING); // typed path (or stale history entry) is not a directory: stay put
+        return;
+    }
+    const std::string dir8 = win::wide_to_utf8(expanded);
+
+    double elapsed = 0.0;
+    auto entries = shell::ShellEnumerator::enumerate_directory(dir8, false, false, &elapsed);
+    state->entries = std::move(entries);
+    state->current_dir = expanded;
+    state->current_dir_utf8 = dir8;
+
+    if (push_history) {
+        if (state->history_index + 1 < static_cast<int>(state->history.size())) {
+            state->history.resize(static_cast<size_t>(state->history_index) + 1);
+        }
+        if (state->history.empty() || state->history.back() != dir8) {
+            state->history.push_back(dir8);
+            state->history_index = static_cast<int>(state->history.size()) - 1;
+        }
+    }
+    SetWindowTextW(state->path_combo, expanded.c_str());
+    update_nav_buttons(state);
+    refresh_listview(state);
+}
+
+void go_back(PickerState* state) {
+    if (state->history_index > 0) {
+        --state->history_index;
+        navigate_to(state, state->history[static_cast<size_t>(state->history_index)], false);
+    }
+}
+void go_forward(PickerState* state) {
+    if (state->history_index + 1 < static_cast<int>(state->history.size())) {
+        ++state->history_index;
+        navigate_to(state, state->history[static_cast<size_t>(state->history_index)], false);
+    }
+}
+void go_up(PickerState* state) {
+    const std::string parent = core::PathUtils::parent_path(state->current_dir_utf8);
+    if (!parent.empty() && parent != state->current_dir_utf8) navigate_to(state, parent);
+}
+
+std::vector<std::string> selected_full_paths(PickerState* state) {
+    std::vector<std::string> out;
+    int item = -1;
+    while ((item = ListView_GetNextItem(state->list_view, item, LVNI_SELECTED)) != -1) {
+        LVITEMW lvi{};
+        lvi.mask = LVIF_PARAM;
+        lvi.iItem = item;
+        if (ListView_GetItem(state->list_view, &lvi)) {
+            const size_t idx = static_cast<size_t>(lvi.lParam);
+            if (idx < state->entries.size()) out.push_back(state->entries[idx].full_path);
+        }
+    }
+    return out;
+}
+
+void deliver_to_parent_and_close(HWND hwnd, PickerState* state, const std::vector<std::string>& utf8_paths) {
+    const HWND parent = reinterpret_cast<HWND>(state->opts.parent_hwnd);
+    if (parent && IsWindow(parent)) {
+        state->exit_code = 42;
+        std::wstring text;
+        if (utf8_paths.size() == 1) {
+            text = win::utf8_to_wide(utf8_paths.front());
+        } else {
+            for (const auto& p : utf8_paths) {
+                if (!text.empty()) text += L" ";
+                text += L"\"" + win::utf8_to_wide(p) + L"\"";
+            }
+        }
+        if (const HWND combo = win::find_descendant(parent, L"ComboBoxEx32")) {
+            if (const HWND edit = win::find_descendant(combo, L"Edit")) {
+                SendMessageW(edit, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(text.c_str()));
+            }
+        } else if (const HWND edit = win::find_descendant(parent, L"Edit")) {
+            SendMessageW(edit, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(text.c_str()));
+        }
+        const HWND ok_btn = win::find_descendant_by_id(parent, IDOK);
+        if (ok_btn) {
+            SendMessageW(parent, WM_COMMAND, MAKEWPARAM(IDOK, BN_CLICKED), reinterpret_cast<LPARAM>(ok_btn));
+        } else {
+            SendMessageW(parent, WM_COMMAND, MAKEWPARAM(IDOK, BN_CLICKED), 0);
+        }
+    }
+    DestroyWindow(hwnd);
+}
+
+void cancel_and_close(HWND hwnd, PickerState* state) {
+    const HWND parent = reinterpret_cast<HWND>(state->opts.parent_hwnd);
+    if (parent && IsWindow(parent)) {
+        SendMessageW(parent, WM_CLOSE, 0, 0); // host app treats the dialog as cancelled
+        state->exit_code = 43;
+    }
+    DestroyWindow(hwnd);
+}
+
+void apply_filter_and_reload(PickerState* state) {
+    // refresh_listview re-reads the active filter combo selection
+    refresh_listview(state);
+}
+
+// Subclass procedure for the ListView (it owns its keystrokes): Backspace and Alt+arrow navigation.
+// Enter / Escape / Tab are handled earlier at the message-loop level (see IsDialogMessageW below).
+// Classic SetWindowLongPtrW subclassing (not SetWindowSubclass) because the app links the default
+// v5.82 comctl32 — Windows only exposes SetWindowSubclass from comctl32 v6.
+WNDPROC g_listview_orig_proc = nullptr;
+
+LRESULT CALLBACK listview_subclass(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_KEYDOWN) {
+        if (auto* st = reinterpret_cast<PickerState*>(GetWindowLongPtrW(GetParent(h), GWLP_USERDATA))) {
+            const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+            if (wp == VK_BACK)                  { go_up(st);      return 0; }
+            if (wp == VK_UP    && alt)          { go_up(st);      return 0; }
+            if (wp == VK_LEFT  && alt)          { go_back(st);    return 0; }
+            if (wp == VK_RIGHT && alt)          { go_forward(st); return 0; }
+        }
+    } else if (msg == WM_NCDESTROY) {
+        // Restore the original window proc before the control is destroyed.
+        SetWindowLongPtrW(h, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_listview_orig_proc));
+    }
+    return CallWindowProcW(g_listview_orig_proc, h, msg, wp, lp);
+}
+
+void confirm_ok(HWND hwnd, PickerState* state) {
+    wchar_t name_buf[2048]{};
+    GetWindowTextW(state->name_edit, name_buf, static_cast<int>(std::size(name_buf)));
+    std::wstring name = expand_and_normalize(name_buf);
+    while (!name.empty() && (name.front() == L' ' || name.front() == L'\t')) name.erase(name.begin());
+
+    const auto selected = selected_full_paths(state);
+
+    if (name.empty() && !selected.empty()) {
+        name = win::utf8_to_wide(core::PathUtils::file_name(selected.front()));
+    }
+    if (name.empty()) { MessageBeep(MB_ICONWARNING); return; }
+
+    std::wstring full;
+    if (is_absolute_path(name)) {
+        full = name;
+    } else {
+        full = state->current_dir;
+        if (!full.empty() && full.back() != L'\\') full += L"\\";
+        full += name;
+    }
+
+    const DWORD attrs = GetFileAttributesW(full.c_str());
+    const bool exists = attrs != INVALID_FILE_ATTRIBUTES;
+    const bool is_dir = exists && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+
+    if (state->opts.kind == expstrap::shell::FileDialogKind::Open) {
+        if (is_dir) {
+            navigate_to(state, win::wide_to_utf8(full));
+            SetWindowTextW(state->name_edit, L"");
+            return;
+        }
+        if (!exists) { MessageBeep(MB_ICONWARNING); return; }
+        if (!selected.empty() && selected.size() > 1) {
+            // Multi-select Open: deliver the full selected file list (quoted by the caller).
+            std::vector<std::string> paths;
+            for (const auto& p : selected) {
+                const DWORD a = GetFileAttributesW(win::utf8_to_wide(p).c_str());
+                if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) == 0) paths.push_back(p);
+            }
+            if (!paths.empty()) { deliver_to_parent_and_close(hwnd, state, paths); return; }
+        }
+        deliver_to_parent_and_close(hwnd, state, {win::wide_to_utf8(full)});
+        return;
+    }
+
+    // Save mode
+    if (is_dir) { MessageBeep(MB_ICONWARNING); return; }
+    if (exists) {
+        const std::wstring msg = L"A file named \"" + name + L"\" already exists.\n\nOverwrite it?";
+        const int choice = MessageBoxW(hwnd, msg.c_str(), L"expstrap Picker — Overwrite?",
+                                       MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+        if (choice != IDYES) return;
+    }
+    deliver_to_parent_and_close(hwnd, state, {win::wide_to_utf8(full)});
+}
+
+void lvn_dblclk(HWND hwnd, PickerState* state) {
+    int item = ListView_GetNextItem(state->list_view, -1, LVNI_SELECTED);
+    if (item == -1) return;
+    LVITEMW lvi{};
+    lvi.mask = LVIF_PARAM;
+    lvi.iItem = item;
+    if (!ListView_GetItem(state->list_view, &lvi)) return;
+    const size_t idx = static_cast<size_t>(lvi.lParam);
+    if (idx >= state->entries.size()) return;
+    const auto& e = state->entries[idx];
+    if (e.is_directory) {
+        navigate_to(state, e.full_path);
+        return;
+    }
+    SetWindowTextW(state->name_edit, win::utf8_to_wide(e.name).c_str());
+    confirm_ok(hwnd, state);
+}
+
+void layout_children(HWND hwnd, PickerState* state) {
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+    const int cw = rc.right, ch = rc.bottom;
+    const double sf = state->dpi_scale / 96.0;
+    const auto px = [&](double v) { return static_cast<int>(v * sf + 0.5); };
+
+    const int top_y = px(8), row_h = px(24);
+    const int side_w = px(168), side_top = top_y + row_h + px(8);
+    const int side_h = std::max(px(40), ch - side_top - px(96));
+    const int lv_x = side_w + px(16), lv_w = std::max(px(80), cw - lv_x - px(8));
+
+    MoveWindow(state->back_btn,      px(8), top_y, px(28), row_h, TRUE);
+    MoveWindow(state->fwd_btn,      px(40), top_y, px(28), row_h, TRUE);
+    MoveWindow(state->up_btn,       px(72), top_y, px(28), row_h, TRUE);
+    MoveWindow(state->path_combo,  px(104), top_y, std::max(px(60), cw - px(104) - px(118)), row_h, TRUE);
+    MoveWindow(state->new_folder_btn, cw - px(102), top_y, px(94), row_h, TRUE);
+
+    MoveWindow(state->places_list, px(8), side_top, side_w, side_h, TRUE);
+    MoveWindow(state->list_view,   lv_x, side_top, lv_w, side_h, TRUE);
+
+    const int name_lbl_y = ch - px(78), edit_y = ch - px(76);
+    const int filt_lbl_y = ch - px(44), filt_y  = ch - px(46);
+    MoveWindow(state->name_label,   px(8), name_lbl_y, px(92), px(16), TRUE);
+    MoveWindow(state->name_edit,  px(104), edit_y, std::max(px(60), cw - px(104) - px(216)), row_h, TRUE);
+    MoveWindow(state->ok_btn,     cw - px(200), edit_y, px(88), row_h, TRUE);
+    MoveWindow(state->cancel_btn, cw - px(104), edit_y, px(96), row_h, TRUE);
+
+    MoveWindow(state->filter_label, px(8), filt_lbl_y, px(92), px(16), TRUE);
+    MoveWindow(state->filter_combo, px(104), filt_y, std::max(px(60), cw - px(104) - px(216)), row_h, TRUE);
+}
+
+HWND make_ctl(HWND parent, const wchar_t* cls, const wchar_t* text, DWORD style, int id, int x, int y, int cx, int cy, HFONT font) {
+    HWND h = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, x, y, cx, cy, parent,
+                             reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), GetModuleHandleW(nullptr), nullptr);
+    set_control_font(h, font);
+    return h;
+}
+
+void create_children(HWND hwnd, PickerState* state) {
+    HFONT font = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+
+    state->back_btn = make_ctl(hwnd, L"BUTTON", L"‹", BS_PUSHBUTTON, kIdBackBtn, 0, 0, 28, 24, font);
+    state->fwd_btn  = make_ctl(hwnd, L"BUTTON", L"›", BS_PUSHBUTTON, kIdFwdBtn, 0, 0, 28, 24, font);
+    state->up_btn   = make_ctl(hwnd, L"BUTTON", L"↑", BS_PUSHBUTTON, kIdUpBtn, 0, 0, 28, 24, font);
+
+    state->path_combo = make_ctl(hwnd, L"COMBOBOX", L"", CBS_DROPDOWN | WS_VSCROLL | WS_TABSTOP, kIdPathCombo, 0, 0, 200, 400, font);
+
+    state->new_folder_btn = make_ctl(hwnd, L"BUTTON", L"New Folder", BS_PUSHBUTTON, kIdNewFolder, 0, 0, 94, 24, font);
+
+    state->places_list = make_ctl(hwnd, L"LISTBOX", L"", LBS_NOTIFY | WS_VSCROLL | WS_BORDER | WS_TABSTOP, kIdPlaces, 0, 0, 160, 300, font);
+
+    state->list_view = make_ctl(hwnd, WC_LISTVIEWW, L"",
+                                LVS_REPORT | LVS_SHOWSELALWAYS | WS_BORDER | WS_CHILD | WS_TABSTOP,
+                                kIdListView, 0, 0, 300, 300, font);
+    ListView_SetExtendedListViewStyle(state->list_view, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+
+    // Columns
+    LVCOLUMNW col{};
+    col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
+    const std::wstring cols[4] = {L"Name", L"Size", L"Type", L"Date modified"};
+    const int widths[4] = {340, 110, 170, 170};
+    for (int c = 0; c < 4; ++c) {
+        col.cx = widths[c];
+        col.pszText = const_cast<wchar_t*>(cols[c].c_str());
+        ListView_InsertColumn(state->list_view, c, &col);
+    }
+
+    // Small 16 px icon image list (system small icons)
+    state->image_list = ImageList_Create(16, 16, ILC_COLOR32 | ILC_MASK, 8, 8);
+    ListView_SetImageList(state->list_view, state->image_list, LVSIL_SMALL);
+    // Placeholder icon: blank document
+    {
+        SHFILEINFOW sfi{};
+        if (SHGetFileInfoW(L"file.bin", FILE_ATTRIBUTE_NORMAL, &sfi, sizeof(sfi),
+                           SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES) != 0 && sfi.hIcon) {
+            state->placeholder_icon = ImageList_AddIcon(state->image_list, sfi.hIcon);
+            DestroyIcon(sfi.hIcon);
+        }
+    }
+
+    state->name_label = make_ctl(hwnd, L"STATIC", L"File name:", 0, 0, 0, 0, 92, 16, font);
+    state->name_edit  = make_ctl(hwnd, L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, kIdNameEdit, 0, 0, 300, 24, font);
+
+    state->ok_btn     = make_ctl(hwnd, L"BUTTON",
+                                 state->opts.kind == expstrap::shell::FileDialogKind::Save ? L"Save" : L"Open",
+                                 BS_DEFPUSHBUTTON, kIdOkBtn, 0, 0, 88, 24, font);
+    state->cancel_btn = make_ctl(hwnd, L"BUTTON", L"Cancel", BS_PUSHBUTTON, kIdCancelBtn, 0, 0, 96, 24, font);
+
+    state->filter_label = make_ctl(hwnd, L"STATIC", L"Files of type:", 0, 0, 0, 0, 92, 16, font);
+    state->filter_combo = make_ctl(hwnd, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, kIdFilterCombo, 0, 0, 300, 300, font);
+
+    // Populate filter choices: detected filter first (when it carries wildcards), then All Files.
+    state->filter_choices.clear();
+    std::vector<std::wstring> filter_labels;
+    const std::string detected = state->opts.filter_text;
+    if (detected.find('*') != std::string::npos) {
+        state->filter_choices.push_back(shell::parse_filter_extensions(detected));
+        filter_labels.push_back(win::utf8_to_wide(detected));
+    }
+    state->filter_choices.push_back({});
+    filter_labels.push_back(L"All files (*.*)");
+    for (const auto& fl : filter_labels) {
+        SendMessageW(state->filter_combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(fl.c_str()));
+    }
+    SendMessageW(state->filter_combo, CB_SETCURSEL, 0, 0);
+
+    for (size_t i = 0; i < state->places.size(); ++i) {
+        const std::wstring w = win::utf8_to_wide(state->places[i].first);
+        SendMessageW(state->places_list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(w.c_str()));
+    }
+
+    if (!state->opts.default_name.empty()) {
+        SetWindowTextW(state->name_edit, win::utf8_to_wide(state->opts.default_name).c_str());
+    }
+
+    g_listview_orig_proc = reinterpret_cast<WNDPROC>(
+        SetWindowLongPtrW(state->list_view, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&listview_subclass)));
+}
+
+void new_folder_clicked(HWND hwnd, PickerState* state) {
+    const std::wstring base = state->current_dir;
+    for (int n = 1; n < 1000; ++n) {
+        const std::wstring candidate = base + (base.back() == L'\\' ? L"" : L"\\") +
+                                       (n == 1 ? L"New Folder" : L"New Folder (" + std::to_wstring(n) + L")");
+        if (CreateDirectoryW(candidate.c_str(), nullptr)) {
+            navigate_to(state, win::wide_to_utf8(state->current_dir));
+            return;
+        }
+        if (GetLastError() != ERROR_ALREADY_EXISTS) break;
+    }
+    MessageBeep(MB_ICONWARNING);
+}
+
+LRESULT CALLBACK picker_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* state = reinterpret_cast<PickerState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+
+    switch (msg) {
+        case WM_CREATE: {
+            auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+            state = static_cast<PickerState*>(cs->lpCreateParams);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
+            state->dpi_scale = GetDpiForWindow(hwnd);
+            if (state->dpi_scale <= 0) state->dpi_scale = 96;
+            create_children(hwnd, state);
+            return 0;
+        }
+        case WM_SIZE: layout_children(hwnd, state); return 0;
+        case WM_COMMAND: {
+            const int id = LOWORD(wp);
+            if (id == kIdOkBtn) { confirm_ok(hwnd, state); return 0; }
+            if (id == kIdCancelBtn) { cancel_and_close(hwnd, state); return 0; }
+            if (id == kIdBackBtn) { go_back(state); return 0; }
+            if (id == kIdFwdBtn) { go_forward(state); return 0; }
+            if (id == kIdUpBtn) { go_up(state); return 0; }
+            if (id == kIdNewFolder) { new_folder_clicked(hwnd, state); return 0; }
+            if (id == kIdFilterCombo && HIWORD(wp) == CBN_SELCHANGE) { apply_filter_and_reload(state); return 0; }
+            if (id == kIdPathCombo && HIWORD(wp) == CBN_EDITUPDATE) return 0;
+            if (id == kIdPlaces && HIWORD(wp) == LBN_SELCHANGE) {
+                const int sel = static_cast<int>(SendMessageW(state->places_list, LB_GETCURSEL, 0, 0));
+                if (sel >= 0 && sel < static_cast<int>(state->places.size())) {
+                    navigate_to(state, state->places[static_cast<size_t>(sel)].second);
+                }
+                return 0;
+            }
+            return 0;
+        }
+        case WM_NOTIFY: {
+            auto* nm = reinterpret_cast<NMHDR*>(lp);
+            if (nm->code == LVN_COLUMNCLICK) {
+                auto* nmlv = reinterpret_cast<NMLISTVIEW*>(lp);
+                if (state->sort_col == nmlv->iSubItem) state->sort_ascending = !state->sort_ascending;
+                else { state->sort_col = nmlv->iSubItem; state->sort_ascending = true; }
+                refresh_listview(state);
+                return 0;
+            }
+            if (nm->code == NM_DBLCLK && static_cast<int>(nm->idFrom) == kIdListView) { lvn_dblclk(hwnd, state); return 0; }
+            return 0;
+        }
+        case WM_CLOSE: {
+            // X button / host-driven close: treat as picker cancel and unblock the native dialog.
+            cancel_and_close(hwnd, state);
+            return 0;
+        }
+        case WM_DESTROY: {
+            if (state && state->image_list) {
+                ImageList_Destroy(state->image_list);
+                state->image_list = nullptr;
+            }
+            PostQuitMessage(0);
+            return 0;
+        }
+        default: break;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+} // namespace
+
+int run_file_picker_window(const FilePickerOptions& opts) {
+    const HRESULT com_hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool com_ok = SUCCEEDED(com_hr) || com_hr == RPC_E_CHANGED_MODE;
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    INITCOMMONCONTROLSEX icc{};
+    icc.dwSize = sizeof(icc);
+    icc.dwICC = ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES;
+    InitCommonControlsEx(&icc);
+
+    PickerState state{};
+    state.opts = opts;
+    populate_places(&state);
+
+    // Initial folder: requested dir (if valid) else Desktop else profile
+    std::string start = opts.initial_dir;
+    if (start.empty()) {
+        PWSTR desktop = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &desktop)) && desktop) {
+            start = win::wide_to_utf8(desktop);
+            CoTaskMemFree(desktop);
+        } else {
+            start = shell::ShellEnumerator::user_profile_directory();
+        }
+    }
+    state.current_dir_utf8 = start;
+    state.current_dir = win::utf8_to_wide(start);
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
+    wc.lpfnWndProc = &picker_wnd_proc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    wc.lpszClassName = kClassName;
+    RegisterClassExW(&wc);
+
+    int origin_x = 120, origin_y = 80, width = 980, height = 600;
+    if (opts.width > 0 && opts.height > 0) {
+        width = std::clamp(opts.width, 560, 1800);
+        height = std::clamp(opts.height, 360, 1200);
+        if (opts.origin_x >= 0 && opts.origin_y >= 0) {
+            origin_x = opts.origin_x + 24;
+            origin_y = opts.origin_y + 24;
+        }
+    }
+
+    const std::wstring wtitle = !opts.title.empty()
+        ? win::utf8_to_wide(opts.title) + L" — expstrap Picker"
+        : (opts.kind == expstrap::shell::FileDialogKind::Save ? L"Save As — expstrap Picker" : L"Open — expstrap Picker");
+
+    HWND hwnd = CreateWindowExW(WS_EX_APPWINDOW, kClassName, wtitle.c_str(),
+                                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                                origin_x, origin_y, width, height,
+                                nullptr, nullptr, GetModuleHandleW(nullptr), &state);
+    if (!hwnd) {
+        if (com_ok && com_hr != RPC_E_CHANGED_MODE) CoUninitialize();
+        return 3;
+    }
+
+    // Places list was populated by create_children(); now load the initial directory.
+    navigate_to(&state, start, true);
+
+    ShowWindow(hwnd, SW_SHOWNORMAL);
+    SetForegroundWindow(hwnd);
+    SetFocus(state.name_edit);
+    if (!opts.default_name.empty()) {
+        SendMessageW(state.name_edit, EM_SETSEL, 0, -1); // select all (wide-length agnostic)
+    }
+
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (!IsWindow(hwnd)) break;
+        // Enter in the path combo navigates (instead of the default button);
+        // Enter in the filter combo applies the filter (instead of the default button).
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN) {
+            const HWND focus = GetFocus();
+            if (focus == state.path_combo) {
+                wchar_t buf[32768]{};
+                GetWindowTextW(state.path_combo, buf, static_cast<int>(std::size(buf)));
+                navigate_to(&state, win::wide_to_utf8(expand_and_normalize(buf)));
+                continue;
+            }
+            if (focus == state.filter_combo) {
+                apply_filter_and_reload(&state);
+                SetFocus(state.list_view);
+                continue;
+            }
+        }
+        // Everything else: VK_RETURN -> default button (BS_DEFPUSHBUTTON == Open/Save), VK_ESCAPE -> IDCANCEL, Tab cycles controls.
+        if (IsDialogMessageW(hwnd, &msg)) continue;
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    if (state.image_list) {
+        ImageList_Destroy(state.image_list);
+        state.image_list = nullptr;
+    }
+    if (com_ok && com_hr != RPC_E_CHANGED_MODE) CoUninitialize();
+    // 0 = window just closed without a decision (should not happen); 42/43 = outcome delivered to parent.
+    return state.exit_code;
+}
+
+} // namespace expstrap::views
+
+#else // !defined(_WIN32)
+
+namespace expstrap::views {
+
+int run_file_picker_window(const FilePickerOptions&) {
+    return 2; // Windows-only experimental feature
+}
+
+} // namespace expstrap::views
+
+#endif // defined(_WIN32)

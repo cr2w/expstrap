@@ -423,6 +423,8 @@ const std::vector<SettingDescriptor>& SettingsCatalog::all_descriptors() {
         {"integration.always_on_top",   "Integration", "Always on Top Window",        "Pin expstrap above normal desktop windows", SettingControlKind::Toggle, {}},
         {"integration.global_hotkey",   "Integration", "Enable Summon Hotkey",        "Register secondary global summon hotkey", SettingControlKind::Toggle, {}},
         {"integration.hotkey_chord",    "Integration", "Global Summon Hotkey Chord",  "Chord used when Summon Hotkey is enabled", SettingControlKind::Choice, {"Win+Shift+E", "Ctrl+Alt+E", "Alt+`"}},
+        {"integration.file_dialogs",    "Integration", "Replace Open/Save File Dialogs (EXPERIMENTAL)", "EXPERIMENTAL, off by default, Windows 10 & 11: re-open system file pickers (browsers, Office, desktop apps) in expstrap via SetWinEventHook — no DLL injection, no API hooks inside foreign processes. Works while expstrap (or `expstrap --picker-hook`) is running. Unhooks instantly when disabled", SettingControlKind::Toggle, {}},
+        {"integration.file_dialog_scope", "Integration", "File Picker Interception Scope", "EXPERIMENTAL: which system file dialogs expstrap hijacks (requires the file dialog override above)", SettingControlKind::Choice, {"open-and-save", "open-only", "save-only"}},
 
         // 11. Advanced (5)
         {"advanced.out_of_proc_guard",  "Advanced", "Run Shell Extensions Out of Process (Safety Lock)", "Master isolation toggle — turning OFF shows native crash risk warning", SettingControlKind::Toggle, {}},
@@ -567,6 +569,8 @@ std::string SettingsCatalog::format_value(const AppSettings& s, std::string_view
     if (id == "integration.always_on_top")   return yn(s.always_on_top);
     if (id == "integration.global_hotkey")   return yn(s.enable_global_hotkey);
     if (id == "integration.hotkey_chord")    return s.global_hotkey;
+    if (id == "integration.file_dialogs")    return yn(s.replace_file_dialogs);
+    if (id == "integration.file_dialog_scope") return s.file_dialog_scope;
 
     if (id == "advanced.logging")            return yn(s.logging_enabled);
     if (id == "advanced.log_level")          return s.log_level;
@@ -694,6 +698,8 @@ bool SettingsCatalog::set_value(AppSettings& s, std::string_view id, std::string
     if (id == "integration.always_on_top")   { s.always_on_top = parse_bool_val(val); return true; }
     if (id == "integration.global_hotkey")   { s.enable_global_hotkey = parse_bool_val(val); return true; }
     if (id == "integration.hotkey_chord")    { s.global_hotkey = val; return true; }
+    if (id == "integration.file_dialogs")    { s.replace_file_dialogs = parse_bool_val(val); return true; }
+    if (id == "integration.file_dialog_scope") { s.file_dialog_scope = (val == "open-only" || val == "save-only") ? val : "open-and-save"; return true; }
 
     if (id == "advanced.logging")            { s.logging_enabled = parse_bool_val(val); return true; }
     if (id == "advanced.log_level")          { s.log_level = val; return true; }

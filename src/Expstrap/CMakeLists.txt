@@ -5,10 +5,12 @@ add_library(ExpstrapRuntime STATIC
     Shell/ShellFileOperations.cpp
     Shell/ShellContextMenu.cpp
     Shell/ThumbnailCache.cpp
+    Shell/FilePickerInterceptor.cpp
     Services/PortableEnvironment.cpp
     Services/PluginHost.cpp
     ViewModels/ExplorerState.cpp
     Views/MainWindow.cpp
+    Views/FilePickerWindow.cpp
 )
 add_library(Expstrap::Runtime ALIAS ExpstrapRuntime)
 

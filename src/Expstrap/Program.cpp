@@ -1,20 +1,26 @@
 /// @file Program.cpp
-/// @brief Entry point for `expstrap.exe` (`0.0.2`).
+/// @brief Entry point for `expstrap.exe` (`0.0.3-alpha`).
 ///        Installs atomic single-instance crash coordinator (`crash-YYYYMMDD-HHMMSS.log`, zero mojibake,
 ///        Open Folder & Restart actions), handles `--ifeo-shim` (`DEBUG_ONLY_THIS_PROCESS` bypass!),
 ///        `--apply-ifeo` / `--remove-ifeo` elevated helpers, initializes COM STA + portable data dir,
 ///        supports `--headless-smoke-test` for CI verification, measures cold startup time, and opens to Home.
+///        EXPERIMENTAL (§5): `--picker-mode` runs the expstrap-native Open/Save picker for intercepted
+///        system dialogs; `--picker-hook` runs a hook-only background process for intercepting dialogs
+///        while expstrap itself is not open.
 
 #include "Services/PortableEnvironment.hpp"
 #include "Shell/WinUtils.hpp"
+#include "Shell/FilePickerInterceptor.hpp"
 #include "ViewModels/ExplorerState.hpp"
 #include "Views/MainWindow.hpp"
+#include "Views/FilePickerWindow.hpp"
 #include "Expstrap/Core/Crash/CrashGuard.hpp"
 #include "Expstrap/Core/Integration/ExplorerReplacement.hpp"
 #include "Expstrap/Core/PathUtils.hpp"
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <iostream>
 #include <string>
@@ -131,8 +137,68 @@ void launch_real_explorer_bypassing_ifeo(const std::vector<std::string>& forward
 }
 #endif
 
+#if defined(_WIN32)
+/// Ctrl+C / break / close handler for `--picker-hook`: restores hidden intercepted dialogs, then exits.
+BOOL WINAPI picker_hook_ctrl_handler(DWORD type) {
+    if (type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT || type == CTRL_CLOSE_EVENT) {
+        expstrap::shell::FilePickerInterceptor::instance().stop();
+        ExitProcess(0);
+    }
+    return FALSE;
+}
+#endif
+
 int app_main(const std::vector<std::string>& args, int cmd_show) {
     const auto boot_start = std::chrono::steady_clock::now();
+
+    // §5 EXPERIMENTAL: --picker-mode renders the expstrap-native Open/Save picker for a dialog
+    // intercepted by FilePickerInterceptor. Standalone: no portable-env init, no D2D, just a small
+    // Win32 ListView window that writes the result back into the intercepted dialog and presses its default button.
+    for (size_t i = 1; i < args.size(); ++i) {
+        if (args[i] != "--picker-mode") continue;
+        expstrap::views::FilePickerOptions picker;
+        for (size_t j = 1; j < args.size(); ++j) {
+            const auto& a = args[j];
+            if (a == "--mode=save") picker.kind = expstrap::shell::FileDialogKind::Save;
+            else if (a == "--mode=open") picker.kind = expstrap::shell::FileDialogKind::Open;
+            else if (a.rfind("--parent-hwnd=", 0) == 0) picker.parent_hwnd = std::strtoull(a.c_str() + 14, nullptr, 10);
+            else if (a.rfind("--origin=", 0) == 0) {
+                int x = -1, y = -1, w = 0, h = 0;
+                if (std::sscanf(a.c_str() + 9, "%d,%d,%d,%d", &x, &y, &w, &h) == 4) {
+                    picker.origin_x = x; picker.origin_y = y; picker.width = w; picker.height = h;
+                }
+            } else if (a.rfind("--initial-dir=", 0) == 0) picker.initial_dir = a.substr(14);
+            else if (a.rfind("--filter=", 0) == 0) picker.filter_text = a.substr(9);
+            else if (a.rfind("--default-name=", 0) == 0) picker.default_name = a.substr(15);
+            else if (a.rfind("--title=", 0) == 0) picker.title = a.substr(8);
+        }
+        return expstrap::views::run_file_picker_window(picker);
+    }
+
+    // §5 EXPERIMENTAL: --picker-hook runs a hook-only background process that intercepts system file
+    // dialogs until killed (Ctrl+C / task kill). Useful when expstrap's main window is not open.
+    for (size_t i = 1; i < args.size(); ++i) {
+        if (args[i] == "--picker-hook") {
+#if defined(_WIN32)
+            auto& hook = expstrap::shell::FilePickerInterceptor::instance();
+            // Ctrl+C / window close must restore any still-hidden intercepted dialogs before exit.
+            SetConsoleCtrlHandler(&picker_hook_ctrl_handler, TRUE);
+            hook.sync_with_settings(true, "open-and-save");
+            if (!hook.is_running()) {
+                std::fprintf(stderr, "expstrap --picker-hook: failed to install the WinEventHook (another owner already running?)\n");
+                return 2;
+            }
+            std::fprintf(stdout, "expstrap --picker-hook: intercepting Open/Save dialogs. Ctrl+C to stop.\n");
+            MSG msg{};
+            while (GetMessageW(&msg, nullptr, 0, 0) > 0) {}
+            hook.stop();
+            return static_cast<int>(msg.wParam);
+#else
+            std::fprintf(stderr, "expstrap --picker-hook is only supported on Windows\n");
+            return 2;
+#endif
+        }
+    }
 
     std::string ifeo_parsed_folder;
     for (size_t i = 1; i < args.size(); ++i) {
@@ -141,7 +207,7 @@ int app_main(const std::vector<std::string>& args, int cmd_show) {
             return run_headless_smoke_test();
         }
         if (a == "--version" || a == "-v") {
-            std::printf("expstrap 0.0.2\n");
+            std::printf("expstrap 0.0.3-alpha\n");
             return 0;
         }
         if (a == "--apply-ifeo" || a == "--remove-ifeo") {

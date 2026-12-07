@@ -1,6 +1,6 @@
 # expstrap
 
-fast, lightweight, portable windows explorer replacement (`0.0.2-alpha`).
+fast, lightweight, portable windows explorer replacement (`0.0.3-alpha`).
 
 ![expstrap cold start](docs/screenshots/cold-start.gif)
 
@@ -23,7 +23,7 @@ fast, lightweight, portable windows explorer replacement (`0.0.2-alpha`).
 
 ## run portable
 
-1. download `expstrap-0.0.2-alpha-win-x64.zip` or `expstrap-0.0.2-alpha-win-arm64.zip` from [releases](https://github.com/cr2w/expstrap/releases).
+1. download `expstrap-0.0.3-alpha-win-x64.zip` or `expstrap-0.0.3-alpha-win-arm64.zip` from [releases](https://github.com/cr2w/expstrap/releases).
 2. extract anywhere (usb stick, user folder, secondary drive — no installer, no admin).
 3. double-click `expstrap.exe`.
 
@@ -45,6 +45,8 @@ architecture decisions and benchmarks:
 - [`docs/decisions/0002-out-of-proc-thumbnails.md`](docs/decisions/0002-out-of-proc-thumbnails.md) — `expstrap-thumbsvc.exe` named-pipe isolation
 - [`docs/decisions/0003-custom-chrome.md`](docs/decisions/0003-custom-chrome.md) — borderless win32 chrome & snap layouts
 - [`docs/decisions/0004-explorer-replacement.md`](docs/decisions/0004-explorer-replacement.md) — opt-in `hkcu` explorer replacement & rollback
+- [`docs/decisions/0005-file-dialog-interception.md`](docs/decisions/0005-file-dialog-interception.md) — EXPERIMENTAL Open/Save dialog interception (no injection)
+- [`docs/file-picker.md`](docs/file-picker.md) — file-dialog interception setup, safety model & verification matrix
 - [`docs/crash-recovery.md`](docs/crash-recovery.md) and [`docs/perf.md`](docs/perf.md)
 
 ---
@@ -61,6 +63,7 @@ architecture decisions and benchmarks:
 
 - [x] `0.0.1-alpha` — core shell, tabs, dual-pane, `ifileoperation`, two-layer context menu, search, plugins, portable release
 - [x] `0.0.2-alpha` — `expstrap-thumbsvc.exe` crash isolation, `.lrc`/`.mp4` hardened previews, cascading submenus, custom borderless chrome, full `ctrl+,` settings, 14 hand-crafted themes, regex multi-rename, `.zip`/`.7z`/`.tar` + `sftp://`/`mtp://` virtual folders, `x64` + `arm64` portable releases
+- [x] `0.0.3-alpha` — EXPERIMENTAL Open/Save file-dialog interception (`settings -> integration`, no DLL injection, Windows 10+11, restores instantly on disable), standalone `--picker-hook` mode, crash-fail-safe hidden-dialog watchdog
 - [ ] `0.1.0-beta` — indexed content search, cloud provider status badges, multi-tab workspace profiles
 
 ---

@@ -5,6 +5,19 @@ All notable changes to `expstrap` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.3-alpha] - 2026-12-07
+
+### Added
+- **EXPERIMENTAL: Open/Save File Dialog Interception (`Settings -> Integration -> Replace Open/Save File Dialogs`):** Re-opens system file pickers (browsers, Office, desktop apps, `GetOpenFileNameW` / modern `DirectUIHWND` dialogs) in expstrap via `SetWinEventHook(EVENT_OBJECT_CREATE..SHOW)` + `SW_HIDE` on the native dialog — **no DLL injection, no API hooks, no vtable detouring**. A hidden dialog's filename edit is populated with the chosen path and its default Open/Save button is pressed via `WM_SETTEXT` + `WM_COMMAND IDOK`; cancel sends `WM_CLOSE`. Works on Windows 10 and 11; unhooks and restores every hidden dialog instantly when toggled off or when **Restore Windows Defaults** runs. Scope selector: `open-and-save` (default), `open-only`, `save-only`. Best-effort filter detection and Open/Save classification (EN/UK/RU captions). Elevated (admin) hosts cannot receive a result while expstrap runs unelevated (UIPI) — documented limitation. Full design & fail-safes: [`docs/file-picker.md`](docs/file-picker.md), [ADR 0005](docs/decisions/0005-file-dialog-interception.md).
+- **File picker window (`expstrap.exe --picker-mode`):** Compact DPI-aware Win32 ListView picker with quick-places sidebar (Home/Desktop/Downloads/Documents/Pictures/Music/Videos/drives), path bar with env-var expansion, Back/Forward/Up history (`Alt+←/→/↑`, `Backspace`), sortable Details view (Name/Size/Type/Modified), kind-detected filter seeded from the intercepted dialog's own filter, multi-select in Open mode (quoted paths delivered exactly as typed), New Folder, and save-overwrite confirmation. `Enter` = Open/Save, `Esc` = Cancel.
+- **Hook-only background mode (`expstrap.exe --picker-hook`):** Runs the interceptor standalone so pickers are replaced even while the main expstrap window is closed. A `Local\expstrap-file-dialog-hook-v1` named mutex guarantees a single machine-wide hook owner.
+- **Crash fail-safe for interrupted pickers:** An interceptor watchdog thread polls hidden dialogs whose picker process died abnormally (crash / task kill) and restores them (`SW_SHOW`, ~200 ms granularity). Picker exit codes `42` (result delivered) / `43` (cancel delivered) suppress restoration.
+- **`expstrap.exe --picker-mode` CLI flags:** `--mode=open|save`, `--parent-hwnd=<hwnd>`, `--origin=x,y,w,h`, `--initial-dir=`, `--filter=`, `--default-name=`, `--title=` — used by the interceptor, also handy for testing.
+
+### Fixed
+- Message routing in the picker now uses `IsDialogMessageW` (Enter → default Open/Save button, Esc → Cancel, Tab cycles controls) with a pre-pass for path-bar navigation and filter apply; the ListView owns Backspace/Alt-arrows via a `SetWindowSubclass` procedure. Previously Enter/Esc were swallowed by focused child controls.
+- Sort in the picker no longer mutates the `entries` vector (an index vector preserves stable `lParam` keys across re-sorts, icons stay consistent with rows).
+
 ## [0.0.2] - 2026-12-07
 
 ### Fixed

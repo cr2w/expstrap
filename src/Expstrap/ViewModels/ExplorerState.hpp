@@ -241,6 +241,10 @@ public:
     void save_current_as_named_session(std::string_view session_name);
     bool load_named_session(std::string_view session_name);
 
+    // EXPERIMENTAL (§5): apply integration.file_dialogs / integration.file_dialog_scope —
+    // start or stop the SetWinEventHook picker interceptor (no-op off Windows).
+    void sync_file_picker_interceptor();
+
     // Dual-pane support (F3 + synchronized navigation §4.3)
     bool is_dual_pane() const noexcept { return dual_pane_; }
     bool is_sync_navigation() const noexcept { return sync_dual_nav_; }

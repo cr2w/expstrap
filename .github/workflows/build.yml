@@ -74,7 +74,7 @@ jobs:
         shell: pwsh
         run: |
           $tagInput = "${{ inputs.release_tag }}"
-          $ver = if ($tagInput -ne "") { $tagInput.TrimStart('v') } elseif ($env:GITHUB_REF_NAME -like "v*") { $env:GITHUB_REF_NAME.TrimStart('v') } else { "0.0.2" }
+          $ver = if ($tagInput -ne "") { $tagInput.TrimStart('v') } elseif ($env:GITHUB_REF_NAME -like "v*") { $env:GITHUB_REF_NAME.TrimStart('v') } else { "0.0.3" }
           $srcFlag = if ("${{ matrix.arch }}" -eq "x64") { "--include-src" } else { "" }
           if ($srcFlag) {
             python scripts/package_portable.py --build-dir build-${{ matrix.arch }} --version $ver --arch ${{ matrix.arch }} --out-dir dist --include-src

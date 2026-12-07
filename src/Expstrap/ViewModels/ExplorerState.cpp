@@ -1,5 +1,6 @@
 #include "ExplorerState.hpp"
 #include "../Shell/WinUtils.hpp"
+#include "../Shell/FilePickerInterceptor.hpp"
 #include "Expstrap/Core/UnicodeText.hpp"
 
 #include <algorithm>
@@ -1578,6 +1579,13 @@ void MainViewModel::open_settings(size_t initial_section_idx) {
     overlay_ = ActiveOverlay::SettingsWindow;
 }
 
+void MainViewModel::sync_file_picker_interceptor() {
+    // EXPERIMENTAL §5: no-op off Windows (stubs inside the interceptor).
+    shell::FilePickerInterceptor::instance().sync_with_settings(
+        env_.settings().replace_file_dialogs,
+        env_.settings().file_dialog_scope);
+}
+
 void MainViewModel::apply_setting_mutation(std::string_view setting_id) {
     // §1.5: toggle/cycle the setting via the catalog, persist, and apply side effects.
     core::SettingsCatalog::cycle_or_toggle(env_.settings(), setting_id);
@@ -1592,6 +1600,10 @@ void MainViewModel::apply_setting_mutation(std::string_view setting_id) {
     }
     if (setting_id == "contextmenu.native_shell") {
         menu_extractor_.prewarm_common_verbs_async();
+    }
+    if (setting_id == "integration.file_dialogs" || setting_id == "integration.file_dialog_scope") {
+        // EXPERIMENTAL §5: start/stop the SetWinEventHook picker interceptor immediately.
+        sync_file_picker_interceptor();
     }
     if (repaint_cb_) repaint_cb_();
 }
@@ -1740,7 +1752,10 @@ void MainViewModel::restore_windows_explorer_defaults() {
     env_.settings().intercept_win_e_hotkey        = false;
     env_.settings().background_tray_mode          = false;
     env_.settings().system_ifeo_redirect          = false;
+    env_.settings().replace_file_dialogs          = false;  // §5 EXPERIMENTAL picker override disabled too
+    env_.settings().file_dialog_scope             = "open-and-save";
     env_.save_settings();
+    sync_file_picker_interceptor();                          // stop the hook immediately
     refresh_integration_status();
     settings_ui_.banner_note = "Restored 100% clean Windows File Explorer defaults (Win+E, Folders, and explorer.exe).";
     status_message_ = "Restored Windows File Explorer defaults";

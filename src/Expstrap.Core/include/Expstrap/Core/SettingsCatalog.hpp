@@ -1,6 +1,7 @@
 #pragma once
 /// @file SettingsCatalog.hpp
-/// @brief Schema-versioned Settings catalog (≥ 72 searchable, per-setting-resettable options across all 12 sections §2.2),
+/// @brief Schema-versioned Settings catalog (≥ 72 searchable, per-setting-resettable options across all 12 sections §2.2;
+///        currently 90 descriptors across the 12 sections),
 ///        customizable Toolbar schema (§3.4), customizable Keybindings with conflict detection (§2.7),
 ///        and Per-Folder View Templates with automatic Images / Code / Music heuristic detection (§3.5).
 

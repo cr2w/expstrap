@@ -1,9 +1,14 @@
 /// @file FileDrop.hpp
 /// @brief Drag & drop plumbing for the expstrap window (§24/§25):
-///        - `DropTarget`  : in-bound files dropped onto the window -> copied into the folder on screen.
-///        - drag-out      : out-bound `DoDragDrop` with `CFSTR_SHELLIDLIST` created via `SHCreateDataObject`
-///                          (works with Explorer, 7-Zip, browsers & editors; list view drag-out).
-///        Everything is defensive: failures produce clean fallbacks, never crashes.
+///        - `DropTarget`           : in-bound shell drops (Explorer, 7-Zip, browsers) -> the app
+///                                   feeds the raw IDataObject to `IFileOperation::CopyItems`
+///                                   (the same engine Explorer uses; it understands CIDA PIDL
+///                                   arrays and virtual 7-Zip items that never materialize as
+///                                   real files), with the CF_HDROP path list as fallback.
+///        - `extract_dropped_paths`: CF_HDROP + CIDA parsing used as a fallback / for status text.
+///        Drag-OUT reuses `Win32ShellFileOperation::begin_shell_drag_drop` (SHCreateShellItemArray
+///        + SHDoDragDrop) — no hand-rolled OLE here.
+///        Everything is defensive: failures produce clean no-ops, never crashes.
 
 #pragma once
 
@@ -11,7 +16,6 @@
 
 namespace expstrap::shell {
 class DropTarget;
-class FileDragSource;
 } // namespace expstrap::shell
 
 #else
@@ -23,6 +27,8 @@ class FileDragSource;
 #include <ole2.h>
 
 #include <algorithm>
+#include <cstring>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -31,8 +37,9 @@ class FileDragSource;
 namespace expstrap::shell {
 
 /// Extract absolute file system paths from a dropped IDataObject.
-/// Handles CF_HDROP (normal files) and CFSTR_SHELLIDLIST (7-Zip virtual temp files, shell drags,
-/// network items) by resolving each PIDL through SHGetPathFromIDListW.
+/// Handles CF_HDROP (normal files) and CFSTR_SHELLIDLIST (shell/7-Zip PIDL arrays) by resolving
+/// each PIDL through SHGetPathFromIDListW. Virtual items (inside .7z/.zip that are never extracted)
+/// resolve to nothing — callers should prefer IFileOperation for the actual copy.
 inline std::vector<std::string> extract_dropped_paths(IDataObject* data) {
     std::vector<std::string> out;
     if (!data) return out;
@@ -70,13 +77,12 @@ inline std::vector<std::string> extract_dropped_paths(IDataObject* data) {
         CIDA* cida = static_cast<CIDA*>(GlobalLock(med2.hGlobal));
         if (cida) {
             const UINT count = cida->cidl;
-            auto base = reinterpret_cast<const BYTE*>(cida);
+            const auto* base = reinterpret_cast<const BYTE*>(cida);
             for (UINT i = 0; i < count; ++i) {
-                // Item i is relative to the folder PIDL stored at aoffset[0] (absolute for direct drags).
                 const UINT32 off_rel  = cida->aoffset[i + 1];
                 const UINT32 off_base = cida->aoffset[0];
-                PCITEMID_CHILD rel  = reinterpret_cast<PCITEMID_CHILD>(base + off_rel);
-                PCUIDLIST_ABSOLUTE parent = reinterpret_cast<PCUIDLIST_ABSOLUTE>(base + off_base);
+                const PCITEMID_CHILD rel    = reinterpret_cast<PCITEMID_CHILD>(base + off_rel);
+                const PCUIDLIST_ABSOLUTE parent = reinterpret_cast<PCUIDLIST_ABSOLUTE>(base + off_base);
                 PIDLIST_ABSOLUTE combined = ILCombine(parent, rel);
                 if (combined) {
                     wchar_t buf[MAX_PATH * 4]{};
@@ -93,10 +99,13 @@ inline std::vector<std::string> extract_dropped_paths(IDataObject* data) {
     return out;
 }
 
-/// OLE drop target: accepts anything that resolves to real file paths.
+/// OLE drop target handing the raw IDataObject to the app. The app should prefer the shell copy
+/// engine (IFileOperation::CopyItems on SHCreateShellItemArrayFromDataObject) — it understands
+/// CIDA PIDL arrays and virtual items (7-Zip) — with `extract_dropped_paths` as fallback for
+/// non-IFileOperation destinations.
 class DropTarget final : public IDropTarget {
 public:
-    explicit DropTarget(std::function<void(const std::vector<std::string>&)> on_drop)
+    explicit DropTarget(std::function<void(IDataObject*, const std::vector<std::string>&)> on_drop)
         : on_drop_(std::move(on_drop)), ref_(1) {}
 
     // IUnknown
@@ -119,14 +128,15 @@ public:
 
     // IDropTarget
     HRESULT STDMETHODCALLTYPE DragEnter(IDataObject* data, DWORD key_state, POINTL ptl, DWORD* effect) override {
-        last_paths_ = extract_dropped_paths(data);
-        if (effect) *effect = last_paths_.empty() ? DROPEFFECT_NONE : DROPEFFECT_COPY;
         (void)key_state; (void)ptl;
+        last_paths_ = extract_dropped_paths(data);
+        const bool looks_filey = HasFiles(data);
+        if (effect) *effect = looks_filey ? DROPEFFECT_COPY : DROPEFFECT_NONE;
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE DragOver(DWORD key_state, POINTL ptl, DWORD* effect) override {
-        if (effect) *effect = last_paths_.empty() ? DROPEFFECT_NONE : DROPEFFECT_COPY;
         (void)key_state; (void)ptl;
+        if (effect) *effect = DROPEFFECT_COPY;
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE DragLeave() override {
@@ -134,86 +144,35 @@ public:
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE Drop(IDataObject* data, DWORD key_state, POINTL ptl, DWORD* effect) override {
+        (void)key_state; (void)ptl;
         std::vector<std::string> paths = extract_dropped_paths(data);
         if (paths.empty()) paths = std::move(last_paths_);
-        if (effect) *effect = paths.empty() ? DROPEFFECT_NONE : DROPEFFECT_COPY;
-        if (!paths.empty() && on_drop_) on_drop_(paths);
+        if (effect) *effect = DROPEFFECT_COPY;
+        if (on_drop_) on_drop_(data, paths);
         last_paths_.clear();
-        (void)key_state; (void)ptl;
         return S_OK;
     }
 
 private:
-    std::function<void(const std::vector<std::string>&)> on_drop_;
+    static bool HasFiles(IDataObject* data) {
+        if (!data) return false;
+        for (CLIPFORMAT fmt : {static_cast<CLIPFORMAT>(CF_HDROP),
+                               static_cast<CLIPFORMAT>(RegisterClipboardFormatW(L"Shell IDList Array")),
+                               static_cast<CLIPFORMAT>(RegisterClipboardFormatW(L"Shell Object Offsets"))}) {
+            FORMATETC fe{};
+            fe.cfFormat = fmt;
+            fe.dwAspect = DVASPECT_CONTENT;
+            fe.lindex   = -1;
+            fe.tymed    = TYMED_HGLOBAL;
+            if (data->QueryGetData(&fe) == S_OK) return true;
+        }
+        return false;
+    }
+
+    std::function<void(IDataObject*, const std::vector<std::string>&)> on_drop_;
     std::vector<std::string> last_paths_;
     ULONG ref_;
 };
-
-/// Minimal IDropSource for drag-out: Esc cancels, drop on button release.
-class FileDropSource final : public IDropSource {
-public:
-    FileDropSource() : ref_(1) {}
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
-        if (!ppv) return E_POINTER;
-        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_IDropSource)) {
-            *ppv = static_cast<IDropSource*>(this);
-            AddRef();
-            return S_OK;
-        }
-        *ppv = nullptr;
-        return E_NOINTERFACE;
-    }
-    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&ref_); }
-    ULONG STDMETHODCALLTYPE Release() override {
-        const ULONG now = InterlockedDecrement(&ref_);
-        if (now == 0) delete this;
-        return now;
-    }
-    HRESULT STDMETHODCALLTYPE QueryContinueDrag(BOOL escape_pressed, DWORD key_state) override {
-        if (escape_pressed) return DRAGDROP_S_CANCEL;
-        if ((key_state & MK_LBUTTON) == 0 && (key_state & MK_RBUTTON) == 0) return DRAGDROP_S_DROP;
-        if (!(key_state & (MK_LBUTTON | MK_RBUTTON))) return DRAGDROP_S_CANCEL;
-        return S_OK;
-    }
-    HRESULT STDMETHODCALLTYPE GiveFeedback(DWORD effect) override {
-        (void)effect;
-        return DRAGDROP_S_USEDEFAULTCURSORS;
-    }
-private:
-    ULONG ref_;
-};
-
-/// Start an OLE drag of the given absolute file-system paths (drag-out from the file view).
-/// Uses SHCreateDataObject so the payload is a CFSTR_SHELLIDLIST PIDL array understood natively
-/// by Explorer, 7-Zip, and browsers. Returns the final effect (COPY/MOVE/NONE).
-inline DWORD start_file_drag_out(const std::vector<std::string>& utf8_paths, void* owner_hwnd) {
-    std::vector<PIDLIST_ABSOLUTE> pidls;
-    pidls.reserve(utf8_paths.size());
-    for (const auto& p : utf8_paths) {
-        PIDLIST_ABSOLUTE pidl = nullptr;
-        const std::wstring wp = win::utf8_to_wide(p);
-        if (SUCCEEDED(SHParseDisplayName(wp.c_str(), nullptr, &pidl, 0, nullptr)) && pidl) {
-            pidls.push_back(pidl);
-        }
-    }
-    if (pidls.empty()) return DROPEFFECT_NONE;
-
-    IDataObject* data = nullptr;
-    HRESULT hr = SHCreateDataObject(nullptr, static_cast<UINT>(pidls.size()),
-                                    reinterpret_cast<PCUITEMID_CHILD_ARRAY>(pidls.data()),
-                                    nullptr, IID_PPV_ARGS(&data));
-    DWORD effect = DROPEFFECT_NONE;
-    if (SUCCEEDED(hr) && data) {
-        FileDropSource* src = new FileDropSource(); // ref-counted, released by OLE
-        hr = DoDragDrop(data, src, DROPEFFECT_COPY | DROPEFFECT_MOVE, &effect);
-        src->Release();
-        data->Release();
-        (void)owner_hwnd;
-        (void)hr;
-    }
-    for (auto pidl : pidls) ILFree(pidl);
-    return effect;
-}
 
 } // namespace expstrap::shell
 

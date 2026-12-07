@@ -108,6 +108,25 @@ void draw_utf8_text(
         D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 
+const shell::UnifiedMenuItem* resolve_submenu_parent(
+    const std::vector<shell::UnifiedMenuItem>& root_items,
+    const std::vector<size_t>& path,
+    size_t depth) {
+    const std::vector<shell::UnifiedMenuItem>* cur = &root_items;
+    const shell::UnifiedMenuItem* found = nullptr;
+    for (size_t d = 0; d <= depth && d < path.size(); ++d) {
+        const size_t idx = path[d];
+        if (idx >= cur->size()) return nullptr;
+        found = &(*cur)[idx];
+        cur = &found->children;
+    }
+    return found;
+}
+
+} // namespace
+#endif
+
+#if defined(_WIN32)
 float MainWindow::measure_text_width(IDWriteTextFormat* fmt, std::string_view utf8) {
     if (!dwrite_factory_ || !fmt || utf8.empty()) return 0.0f;
     const std::wstring wide = win::utf8_to_wide(utf8);
@@ -181,22 +200,7 @@ void MainWindow::update_window_title() {
 #endif
 }
 
-const shell::UnifiedMenuItem* resolve_submenu_parent(
-    const std::vector<shell::UnifiedMenuItem>& root_items,
-    const std::vector<size_t>& path,
-    size_t depth) {
-    const std::vector<shell::UnifiedMenuItem>* cur = &root_items;
-    const shell::UnifiedMenuItem* found = nullptr;
-    for (size_t d = 0; d <= depth && d < path.size(); ++d) {
-        const size_t idx = path[d];
-        if (idx >= cur->size()) return nullptr;
-        found = &(*cur)[idx];
-        cur = &found->children;
-    }
-    return found;
-}
 
-} // namespace
 #endif
 
 MainWindow::MainWindow(vm::MainViewModel& view_model) : vm_(view_model) {}
@@ -735,7 +739,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
                         if (file_drag_index_ < pane_now.items.size()) drag_paths.push_back(pane_now.items[file_drag_index_].full_path);
                     }
                     if (!drag_paths.empty()) {
-                        shell::start_file_drag_out(drag_paths, hwnd_);
+                        shell::Win32ShellFileOperation::begin_shell_drag_drop(drag_paths);
                     }
                     InvalidateRect(hwnd_, nullptr, FALSE);
                     return 0;
@@ -900,10 +904,16 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
         case WM_CREATE: {
             // §25: OLE IDropTarget — accepts HDROP **and** CIDA (7-Zip/shell PIDL arrays)
             OleInitialize(nullptr); // IDropTarget registration requires OLE on this thread
-            drop_target_ = new shell::DropTarget([this](const std::vector<std::string>& paths) {
+            drop_target_ = new shell::DropTarget([this](IDataObject* data, const std::vector<std::string>& paths) {
                 if (vm_.focused_pane().is_home()) return;
-                shell::Win32ShellFileOperation ops(hwnd_);
-                ops.copy_items(paths, vm_.focused_pane().current_path, core::ConflictResolution::RenameWithSuffix);
+                const std::string dest = vm_.focused_pane().current_path;
+                // §25: shell copy engine understands CF_HDROP + CIDA PIDL arrays (7-Zip & Explorer).
+                bool ok = shell::Win32ShellFileOperation::copy_dropped_data_object(hwnd_, data, dest);
+                if (!ok && !paths.empty()) {
+                    shell::Win32ShellFileOperation ops(hwnd_);
+                    ok = ops.copy_items(paths, dest, core::ConflictResolution::RenameWithSuffix).success;
+                }
+                (void)ok;
                 vm_.refresh_current();
                 InvalidateRect(hwnd_, nullptr, FALSE);
             });

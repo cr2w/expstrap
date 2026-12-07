@@ -58,6 +58,12 @@ public:
     /// @summary Start native OLE drag-and-drop (`SHCreateShellItemArray` -> `IDataObject` + `CF_HDROP` -> `SHDoDragDrop`) for external & internal targets.
     static bool begin_shell_drag_drop(const std::vector<std::string>& paths);
 
+    /// @summary Copy a dropped OLE data object into `destination_dir` using the shell copy engine
+    ///          (`SHCreateShellItemArrayFromDataObject` + `IFileOperation::CopyItems`) — understands
+    ///          CF_HDROP and CIDA PIDL arrays, including virtual 7-Zip items. Returns false when
+    ///          the data object can't be mapped (caller falls back to manual path copy).
+    static bool copy_dropped_data_object(void* owner_hwnd, void* data_object, std::string_view destination_dir);
+
     /// @summary Format a human-readable Windows/HRESULT error explanation for expstrap's error dialog (§3.2).
     static std::string describe_hresult_human(long hr);
 

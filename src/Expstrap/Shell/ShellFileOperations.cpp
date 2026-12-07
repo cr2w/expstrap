@@ -580,6 +580,44 @@ bool Win32ShellFileOperation::clipboard_set_text(void* owner_hwnd, std::string_v
 #endif
 }
 
+bool Win32ShellFileOperation::copy_dropped_data_object(void* owner_hwnd, void* data_object, std::string_view destination_dir) {
+#if defined(_WIN32)
+    auto* data = static_cast<IDataObject*>(data_object);
+    if (!data) return false;
+
+    IShellItemArray* items = nullptr;
+    if (FAILED(SHCreateShellItemArrayFromDataObject(data, IID_PPV_ARGS(&items))) || !items) {
+        return false;
+    }
+    IShellItem* dst_item = create_shell_item(destination_dir);
+    if (!dst_item) {
+        items->Release();
+        return false;
+    }
+
+    IFileOperation* pfo = nullptr;
+    bool ok = false;
+    if (SUCCEEDED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&pfo))) && pfo) {
+        if (owner_hwnd) pfo->SetOwnerWindow(static_cast<HWND>(owner_hwnd));
+        // Show the shell progress dialog: the drop handler runs synchronously on the UI thread, and big
+        // 7-Zip extractions need visible feedback (Explorer does the same).
+        pfo->SetOperationFlags(build_fof_flags(core::ConflictResolution::RenameWithSuffix, true, /*use_windows_dialogs=*/true));
+        const HRESULT hr_copy = pfo->CopyItems(items, dst_item);
+        if (SUCCEEDED(hr_copy)) {
+            ok = SUCCEEDED(pfo->PerformOperations());
+        }
+        pfo->Release();
+    }
+
+    dst_item->Release();
+    items->Release();
+    return ok;
+#else
+    (void)owner_hwnd; (void)data_object; (void)destination_dir;
+    return false;
+#endif
+}
+
 bool Win32ShellFileOperation::begin_shell_drag_drop(const std::vector<std::string>& paths) {
 #if defined(_WIN32)
     if (paths.empty()) return false;

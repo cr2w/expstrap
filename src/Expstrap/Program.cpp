@@ -20,6 +20,9 @@
   #include <windows.h>
   #include <objbase.h>
   #include <shellapi.h>
+  #if defined(_MSC_VER)
+    #pragma comment(linker, "/SUBSYSTEM:WINDOWS /ENTRY:wWinMainCRTStartup")
+  #endif
 #endif
 
 namespace {

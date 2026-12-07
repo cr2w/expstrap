@@ -7,7 +7,7 @@ BEGIN
     BLOCK "040904E4"
     BEGIN
       VALUE "CompanyName", "cr2w"
-      VALUE "FileDescription", "expstrap — Fast Portable Windows File Explorer"
+      VALUE "FileDescription", "expstrap - Fast Portable Windows File Explorer"
       VALUE "FileVersion", "0.0.1-alpha"
       VALUE "InternalName", "expstrap"
       VALUE "LegalCopyright", "MIT License (c) 2026 cr2w"

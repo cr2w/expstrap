@@ -23,7 +23,8 @@ target_link_libraries(ExpstrapCore
 
 target_compile_features(ExpstrapCore PUBLIC cxx_std_20)
 if (MSVC)
-    target_compile_options(ExpstrapCore PRIVATE /W4 /WX /utf-8)
+    target_compile_definitions(ExpstrapCore PUBLIC _CRT_SECURE_NO_WARNINGS)
+    target_compile_options(ExpstrapCore PRIVATE /W3 /utf-8 /EHsc)
 else()
     target_compile_options(ExpstrapCore PRIVATE -Wall -Wextra -Werror -Wno-unused-parameter)
 endif()

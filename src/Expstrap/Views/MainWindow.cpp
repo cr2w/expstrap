@@ -1,6 +1,7 @@
 #include "MainWindow.hpp"
 #include "../Shell/WinUtils.hpp"
 #include "../Shell/FilePickerInterceptor.hpp"
+#include "../Shell/FileDialogInjection.hpp"
 #include "Expstrap/Core/SettingsCatalog.hpp"
 
 #include <algorithm>
@@ -771,6 +772,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
             KillTimer(hwnd_, TIMER_PREVIEW_DEBOUNCE);
             UnregisterHotKey(hwnd_, HOTKEY_GLOBAL_SUMMON);
             shell::FilePickerInterceptor::instance().stop(); // §5: unhook file-picker interception promptly
+            shell::FileDialogInjection::instance().unregister_hook(); // §5 (Method 2): drop the global hook promptly
             vm_.persist_session();
             PostQuitMessage(0);
             return 0;
@@ -1411,7 +1413,9 @@ void MainWindow::render_preview_pane(float x, float y, float w, float h) {
     draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, pv.subtitle, {x + 14.0f, cy, x + w - 14.0f, cy + 20.0f});
     cy += 26.0f;
 
-    if ((pv.type == core::PreviewType::Image || pv.type == core::PreviewType::AudioVideo) && !pv.image_path.empty()) {
+    const bool video_pane_ok = (pv.type == core::PreviewType::Video || pv.type == core::PreviewType::AudioVideo)
+        && vm_.env().settings().preview_video;
+    if ((pv.type == core::PreviewType::Image || video_pane_ok) && !pv.image_path.empty()) {
         shell::RgbaIconBitmap bmp;
         if (vm_.thumbnails().load_image_thumbnail(pv.image_path, 256, bmp) && bmp.width > 0 && bmp.height > 0) {
             const float max_w = w - 28.0f;
@@ -1423,8 +1427,25 @@ void MainWindow::render_preview_pane(float x, float y, float w, float h) {
         }
     }
 
+    // Font specimen (§4.21): pangrams rendered in the body face
+    if (pv.type == core::PreviewType::Font && vm_.env().settings().preview_fonts && !pv.text_body.empty()) {
+        float ty = cy;
+        const float line_h = 20.0f;
+        size_t pos = 0;
+        while (pos < pv.text_body.size() && ty + line_h <= y + h - 8.0f) {
+            const size_t nl = pv.text_body.find('\n', pos);
+            const std::string line = pv.text_body.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+            draw_utf8_text(rt_, fmt_body_, br, th.colors.text_primary, line, {x + 14.0f, ty, x + w - 14.0f, ty + line_h});
+            ty += line_h + 2.0f;
+            if (nl == std::string::npos) break;
+            pos = nl + 1;
+        }
+        cy = ty + 4.0f;
+    }
+
     // Audio waveform visualizer (§2.5)
-    if (pv.type == core::PreviewType::AudioVideo && !pv.audio_waveform.empty()) {
+    if ((pv.type == core::PreviewType::Audio || pv.type == core::PreviewType::AudioVideo)
+        && vm_.env().settings().preview_audio_waveform && !pv.audio_waveform.empty()) {
         const float wx = x + 14.0f, ww = w - 28.0f, wh = 56.0f;
         draw_rect_themed(rt_, br, th, {wx, cy, wx + ww, cy + wh}, 4.0f, th.colors.background, &th.colors.border);
         br->SetColor(to_d2d(th.colors.accent));
@@ -1519,7 +1540,13 @@ void MainWindow::render_quick_view_popup(float win_w, float win_h) {
             const float iy = (stage.top + stage.bottom - dh) * 0.5f + qv.image_pan_y;
             draw_bgra_bitmap(bmp, {ix, iy, ix + dw, iy + dh});
         }
-    } else if (qv.data.type == core::PreviewType::AudioVideo && qv.data.audio_waveform.empty()) {
+    } else if (qv.data.type == core::PreviewType::Video ||
+              (qv.data.type == core::PreviewType::AudioVideo && qv.data.audio_waveform.empty())) {
+        if (!vm_.env().settings().preview_video) {
+            draw_utf8_text(rt_, fmt_body_, br, th.colors.text_muted,
+                           "Video preview disabled in Settings (previewVideo).",
+                           {stage.left + 16.0f, stage.top + 20.0f, stage.right - 16.0f, stage.top + 48.0f});
+        } else {
         shell::RgbaIconBitmap bmp;
         if (vm_.thumbnails().load_image_thumbnail(qv.target_path, 384, bmp) && bmp.width > 0 && bmp.height > 0) {
             const float fit = std::min((stage.right - stage.left - 16.0f) / bmp.width, (stage.bottom - stage.top - 64.0f) / bmp.height);
@@ -1537,7 +1564,14 @@ void MainWindow::render_quick_view_popup(float win_w, float win_h) {
             draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary, k + ": " + v, {stage.left + 14.0f, my, stage.right - 14.0f, my + 16.0f});
             my += 17.0f;
         }
-    } else if (qv.data.type == core::PreviewType::AudioVideo && !qv.data.audio_waveform.empty()) {
+        }
+    } else if (qv.data.type == core::PreviewType::Audio ||
+              (qv.data.type == core::PreviewType::AudioVideo && !qv.data.audio_waveform.empty())) {
+        if (!vm_.env().settings().preview_audio_waveform) {
+            draw_utf8_text(rt_, fmt_body_, br, th.colors.text_muted,
+                           "Audio waveform preview disabled in Settings (previewAudioWaveform).",
+                           {stage.left + 16.0f, stage.top + 20.0f, stage.right - 16.0f, stage.top + 48.0f});
+        } else {
         const float ww = stage.right - stage.left - 28.0f;
         const float wy = (stage.top + stage.bottom) * 0.5f;
         br->SetColor(to_d2d(th.colors.accent));
@@ -1546,6 +1580,35 @@ void MainWindow::render_quick_view_popup(float win_w, float win_h) {
             const float amp = std::max(3.0f, qv.data.audio_waveform[i] * 80.0f);
             const float bx  = stage.left + 14.0f + i * step;
             rt_->DrawLine({bx, wy - amp}, {bx, wy + amp}, br, std::max(1.5f, step - 1.5f));
+        }
+        }
+    } else if (qv.data.type == core::PreviewType::Font) {
+        if (!vm_.env().settings().preview_fonts) {
+            draw_utf8_text(rt_, fmt_body_, br, th.colors.text_muted,
+                           "Font specimen preview disabled in Settings (previewFonts).",
+                           {stage.left + 16.0f, stage.top + 20.0f, stage.right - 16.0f, stage.top + 48.0f});
+        } else {
+            float fy2 = stage.top + 12.0f;
+            draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary,
+                           "AaBbCcDdEeFfGgHhIiJjKkLlMmNnOoPp 0123456789",
+                           {stage.left + 14.0f, fy2, stage.right - 14.0f, fy2 + 34.0f});
+            fy2 += 40.0f;
+            size_t pos = 0;
+            while (pos < qv.data.text_body.size() && fy2 + 24.0f < stage.bottom - 96.0f) {
+                const size_t nl = qv.data.text_body.find('\n', pos);
+                const std::string line = qv.data.text_body.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+                draw_utf8_text(rt_, fmt_body_, br, th.colors.text_secondary, line,
+                               {stage.left + 14.0f, fy2, stage.right - 14.0f, fy2 + 24.0f});
+                fy2 += 26.0f;
+                if (nl == std::string::npos) break;
+                pos = nl + 1;
+            }
+            float my = stage.bottom - 90.0f;
+            for (const auto& [k, v] : qv.data.metadata_kv) {
+                if (my + 16.0f > stage.bottom - 6.0f) break;
+                draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary, k + ": " + v, {stage.left + 14.0f, my, stage.right - 14.0f, my + 16.0f});
+                my += 17.0f;
+            }
         }
     } else if (qv.data.type == core::PreviewType::LyricsLrc && !qv.data.lrc_lines.empty()) {
         float ly = stage.top + 10.0f;
@@ -1579,7 +1642,8 @@ void MainWindow::render_quick_view_popup(float win_w, float win_h) {
         draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, "  +", zm_in);
         hit_zones_.push_back({HitZone::Kind::QuickViewZoomOut, zm_out.left, zm_out.top, 38.0f, 26.0f, 0, {}, false, 0});
         hit_zones_.push_back({HitZone::Kind::QuickViewZoomIn,  zm_in.left,  zm_in.top,  36.0f, 26.0f, 0, {}, false, 0});
-    } else if (qv.data.type == core::PreviewType::AudioVideo) {
+    } else if (qv.data.type == core::PreviewType::AudioVideo || qv.data.type == core::PreviewType::Video ||
+               qv.data.type == core::PreviewType::Audio) {
         const D2D1_RECT_F scrub{box.left + 14.0f, fy + 10.0f, box.right - 14.0f, fy + 18.0f};
         draw_rect_themed(rt_, br, th, scrub, 4.0f, th.colors.surface_alt, &th.colors.border);
         const float fill = (scrub.right - scrub.left) * std::clamp(qv.video_scrub_ratio, 0.05f, 1.0f);

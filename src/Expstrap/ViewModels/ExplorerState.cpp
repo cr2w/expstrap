@@ -626,6 +626,8 @@ void MainViewModel::navigate_to(std::string_view raw_input, bool push_history) {
         pane.active_filter = (it != env_.settings().per_folder_filters.end() && !it->second.empty())
             ? it->second
             : env_.settings().default_open_filter;
+    } else {
+        pane.active_filter = env_.settings().default_open_filter; // §3.8: no leak of the previous folder's filter
     }
     load_pane_directory(pane);
     rebuild_sidebar();
@@ -1205,13 +1207,34 @@ void MainViewModel::run_search(std::string_view query_text) {
     });
 }
 
+// §1: instant in-memory incremental filter over the already-enumerated folder (no disk, no threads,
+// safe per keystroke). Recursive index search stays on the Search box (Enter).
+static void apply_type_to_search_filter(MainViewModel& vm, TabState& pane) {
+    const std::string q = core::UnicodeText::fold_case(pane.search_query_text);
+    std::vector<core::FileEntry> filtered;
+    filtered.reserve(pane.all_items.size());
+    for (const auto& e : pane.all_items) {
+        if (q.empty() || core::UnicodeText::fold_case(e.name).find(q) != std::string::npos) {
+            filtered.push_back(e);   // full copy; folder lists fit L1/L2 easily
+        }
+    }
+    pane.items = std::move(filtered);
+    pane.selected_indices.clear();
+    pane.focused_index = 0;
+    pane.anchor_index  = 0;
+    pane.scroll_y      = 0.0f;
+    (void)vm;
+}
+
 void MainViewModel::append_type_to_search_utf8(std::string_view utf8_chars) {
     if (!env_.settings().type_to_search) return;
     TabState& pane = focused_pane();
     if (pane.is_home()) return;
     pane.type_to_search_active = true;
-    pane.search_query_text += utf8_chars;
-    run_search(pane.search_query_text);
+    pane.in_search_mode        = true;
+    pane.search_query_text    += utf8_chars;
+    apply_type_to_search_filter(*this, pane);
+    status_message_ = "Filtering: " + pane.search_query_text + "  (" + std::to_string(pane.items.size()) + " match)";
 }
 
 void MainViewModel::backspace_type_to_search() {
@@ -1220,16 +1243,26 @@ void MainViewModel::backspace_type_to_search() {
     core::UnicodeText::pop_last_codepoint(pane.search_query_text);
     if (pane.search_query_text.empty()) {
         clear_search_bar();
-    } else {
-        run_search(pane.search_query_text);
+        return;
     }
+    apply_type_to_search_filter(*this, pane);
+    status_message_ = "Filtering: " + pane.search_query_text + "  (" + std::to_string(pane.items.size()) + " match)";
 }
 
 void MainViewModel::clear_search_bar() {
     TabState& pane = focused_pane();
     pane.search_query_text.clear();
     pane.type_to_search_active = false;
-    run_search("");
+    if (pane.in_search_mode) {
+        pane.in_search_mode = false;
+        pane.items = pane.all_items;
+        pane.selected_indices.clear();
+        pane.focused_index = 0;
+        pane.anchor_index  = 0;
+        pane.scroll_y      = 0.0f;
+        reapply_filter_and_sort(pane); // restores sort + quick-filter without touching the disk
+        status_message_    = "Filter cleared";
+    }
 }
 
 void MainViewModel::cancel_search() {

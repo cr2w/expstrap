@@ -1071,6 +1071,7 @@ void MainWindow::render_frame() {
     } else {
         close_quickview_media();
     }
+    render_filter_dropdown(sz.width, sz.height);
     if (vm_.is_context_menu_open()) {
         render_context_menu(sz.width, sz.height);
     }
@@ -2013,8 +2014,49 @@ void MainWindow::render_status_bar(float width, float y, float h) {
 
     const std::string right = "Free: " + core::FileEntry::format_bytes(vm_.current_drive_free_bytes()) +
                               "  |  " + th.name;
-    draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, right, {width - 260.0f, y, width - 10.0f, y + h});
+    draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, right, {width - 374.0f, y, width - 118.0f, y + h});
 
+    // §12: filter dropdown button — shows current filter, opens a menu (remember/default handled by settings)
+    const float fb_w = 96.0f;
+    const D2D1_RECT_F fbtn{width - 112.0f, y + 2.0f, width - 8.0f, y + h - 2.0f};
+    const bool fhov = (mouse_x_ >= fbtn.left && mouse_x_ <= fbtn.right && mouse_y_ >= fbtn.top && mouse_y_ <= fbtn.bottom);
+    draw_rect_themed(rt_, br, th, fbtn, 4.0f, (fhov || filter_dropdown_open_) ? th.colors.hover_bg : th.colors.surface_alt, &th.colors.border);
+    const std::string flabel = "Filter: " + pane.active_filter;
+    draw_utf8_text(rt_, fmt_small_, br, th.colors.text_primary, flabel, {fbtn.left + 6.0f, fbtn.top, fbtn.right - 14.0f, fbtn.bottom});
+    draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, "v", {fbtn.right - 14.0f, fbtn.top, fbtn.right - 2.0f, fbtn.bottom});
+    hit_zones_.push_back({HitZone::Kind::FilterDropdownBtn, fbtn.left, fbtn.top, fbtn.right - fbtn.left, fbtn.bottom - fbtn.top, 0, {}, false, 0});
+
+    br->Release();
+}
+
+void MainWindow::render_filter_dropdown(float win_w, float win_h) {
+    if (!filter_dropdown_open_) return;
+    const auto& th = vm_.env().active_theme();
+    ID2D1SolidColorBrush* br = nullptr;
+    rt_->CreateSolidColorBrush(to_d2d(th.colors.menu_bg), &br);
+    if (!br) return;
+
+    static const char* kFilters[] = {"all", "files", "folders", "images", "videos", "audio", "documents", "archives"};
+    const size_t n = std::size(kFilters);
+    const float item_h = 26.0f, pad = 6.0f;
+    const float mw = 150.0f;
+    const float mh = pad * 2.0f + n * item_h;
+    const float mx = std::clamp(win_w - mw - 8.0f, 6.0f, win_w - mw - 6.0f);
+    const float my = std::max(40.0f, win_h - 26.0f - mh - 4.0f);
+
+    draw_rect_themed(rt_, br, th, {mx, my, mx + mw, my + mh}, th.metrics.menu_radius, th.colors.menu_bg, &th.colors.border);
+    const std::string cur = vm_.focused_pane().active_filter;
+    float iy = my + pad;
+    for (size_t i = 0; i < n; ++i) {
+        const D2D1_RECT_F ir{mx + 4.0f, iy, mx + mw - 4.0f, iy + item_h - 2.0f};
+        const bool sel = (cur == kFilters[i]);
+        const bool hov = (mouse_x_ >= ir.left && mouse_x_ <= ir.right && mouse_y_ >= ir.top && mouse_y_ <= ir.bottom);
+        if (sel || hov) draw_rect_themed(rt_, br, th, ir, 3.0f, sel ? th.colors.selection_bg : th.colors.menu_hover);
+        draw_utf8_text(rt_, sel ? fmt_bold_ : fmt_body_, br, sel ? th.colors.accent : th.colors.text_primary,
+                       kFilters[i], {ir.left + 10.0f, ir.top, ir.right - 6.0f, ir.bottom});
+        hit_zones_.push_back({HitZone::Kind::FilterDropdownOption, ir.left, ir.top, ir.right - ir.left, ir.bottom - ir.top, i, kFilters[i], false, 0});
+        iy += item_h;
+    }
     br->Release();
 }
 
@@ -3010,6 +3052,13 @@ void MainWindow::on_left_click(float px, float py, bool double_click, bool ctrl,
                 update_tray_and_win_e_hook();
                 return;
             }
+            case HitZone::Kind::FilterDropdownBtn:
+                filter_dropdown_open_ = !filter_dropdown_open_;
+                return;
+            case HitZone::Kind::FilterDropdownOption:
+                vm_.set_active_filter(it->payload);
+                filter_dropdown_open_ = false;
+                return;
             case HitZone::Kind::SettingsDropdownOption: {
                 const core::SettingDescriptor* desc = nullptr;
                 for (const auto& d : core::SettingsCatalog::all_descriptors()) {
@@ -3273,6 +3322,7 @@ void MainWindow::on_left_click(float px, float py, bool double_click, bool ctrl,
     }
 
     vm_.settings_ui().open_choice_setting_id.clear(); // §1.5: click anywhere else closes the dropdown
+    filter_dropdown_open_ = false; // §12: click anywhere else closes the filter dropdown
     open_submenu_path_.clear();
     vm_.close_context_menu();
     vm_.set_address_edit_mode(false);
@@ -3297,6 +3347,7 @@ void MainWindow::on_right_click(float px, float py) {
 
 void MainWindow::on_key_down(WPARAM vk, bool ctrl, bool shift, bool alt) {
     if (vk == VK_ESCAPE) {
+        if (filter_dropdown_open_) { filter_dropdown_open_ = false; return; }
         if (vm_.is_context_menu_open()) {
             if (!open_submenu_path_.empty()) { open_submenu_path_.pop_back(); return; }
             vm_.close_context_menu();
@@ -3310,6 +3361,7 @@ void MainWindow::on_key_down(WPARAM vk, bool ctrl, bool shift, bool alt) {
         if (vm_.active_overlay() != vm::ActiveOverlay::None) { vm_.set_overlay(vm::ActiveOverlay::None); return; }
         if (vm_.address_edit_mode()) { vm_.set_address_edit_mode(false); return; }
         if (vm_.focused_pane().is_renaming) { vm_.cancel_inline_rename(); return; }
+        if (vm_.focused_pane().type_to_search_active) { vm_.clear_search_bar(); return; }
         if (search_focused_) { search_focused_ = false; return; }
         vm_.clear_selection();
         return;
@@ -3431,7 +3483,7 @@ void MainWindow::on_key_down(WPARAM vk, bool ctrl, bool shift, bool alt) {
         return;
     }
 
-    if (ctrl && vk == 'T' && !shift) { vm_.new_tab("shell:Home"); return; }
+    if (ctrl && vk == 'T' && !shift) { vm_.open_home_tab_singleton(); return; } // §11: browser-style Ctrl+T, but single Home
     if (ctrl && vk == 'W')           { vm_.close_tab(vm_.active_tab_index()); return; }
     if (ctrl && vk == VK_TAB)        { vm_.cycle_tab(!shift); return; }
     if (ctrl && vk == 'D')           { vm_.duplicate_tab(vm_.active_tab_index()); return; }
@@ -3494,7 +3546,8 @@ void MainWindow::on_char_input(wchar_t ch) {
         search_input_ += utf8;
     } else if (vm_.focused_pane().is_renaming) {
         vm_.focused_pane().rename_buffer += utf8;
-    } else if (!vm_.focused_pane().is_home()) {
+    } else if (vm_.active_overlay() == vm::ActiveOverlay::None && !vm_.is_context_menu_open()
+               && !vm_.quick_view().open && !vm_.is_customize_mode() && !vm_.focused_pane().is_home()) {
         // §1 type-to-search: typing in the file list filters it instantly (like Explorer's incremental search)
         vm_.append_type_to_search_utf8(utf8);
         return;

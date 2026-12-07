@@ -243,7 +243,7 @@ struct AppSettings {
     int preview_width_px              = 295;
     std::string font_override         = "";
     int font_size_override            = 0;           // 0 = theme default
-    std::string icon_set              = "fluent";    // "system", "fluent", "minimal-outline", "minimal-filled", "duotone", "flat-solid"
+    std::string icon_set           = "minimal-filled";   // §3.5 minimalist accent-tinted folder icons (new installs)    // "system", "fluent", "minimal-outline", "minimal-filled", "duotone", "flat-solid"
     std::string backdrop_mode         = "solid";     // "solid", "mica", "acrylic"
     bool show_sidebar                 = true;
     bool show_sidebar_system          = true;        // §3.7 hide System / Drives independently

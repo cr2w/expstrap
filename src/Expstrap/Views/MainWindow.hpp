@@ -101,6 +101,8 @@ struct HitZone {
         GenericOverlayClose,
         ThemeEditorOpenBtn,
         SizesToggleBtn,
+        FilterDropdownBtn,
+        FilterDropdownOption,
         PanelToggleBtn,
         ViewGridBtn,
         DualIconBtn,
@@ -160,6 +162,8 @@ private:
     bool media_open_failed_ = false;
 
     // File drag-out gesture (left-button drag from a selected file row; §24)
+    bool filter_dropdown_open_ = false;
+
     bool file_drag_maybe_ = false;
 #if defined(_WIN32)
     POINT file_drag_start_{};
@@ -224,6 +228,7 @@ private:
     void close_quickview_media();
     float measure_text_width(IDWriteTextFormat* fmt, std::string_view utf8);
     void update_window_title();
+    void render_filter_dropdown(float win_w, float win_h);
 
     void on_left_click(float px, float py, bool double_click, bool ctrl, bool shift);
     void on_middle_click(float px, float py);

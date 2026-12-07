@@ -5,6 +5,46 @@ All notable changes to `expstrap` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.4] - 2026-12-07
+
+Stable release. "Make it fast, finish the job." Feature release focused on media playback, file drop/drag, dialog reliability, and first-run polish; **Windows runtime is verified by CI build + portable packaging only — manual smoke test still owed.**
+
+### Added
+- **In-App Theme Editor entry point in Settings (`Ctrl+,` → Appearance):** one-click hero card "Open Theme Editor" next to the Adaptive OKLCH theme card and the 16+1 theme gallery; themes moved out of the toolbar into Settings where they belong.
+- **Adaptive theme exposed end-to-end:** `Appearance → Adaptive Theme Seed Color` + `Adaptive Theme Preset` (dark / light / high-contrast) plus a dedicated Adaptive card in the gallery; pick one seed color and the palette is derived via OKLCH.
+- **Sidebar visibility & reorder UI (`Appearance` section):** show/hide the Pinned / System / Network groups and reorder them with up/down buttons; the `appearance.sidebar_system` / `appearance.sidebar_network` toggles now hard-override `sidebar.json` too. Tips + JSON escape hatch documented in the panel.
+- **Filter dropdown (§12):** status bar gains a `Filter: <mode>` button that opens a proper dropdown menu (all/files/folders/images/videos/audio/documents/archives); `behavior.remember_filter` now never leaks the previous folder's filter when disabled; `behavior.default_filter` applies on navigation.
+- **Quick View is real playback (§2.5):** `winmm` MCI-backed audio/video playback in Quick View — play/pause, time readout, seek bar, mute, volume; video paints into the popup's media stage (child HWND, `WS_DISABLED`, never swallows input); clean "codec unsupported" notice with Open App fallback when MCI can't handle the file. No new dependencies.
+- **Drag & drop both ways (§24/§25):** drop from Windows Explorer **and 7-Zip** (CIDA PIDL arrays parsed, not just `CF_HDROP`) into the open folder — copy with rename-on-conflict; drag selected files out to any OLE drop target (Explorer, 7-Zip, browsers) via `SHCreateDataObject` + `DoDragDrop`.
+- **Permanent-delete confirmation overlay:** Shift+Delete (or any delete when Recycle Bin delivery is off) now shows a themed confirmation dialog listing the paths; cancelling does nothing. `behavior.confirm_perm_del` and `behavior.multi_del_thresh` are honored.
+- **Our own dialogs render now:** File Operation Error (retry/close), Untrusted Command Prompt (run once / always trust / cancel) and the permanent-delete confirmation are drawn by the app — previously these overlays were VM-only and invisible.
+- **In-App context menu performance:** each menu column auto-sizes to its widest row measured with DirectWrite (capped by `context_menu_max_width_px`, default 480 px) — no more clipped "Open With…" text; long labels are clipped to the label zone so they can't bleed into the shortcut column.
+- **`expstrap.ico` is a true multi-res icon (16/24/32/48/64/128/256)** with a minimalist orange folder on transparency (no square background); the same artwork is embedded in the README instead of a GIF.
+- **New icons in the toolbar:** View (grid), Dual Pane, Folder Sizes, Info Panel (`Ctrl+P` / `Space`), Settings — neat monochrome vector glyphs replacing text pills; Themes button removed from the toolbar.
+- **Window title shows the current path** when `behavior.full_path_title` is on (`<path> — expstrap`).
+
+### Fixed
+- **Quick View mouse-behind bug:** the floating popup swallowed nothing — clicks fell through to the file list behind it, changing selection and triggering file actions. Quick View now captures input over its entire rect; clicks outside fall through as before. The MCI video child window is disabled for input so it can't steal clicks either.
+- **Fast-scroll video thumbnail flood:** scrolling quickly through video files enqueued one shell decode per video per flick; scrolling now bumps the viewport epoch so only in-view decode jobs run.
+- **Configure replacement dead button (§8):** Settings → Integration "Configure Replacement →" now jumps to the Integration section and clears the settings search box; "Intercept explorer.exe (UAC)" is wired to the IFEO toggle.
+- **Scroll past end of folder list:** content scroll is clamped to real content height every frame (overscroll used to blank the list).
+- **Context menu custom entries silently missing (`Edit in Notepad++` etc.):** one malformed item in `contextmenu.json` used to fail the whole file and dump every custom item; the loader is now tolerant — valid items load, invalid ones are skipped with a visible warning banner in Settings → Context Menu Editor. Covered by new CoreTests.
+- **Win+E opened a duplicate Home tab every press:** reuses the existing Home tab; `Ctrl+W` closes the focused tab, `Ctrl+1..9` jumps to tab N, `Ctrl+Alt+T` duplicates the current tab into a new tab, `Shift+F10` opens the context menu from the keyboard, `Ctrl+R` refreshes.
+- **Space bar:** toggles the right Info/Preview pane (default) or Quick View per `behavior.space_action`; the Quick View footer advertises Middle-Click/`Space`.
+- **Type-to-search:** typing in the file list filters it live (`behavior.type_to_search`); Backspace edits the query; `Esc` clears. Disabled while any overlay/menu/Quick View is open so modals can't leak into search.
+- **Hover highlight under overlays:** file rows no longer light up while a right-click menu, overlay, customize mode, or Quick View is modal-open over them.
+- **Default-filter leak:** with `behavior.remember_filter` off, the current folder no longer inherits the previous folder's filter — it uses `behavior.default_filter`.
+- **`perf.startup_prewarm` actually gates pre-warming** of DirectWrite/shell verbs (it was ignored).
+- **Settings window:** dynamic descriptor/section counts in the search placeholder, `Ctrl+,` unchanged; dropdown pickers for Choice settings (was click-cycling only); live preview width/`preview_width` and sidebar width settings now affect layout.
+- **`show_toolbar` / `show_status_bar` are live** (they were ignored); `show_file_extensions` and `show_full_path_in_title` honored in the view and window title.
+
+### Changed
+- **Version bump to `0.0.4`** (installer, portable packaging, resources, `--version`, docs).
+- **README:** new logo, 0.0.4 feature list (drag & drop, type-to-search, MCI media).
+
+### Notes
+- Windows runtime behavior (MCI playback, OLE drop of shell-PIDL arrays from 7-Zip, child-HWND stage) is **unverified outside CI build**; automated tests exercise the schema/loader layer on Linux only. Please smoke-test on Windows 10/11 before relying on 0.0.4 for daily driver work.
+
 ## [0.0.3] - 2026-12-07
 
 Stable release superseding `0.0.3-alpha` (same date). Ships everything from `0.0.3-alpha` plus the stability, startup-weight, Quick Access and picker-delivery fixes below.

@@ -180,11 +180,39 @@ RunOutcome run_picker_ex(bool is_save, HWND owner, const wchar_t* initial_dir, c
     append_arg(L"default-name", default_name);
     append_arg(L"title", title);
 
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
+    // Inherit ONLY hWrite — never leak the host process's other inheritable handles into our child.
+    STARTUPINFOEXW si{};
+    si.StartupInfo.cb = sizeof(si);
+    si.StartupInfo.dwFlags = 0;
+    SIZE_T attr_bytes = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_bytes);
+    auto* attr_list = static_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(
+        HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, attr_bytes ? attr_bytes : 1));
+    if (!attr_list) { CloseHandle(hWrite); CloseHandle(hRead); return RunOutcome::LaunchFailed; }
+    if (!InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_bytes)) {
+        HeapFree(GetProcessHeap(), 0, attr_list);
+        CloseHandle(hWrite);
+        CloseHandle(hRead);
+        return RunOutcome::LaunchFailed;
+    }
+    HANDLE inherit_only[1] = { hWrite };
+    const BOOL attr_ok = UpdateProcThreadAttribute(attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                                   inherit_only, sizeof(inherit_only), nullptr, nullptr);
+    if (!attr_ok) {
+        DeleteProcThreadAttributeList(attr_list);
+        HeapFree(GetProcessHeap(), 0, attr_list);
+        CloseHandle(hWrite);
+        CloseHandle(hRead);
+        return RunOutcome::LaunchFailed;
+    }
+    si.lpAttributeList = attr_list;
+
     PROCESS_INFORMATION pi{};
-    const BOOL launched = CreateProcessW(exe, cmd, nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi);
-    CloseHandle(hWrite);
+    const BOOL launched = CreateProcessW(exe, cmd, nullptr, nullptr, TRUE, EXTENDED_STARTUPINFO_PRESENT,
+                                         nullptr, nullptr, &si.StartupInfo, &pi);
+    DeleteProcThreadAttributeList(attr_list);
+    HeapFree(GetProcessHeap(), 0, attr_list);
+    CloseHandle(hWrite); // child holds its own reference to the pipe
     if (!launched) { CloseHandle(hRead); return RunOutcome::LaunchFailed; }
 
     char out[65536]{};

@@ -88,18 +88,44 @@ jobs:
         if: matrix.can_execute
         shell: pwsh
         run: |
-          pwsh scripts/fixtures/generate-crash-fixtures.ps1
-          ctest --test-dir build-${{ matrix.arch }} --output-on-failure
-          $sw = [System.Diagnostics.Stopwatch]::StartNew()
-          & ".\build-${{ matrix.arch }}\bin\expstrap.exe" --headless-smoke-test
-          if ($LASTEXITCODE -ne 0) { throw "expstrap --headless-smoke-test failed ($LASTEXITCODE)" }
-          $sw.Stop()
-          Write-Host ("Cold smoke elapsed: {0:N2} ms" -f $sw.Elapsed.TotalMilliseconds)
-          if ($sw.Elapsed.TotalMilliseconds -ge 300.0) {
-            throw ("Cold start exceeded 300 ms gate: {0:N2} ms" -f $sw.Elapsed.TotalMilliseconds)
+          $ErrorActionPreference = 'Continue'
+          try {
+            pwsh scripts/fixtures/generate-crash-fixtures.ps1 *>&1 | Tee-Object -FilePath fixtures-x64.log
+            if ($LASTEXITCODE -ne 0) { throw "generate-crash-fixtures failed ($LASTEXITCODE)" }
+            ctest --test-dir build-${{ matrix.arch }} --output-on-failure *>&1 | Tee-Object -Append -FilePath fixtures-x64.log
+            if ($LASTEXITCODE -ne 0) { throw "ctest failed ($LASTEXITCODE)" }
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            & ".\build-${{ matrix.arch }}\bin\expstrap.exe" --headless-smoke-test *>&1 | Tee-Object -Append -FilePath fixtures-x64.log
+            if ($LASTEXITCODE -ne 0) { throw "expstrap --headless-smoke-test failed ($LASTEXITCODE)" }
+            $sw.Stop()
+            Write-Host ("Cold smoke elapsed: {0:N2} ms" -f $sw.Elapsed.TotalMilliseconds)
+            if ($sw.Elapsed.TotalMilliseconds -ge 300.0) {
+              throw ("Cold start exceeded 300 ms gate: {0:N2} ms" -f $sw.Elapsed.TotalMilliseconds)
+            }
+            & ".\build-${{ matrix.arch }}\bin\expstrap-thumbsvc.exe" --self-test *>&1 | Tee-Object -Append -FilePath fixtures-x64.log
+            if ($LASTEXITCODE -ne 0) { throw "expstrap-thumbsvc --self-test failed ($LASTEXITCODE)" }
+          } catch {
+            Write-Host "::error::$_"
+            # Surface the tail of the log as annotations (lines with failure hints)
+            if (Test-Path fixtures-x64.log) {
+              $lines = Get-Content fixtures-x64.log
+              $patterns = @('(?i)fail', '(?i)error', '(?i)assert', '(?i)exception', '(?i) exceeded')
+              $emitted = 0
+              foreach ($line in $lines) {
+                foreach ($p in $patterns) {
+                  if ($line -match $p) {
+                    $msg = $line.Trim()
+                    if ($msg.Length -gt 400) { $msg = $msg.Substring(0, 400) }
+                    Write-Host "::error file=fixtures-x64.log::$msg"
+                    $emitted++
+                    break
+                  }
+                }
+                if ($emitted -ge 30) { break }
+              }
+            }
+            exit 1
           }
-          & ".\build-${{ matrix.arch }}\bin\expstrap-thumbsvc.exe" --self-test
-          if ($LASTEXITCODE -ne 0) { throw "expstrap-thumbsvc --self-test failed ($LASTEXITCODE)" }
 
       - name: Stage portable distribution (${{ matrix.arch }})
         shell: pwsh

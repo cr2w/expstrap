@@ -9,6 +9,7 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#include <mmsystem.h> // MCI types (MCIERROR, mciSendStringW) — excluded by WIN32_LEAN_AND_MEAN
 #endif
 
 #include <cstdint>

@@ -957,6 +957,25 @@ bool target_process_excluded() {
 
 void install_iat_detours() {
     if (target_process_excluded()) return;
+    // Resolve the REAL export addresses FIRST — the detours chain to these, so they must be
+    // non-null before any IAT slot is repointed. GetProcAddress bypasses IAT patches (it returns
+    // the export header address), so the originals stay valid no matter how many slots we patch.
+    if (!g_orig_GetOpenFileNameW || !g_orig_GetSaveFileNameW || !g_orig_CoCreateInstance) {
+        HMODULE comdlg = GetModuleHandleW(L"comdlg32.dll");
+        if (comdlg) {
+            if (!g_orig_GetOpenFileNameW)
+                g_orig_GetOpenFileNameW = reinterpret_cast<PFN_GetOpenFileNameW>(GetProcAddress(comdlg, "GetOpenFileNameW"));
+            if (!g_orig_GetSaveFileNameW)
+                g_orig_GetSaveFileNameW = reinterpret_cast<PFN_GetSaveFileNameW>(GetProcAddress(comdlg, "GetSaveFileNameW"));
+        }
+        HMODULE combase = GetModuleHandleW(L"combase.dll");
+        if (combase && !g_orig_CoCreateInstance)
+            g_orig_CoCreateInstance = reinterpret_cast<PFN_CoCreateInstance>(GetProcAddress(combase, "CoCreateInstance"));
+        if (!g_orig_CoCreateInstance) {
+            HMODULE ole32 = GetModuleHandleW(L"ole32.dll");
+            if (ole32) g_orig_CoCreateInstance = reinterpret_cast<PFN_CoCreateInstance>(GetProcAddress(ole32, "CoCreateInstance"));
+        }
+    }
     HMODULE modules[256]{};
     DWORD needed = 0;
     if (!EnumProcessModules(GetCurrentProcess(), modules, sizeof(modules), &needed)) return;
@@ -980,23 +999,6 @@ void install_iat_detours() {
             // One bad module must not kill the host process; skip it.
         }
 #endif
-    }
-    // Cache originals for chaining once — read them from comdlg32/combase directly as fallback
-    if (!g_orig_GetOpenFileNameW || !g_orig_GetSaveFileNameW || !g_orig_CoCreateInstance) {
-        HMODULE comdlg = GetModuleHandleW(L"comdlg32.dll");
-        if (comdlg) {
-            if (!g_orig_GetOpenFileNameW)
-                g_orig_GetOpenFileNameW = reinterpret_cast<PFN_GetOpenFileNameW>(GetProcAddress(comdlg, "GetOpenFileNameW"));
-            if (!g_orig_GetSaveFileNameW)
-                g_orig_GetSaveFileNameW = reinterpret_cast<PFN_GetSaveFileNameW>(GetProcAddress(comdlg, "GetSaveFileNameW"));
-        }
-        HMODULE combase = GetModuleHandleW(L"combase.dll");
-        if (combase && !g_orig_CoCreateInstance)
-            g_orig_CoCreateInstance = reinterpret_cast<PFN_CoCreateInstance>(GetProcAddress(combase, "CoCreateInstance"));
-        if (!g_orig_CoCreateInstance) {
-            HMODULE ole32 = GetModuleHandleW(L"ole32.dll");
-            if (ole32) g_orig_CoCreateInstance = reinterpret_cast<PFN_CoCreateInstance>(GetProcAddress(ole32, "CoCreateInstance"));
-        }
     }
 }
 

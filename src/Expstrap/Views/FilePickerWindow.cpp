@@ -16,6 +16,8 @@
 #include <commctrl.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <uiautomation.h>
+#include <oleauto.h>   // SysAllocString / SysFreeString
 
 #include <algorithm>
 #include <array>
@@ -280,6 +282,68 @@ void write_pipe_cancel(PickerState* state) {
     CloseHandle(hPipe);
 }
 
+/// Modern (Vista+) common-item dialogs render the filename box as DirectUI controls — plain Win32
+/// WM_SETTEXT never reaches them, which is why delivery "didn't work" for them. UI Automation's
+/// ValuePattern reaches those controls from another process. Returns true when the value was set.
+bool uia_set_dialog_text(HWND parent, const std::wstring& text) {
+    IUIAutomation* uia = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&uia))) || !uia) {
+        return false;
+    }
+    bool ok = false;
+    IUIAutomationElement* root = nullptr;
+    if (SUCCEEDED(uia->ElementFromHandle(parent, &root)) && root) {
+        for (const CONTROLTYPEID ctype : {UIA_EditControlTypeId, UIA_ComboBoxControlTypeId}) {
+            IUIAutomationCondition* cond = nullptr;
+            VARIANT v{};
+            v.vt = VT_I4;
+            v.lVal = ctype;
+            if (FAILED(uia->CreatePropertyCondition(UIA_ControlTypePropertyId, v, &cond)) || !cond) {
+                continue;
+            }
+            IUIAutomationElement* elem = nullptr;
+            if (SUCCEEDED(root->FindFirst(TreeScope_Descendants, cond, &elem)) && elem) {
+                IUIAutomationValuePattern* vp = nullptr;
+                if (SUCCEEDED(elem->GetCurrentPattern(UIA_ValuePatternId, reinterpret_cast<IUnknown**>(&vp))) && vp) {
+                    if (BSTR bstr = SysAllocString(text.c_str())) {
+                        ok = SUCCEEDED(vp->SetValue(bstr));
+                        SysFreeString(bstr);
+                    }
+                    vp->Release();
+                }
+                // Editable combo boxes on some Windows builds only expose ValuePattern on the child Edit.
+                if (!ok && ctype == UIA_ComboBoxControlTypeId) {
+                    IUIAutomationCondition* edit_cond = nullptr;
+                    VARIANT ev{};
+                    ev.vt = VT_I4;
+                    ev.lVal = UIA_EditControlTypeId;
+                    if (SUCCEEDED(uia->CreatePropertyCondition(UIA_ControlTypePropertyId, ev, &edit_cond)) && edit_cond) {
+                        IUIAutomationElement* edit = nullptr;
+                        if (SUCCEEDED(elem->FindFirst(TreeScope_Descendants, edit_cond, &edit)) && edit) {
+                            IUIAutomationValuePattern* evp = nullptr;
+                            if (SUCCEEDED(edit->GetCurrentPattern(UIA_ValuePatternId, reinterpret_cast<IUnknown**>(&evp))) && evp) {
+                                if (BSTR bstr = SysAllocString(text.c_str())) {
+                                    ok = SUCCEEDED(evp->SetValue(bstr));
+                                    SysFreeString(bstr);
+                                }
+                                evp->Release();
+                            }
+                            edit->Release();
+                        }
+                        edit_cond->Release();
+                    }
+                }
+                elem->Release();
+            }
+            cond->Release();
+            if (ok) break;
+        }
+        root->Release();
+    }
+    uia->Release();
+    return ok;
+}
+
 void deliver_to_parent_and_close(HWND hwnd, PickerState* state, const std::vector<std::string>& utf8_paths) {
     if (state->opts.pipe_handle != 0) {
         write_pipe_ok(state, utf8_paths);
@@ -299,18 +363,35 @@ void deliver_to_parent_and_close(HWND hwnd, PickerState* state, const std::vecto
                 text += L"\"" + win::utf8_to_wide(p) + L"\"";
             }
         }
+        bool text_set = false;
+        // 1) Legacy dialogs: classic Win32 child controls.
         if (const HWND combo = win::find_descendant(parent, L"ComboBoxEx32")) {
             if (const HWND edit = win::find_descendant(combo, L"Edit")) {
                 SendMessageW(edit, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(text.c_str()));
+                text_set = true;
             }
         } else if (const HWND edit = win::find_descendant(parent, L"Edit")) {
             SendMessageW(edit, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(text.c_str()));
+            text_set = true;
         }
-        const HWND ok_btn = win::find_descendant_by_id(parent, IDOK);
-        if (ok_btn) {
-            SendMessageW(parent, WM_COMMAND, MAKEWPARAM(IDOK, BN_CLICKED), reinterpret_cast<LPARAM>(ok_btn));
+        // 2) Modern dialogs: UI Automation ValuePattern (DirectUI controls).
+        if (!text_set) {
+            text_set = uia_set_dialog_text(parent, text);
+        }
+        if (text_set) {
+            const HWND ok_btn = win::find_descendant_by_id(parent, IDOK);
+            if (ok_btn) {
+                SendMessageW(parent, WM_COMMAND, MAKEWPARAM(IDOK, BN_CLICKED), reinterpret_cast<LPARAM>(ok_btn));
+            } else {
+                SendMessageW(parent, WM_COMMAND, MAKEWPARAM(IDOK, BN_CLICKED), 0);
+            }
         } else {
-            SendMessageW(parent, WM_COMMAND, MAKEWPARAM(IDOK, BN_CLICKED), 0);
+            // Delivery impossible (hostile/unknown dialog chrome): bring the native dialog back
+            // instead of confirming an empty filename. Exit code 44 = "not delivered"; the
+            // interceptor's watcher will unhide + foreground it as well.
+            ShowWindow(parent, SW_SHOW);
+            SetForegroundWindow(parent);
+            state->exit_code = 44;
         }
     }
     DestroyWindow(hwnd);

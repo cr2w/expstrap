@@ -30,7 +30,7 @@ MainViewModel::MainViewModel(services::PortableEnvironment& env, void* hwnd)
     shell_ops_.set_ops_logger(&env.ops_logger());
     // §1.2: coalesced thumbnail-ready repaint so the UI thread never blocks on decode.
     thumbnails_.set_ready_callback([this]() {
-        if (repaint_cb_) repaint_cb_();
+        if (light_repaint_cb_) light_repaint_cb_(); else if (repaint_cb_) repaint_cb_();
     });
     plugin_host_.set_callbacks(
         [this](std::string_view path) { navigate_to(path, true); },
@@ -114,22 +114,11 @@ void MainViewModel::initialize_startup(std::string_view cli_folder) {
         for (const auto& pc : pcols) secondary_pane_.columns.push_back(pc);
     }
 
-    // §3.1: load persisted local search index and kick off a background incremental build.
-    {
-        const auto idx_path = env_.index_dir() / "search.idx";
-        std::error_code ec;
-        if (std::filesystem::exists(idx_path, ec)) {
-            env_.search_index().load_from_file(idx_path);
-        }
-        const std::string root = shell::ShellEnumerator::user_profile_directory();
-        if (!root.empty() && !env_.search_index().covers_scope(root)) {
-            std::thread([this, root]() {
-                env_.search_index().index_directory(core::PathUtils::from_utf8(root), true,
-                    [this]() { return shutting_down_.load(); });
-                env_.save_search_index();
-            }).detach();
-        }
-    }
+    // §3.1: local search index is deliberately NOT built at startup anymore — indexing the whole
+    // profile made the app "weigh a lot" for minutes after launch. Searches stay fully functional:
+    // Tier 2 (Windows SystemIndex) or Tier 3 (build-on-demand for the searched folder) handle it,
+    // and with no local index the LiveWalk tier is used. The persisted index is not loaded either;
+    // it could be stale (nothing rewrites it anymore) and would surface deleted files.
 
     rebuild_sidebar();
 
@@ -447,6 +436,20 @@ void MainViewModel::load_pane_directory(TabState& pane) {
 
     // §4.10: decorate entries with persisted color tags (`tags.json`).
     env_.tags().decorate_entries(pane.all_items);
+
+    // Stamp folder sizes already known (in-memory cache) — breaks the refresh -> request ->
+    // repaint -> refresh cycle and gives instant repeat-navigation sizes.
+    for (auto& e : pane.all_items) {
+        if (!e.is_directory || e.folder_size_known) continue;
+        core::FolderSizeSnapshot snap;
+        if (env_.folder_sizes().try_get(e.full_path, 0, snap)) {
+            e.size_bytes         = snap.logical_bytes;
+            e.size_on_disk_bytes = snap.size_on_disk_bytes;
+            e.items_count        = snap.file_count + snap.dir_count;
+            e.folder_size_known  = true;
+        }
+    }
+    apply_pending_folder_sizes();
     reapply_filter_and_sort(pane);
     env_.record_recent_folder(pane.current_path);
 
@@ -462,6 +465,9 @@ void MainViewModel::load_pane_directory(TabState& pane) {
     if (env_.settings().lazy_folder_sizes) {
         request_lazy_folder_sizes(pane);
     }
+
+    // Drop thumbnail jobs queued for the previous folder — they are useless now.
+    thumbnails_.advance_viewport_epoch();
 }
 
 void MainViewModel::reapply_filter_and_sort(TabState& pane) {
@@ -520,42 +526,61 @@ void MainViewModel::request_lazy_folder_sizes(TabState& pane) {
     if (targets.empty()) return;
     const uint64_t gen = folder_size_gen_.fetch_add(1) + 1;
     std::thread([this, targets, gen]() {
+        // IMPORTANT: never touch TabState (items/panes/tabs_) from this thread — it races with the
+        // UI thread and used to crash on folder navigation. Results are queued into
+        // pending_folder_sizes_ and stamped onto entries on the UI thread in
+        // apply_pending_folder_sizes().
+        bool any = false;
         for (const auto& dir : targets) {
             if (shutting_down_.load() || folder_size_gen_.load() != gen) return;
             core::FolderSizeSnapshot snap;
-            bool have = false;
             if (env_.folder_sizes().try_get(dir, 0, snap)) {
-                have = true;
+                any = true; // cache hit: still publish so freshly enumerated entries get stamped
             } else {
                 snap = core::FolderSizeCache::compute_recursive(
                     core::PathUtils::from_utf8(dir),
                     [this, gen]() { return shutting_down_.load() || folder_size_gen_.load() != gen; });
                 env_.folder_sizes().put(dir, snap);
-                have = true;
+                any = true;
             }
-            if (!have) continue;
-            // Apply to both the unfiltered and visible lists.
-            for (TabState* p : {&focused_pane(), &secondary_pane_}) {
-                for (auto& e : p->all_items) {
-                    if (e.is_directory && e.full_path == dir) {
-                        e.size_bytes            = snap.logical_bytes;
-                        e.size_on_disk_bytes    = snap.size_on_disk_bytes;
-                        e.items_count           = snap.file_count + snap.dir_count;
-                        e.folder_size_known     = true;
-                    }
-                }
-                for (auto& e : p->items) {
-                    if (e.is_directory && e.full_path == dir) {
-                        e.size_bytes            = snap.logical_bytes;
-                        e.size_on_disk_bytes    = snap.size_on_disk_bytes;
-                        e.items_count           = snap.file_count + snap.dir_count;
-                        e.folder_size_known     = true;
-                    }
-                }
+            {
+                std::lock_guard<std::mutex> lock(pending_sizes_mutex_);
+                pending_folder_sizes_[dir] = snap;
             }
         }
-        if (repaint_cb_) repaint_cb_();
+        if (any && light_repaint_cb_) light_repaint_cb_(); else if (any && repaint_cb_) repaint_cb_();
     }).detach();
+}
+
+void MainViewModel::apply_pending_folder_sizes() {
+    std::unordered_map<std::string, core::FolderSizeSnapshot> drained;
+    {
+        std::lock_guard<std::mutex> lock(pending_sizes_mutex_);
+        if (pending_folder_sizes_.empty()) return;
+        drained.swap(pending_folder_sizes_);
+    }
+    auto stamp = [&drained](TabState& p) {
+        for (auto& e : p.all_items) {
+            if (!e.is_directory || e.folder_size_known) continue;
+            const auto it = drained.find(e.full_path);
+            if (it == drained.end()) continue;
+            e.size_bytes         = it->second.logical_bytes;
+            e.size_on_disk_bytes = it->second.size_on_disk_bytes;
+            e.items_count        = it->second.file_count + it->second.dir_count;
+            e.folder_size_known  = true;
+        }
+        for (auto& e : p.items) {
+            if (!e.is_directory || e.folder_size_known) continue;
+            const auto it = drained.find(e.full_path);
+            if (it == drained.end()) continue;
+            e.size_bytes         = it->second.logical_bytes;
+            e.size_on_disk_bytes = it->second.size_on_disk_bytes;
+            e.items_count        = it->second.file_count + it->second.dir_count;
+            e.folder_size_known  = true;
+        }
+    };
+    stamp(focused_pane());
+    stamp(secondary_pane_);
 }
 
 void MainViewModel::navigate_to(std::string_view raw_input, bool push_history) {
@@ -1042,7 +1067,7 @@ void MainViewModel::cmd_compute_all_checksums() {
         } else {
             status_message_ = "Checksum computation failed for " + core::PathUtils::file_name(target);
         }
-        if (repaint_cb_) repaint_cb_();
+        if (light_repaint_cb_) light_repaint_cb_(); else if (repaint_cb_) repaint_cb_();
     }).detach();
 }
 
@@ -1130,7 +1155,7 @@ void MainViewModel::run_search(std::string_view query_text) {
                               core::LocalSearchIndex::tier_badge_label(tier) +
                               " in " + std::to_string(static_cast<int>(elapsed_ms)) + " ms";
         }
-        if (repaint_cb_) repaint_cb_();
+        if (light_repaint_cb_) light_repaint_cb_(); else if (repaint_cb_) repaint_cb_();
     });
 }
 
@@ -1631,7 +1656,7 @@ void MainViewModel::apply_setting_mutation(std::string_view setting_id) {
         // EXPERIMENTAL §5 (Method 2): register/unregister the global WH_GETMESSAGE hook immediately.
         sync_file_dialog_injection();
     }
-    if (repaint_cb_) repaint_cb_();
+    if (light_repaint_cb_) light_repaint_cb_(); else if (repaint_cb_) repaint_cb_();
 }
 
 void MainViewModel::refresh_integration_status() {
@@ -1806,7 +1831,7 @@ void MainViewModel::open_duplicate_finder() {
         duplicate_ui_.groups = std::move(groups);
         duplicate_ui_.scanning = false;
         status_message_ = "Duplicate scan complete: " + std::to_string(duplicate_ui_.groups.size()) + " group(s)";
-        if (repaint_cb_) repaint_cb_();
+        if (light_repaint_cb_) light_repaint_cb_(); else if (repaint_cb_) repaint_cb_();
     }).detach();
 }
 

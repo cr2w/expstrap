@@ -5,6 +5,15 @@ All notable changes to `expstrap` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **Startup weight (\"weighs a lot immediately\"):** expstrap no longer recursively indexes the entire user profile in a detached thread on first launch (and no longer loads a potentially stale `search.idx`). Searches stay fully functional via Tier 2 (Windows SystemIndex) / Tier 3 (on-demand indexing of the searched folder, cancellable) or the LiveWalk tier. The grid's `2×2` folder-composite thumbnails and all `Grid`/`Tiles`/`Details` icons are now decoded strictly off the UI thread (`Visible`-priority async jobs, cache-first); missing thumbnails paint a vector placeholder and repaint when ready — the UI never blocks on `IThumbnailProvider`/WIC or the thumb worker's named-pipe RPC (1500 ms / 450 ms timeouts) anymore.
+- **Stability on every folder navigation (\"crashes / stops responding on every folder\"):** fixed a data race where the lazy folder-size background thread wrote directly into the unfiltered/visible item lists and panes (concurrent with UI-thread render); sizes now travel through a mutex-guarded pending map stamped on the UI thread. Background completions (thumbnails, folder sizes, checksums, duplicate scans, settings re-apply) now post a paint-only message instead of the `FS_CHANGED → refresh_current()` path that **re-enumerated the current directory on every single event** (search results were silently discarded the moment they arrived; 40 thumbnail completions = 40 full folder reloads). `WM_EXPSTRAP_FS_CHANGED` (real file-system events) now also drains pending folder sizes.
+- **Quick Access used hardcoded `C:\Users\<user>\<Folder>` joins (broken for redirected/OneDrive-KFM/custom-drive/localized folders):** `resolve_shell_uri` now resolves `shell:Desktop|Downloads|Documents|Pictures|Music|Videos|Profile|AppData|LocalAppData|Startup` via `SHGetKnownFolderPath` with an `HKCU\...\User Shell Folders` registry fallback — the same known-folder logic Quick Access links already used — and `resolve_address_input` falls back to the real profile known folder instead of `C:\Users\Default`.
+- **File picker: results are now delivered to modern common-item dialogs** — `WM_SETTEXT` cannot reach DirectUI filename controls, so delivery used to be a no-op (empty filename confirmed). The picker now sets the value via UI Automation (`IUIAutomationValuePattern::SetValue`, Edit then ComboBox→Edit) with the classic `ComboBoxEx32 → Edit` path kept for legacy dialogs; if neither works the native dialog is restored untouched (exit code `44`) instead of confirming an empty filename.
+- **`expstrap-fdt.dll` (Method 2):** the IAT detour's chained originals (`GetOpenFileNameW` / `GetSaveFileNameW` / `CoCreateInstance`) are resolved via `GetProcAddress` **before** any module's IAT slot is repointed, eliminating the race where a detour could observe a null original and drop the call.
+
 ## [0.0.3-alpha] - 2026-12-07
 
 ### Added

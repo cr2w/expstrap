@@ -38,6 +38,7 @@ if (WIN32)
             uuid
             shlwapi
             comctl32
+            uiautomationcore
             d2d1
             dwrite
             windowscodecs

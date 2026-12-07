@@ -30,6 +30,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -271,6 +272,13 @@ public:
     void reapply_filter_and_sort(TabState& pane);
     void toggle_folder_sizes_view();
     void request_lazy_folder_sizes(TabState& pane);
+    /// @summary Drain folder-size snapshots computed by background threads and stamp them onto the
+    ///          current entries (must be called on the UI thread). Never touches the filesystem.
+    void apply_pending_folder_sizes();
+    /// @summary Register a lightweight repaint (paint-only, no re-enumeration) callback — used by
+    ///          background completions (thumbnails, folder sizes, search, checksums) so they don't
+    ///          trigger a full directory reload on every event.
+    void set_light_repaint_callback(std::function<void()> cb) { light_repaint_cb_ = std::move(cb); }
 
     // Selection & item activation
     void select_single(size_t index, bool extend_shift, bool toggle_ctrl, bool defer_preview = false);
@@ -424,6 +432,7 @@ private:
     services::PortableEnvironment& env_;
     void* hwnd_ = nullptr;
     std::function<void()> repaint_cb_;
+    std::function<void()> light_repaint_cb_;
 
     shell::Win32ShellFileOperation shell_ops_;
     core::FileOperationCoordinator coordinator_;
@@ -479,6 +488,8 @@ private:
 
     std::atomic<uint64_t> folder_size_gen_{0};
     std::atomic<bool> shutting_down_{false};
+    std::mutex pending_sizes_mutex_;
+    std::unordered_map<std::string, core::FolderSizeSnapshot> pending_folder_sizes_;
 
     std::string status_message_ = "Ready";
 

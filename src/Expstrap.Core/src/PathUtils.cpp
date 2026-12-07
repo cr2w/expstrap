@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <unordered_set>
+#include <cwchar>
 
 #if defined(_WIN32)
   #ifndef WIN32_LEAN_AND_MEAN
@@ -14,6 +15,9 @@
     #define NOMINMAX
   #endif
   #include <windows.h>
+  #include <objbase.h>   // CoTaskMemFree
+  #include <shlobj.h>    // SHGetKnownFolderPath
+  #include <shellapi.h>  // ExpandEnvironmentStringsW (windows.h usually provides it)
 #endif
 
 namespace expstrap::core {
@@ -222,16 +226,126 @@ std::string PathUtils::expand_env_vars(std::string_view input, EnvLookupFn looku
     return out;
 }
 
+namespace {
+
+/// Well-known KNOWNFOLDERID GUIDs (inline initializers: consistent across MSVC and MinGW).
+struct KnownFolderGuid {
+    unsigned long a; unsigned short b, c; unsigned char d[8];
+};
+
+struct KnownFolderSpec {
+    KnownFolderGuid guid;
+    const wchar_t* reg_value;   // HKCU\...\User Shell Folders fallback value name (L"" = no registry fallback)
+    const char* fallback_sub;   // last-resort subfolder under the profile dir (en-US names; L"" = profile root itself)
+};
+
+constexpr KnownFolderSpec kKfDesktop        = {{0xB4BFCC3A, 0xDB2C, 0x424C, {0xB0,0x29,0x7F,0xE9,0x9A,0x87,0xC6,0x41}}, L"Desktop",                            "Desktop"};
+constexpr KnownFolderSpec kKfDownloads      = {{0x374DE290, 0x123F, 0x4565, {0x91,0x64,0x39,0xC4,0x92,0x5E,0x46,0x7B}}, L"{374DE290-123F-4565-9164-39C4925E467B}", "Downloads"};
+constexpr KnownFolderSpec kKfDocuments      = {{0xFDD39AD0, 0x238F, 0x46AF, {0xAD,0xB4,0x6C,0x85,0x48,0x03,0x69,0xC7}}, L"Personal",                            "Documents"};
+constexpr KnownFolderSpec kKfPictures       = {{0x33E28130, 0x4E1E, 0x4676, {0x83,0x5A,0x98,0x39,0x5C,0x3B,0xC3,0xBB}}, L"My Pictures",                         "Pictures"};
+constexpr KnownFolderSpec kKfMusic          = {{0x4BD8D571, 0x6D19, 0x48D3, {0xBE,0x97,0x42,0x22,0x20,0x08,0x0E,0x43}}, L"My Music",                            "Music"};
+constexpr KnownFolderSpec kKfVideos         = {{0x18989B1D, 0x99B5, 0x455B, {0x84,0x1C,0xAB,0x7C,0x74,0xE4,0xDD,0xFC}}, L"My Video",                            "Videos"};
+constexpr KnownFolderSpec kKfProfile        = {{0x5E6C858F, 0x0E22, 0x4760, {0xBA,0x60,0x37,0xEA,0x49,0xF0,0x8A,0xD4}}, L"",                                  ""};
+constexpr KnownFolderSpec kKfRoamingAppData = {{0x3EB685DB, 0x65F9, 0x4CF6, {0xA0,0x03,0xEB,0xEF,0xA1,0x73,0x43,0xC5}}, L"AppData",                     "AppData\\Roaming"};
+constexpr KnownFolderSpec kKfLocalAppData   = {{0xF1B32785, 0x6FBA, 0x4FCF, {0x9D,0x55,0x7B,0x8E,0x7F,0x15,0x70,0x91}}, L"Local AppData",               "AppData\\Local"};
+constexpr KnownFolderSpec kKfStartup        = {{0xB97D20B7, 0x8E2F, 0x49F7, {0xD8,0x1B,0x99,0x70,0xC1,0x07,0x6F,0x56}}, L"Startup",                     "AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"};
+
+#if defined(_WIN32)
+std::string narrow_wide_utf8(const wchar_t* w) {
+    if (!w) return {};
+    const int len = static_cast<int>(wcslen(w));
+    if (len == 0) return {};
+    const int needed = WideCharToMultiByte(CP_UTF8, 0, w, len, nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) return {};
+    std::string out(static_cast<size_t>(needed), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w, len, out.data(), needed, nullptr, nullptr);
+    return out;
+}
+
+std::string expand_win_env(const wchar_t* raw) {
+    wchar_t expanded[2048]{};
+    if (ExpandEnvironmentStringsW(raw, expanded, 2048) == 0) return {};
+    return narrow_wide_utf8(expanded);
+}
+
+/// HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders fallback
+/// (covers custom/redirected drives and localized Windows installs).
+std::string read_user_shell_folder(const wchar_t* value_name) {
+    if (!value_name || !*value_name) return {};
+    HKEY hk = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders",
+                      0, KEY_READ, &hk) != ERROR_SUCCESS) {
+        return {};
+    }
+    wchar_t raw[2048]{};
+    DWORD cb = sizeof(raw);
+    DWORD type = 0;
+    std::string out;
+    if (RegQueryValueExW(hk, value_name, nullptr, &type, reinterpret_cast<LPBYTE>(raw), &cb) == ERROR_SUCCESS) {
+        raw[2047] = L'\0';
+        out = expand_win_env(raw);
+    }
+    RegCloseKey(hk);
+    return out;
+}
+
+#endif // defined(_WIN32)
+
+/// Resolve the REAL known folder (redirected / OneDrive-KFM / localized Windows).
+/// Only if every API failed does it fall back to a profile-relative guess.
+std::string resolve_known_folder(const KnownFolderSpec& spec, const std::string& profile_base) {
+#if defined(_WIN32)
+    const GUID guid = {spec.guid.a, spec.guid.b, spec.guid.c,
+                       {spec.guid.d[0], spec.guid.d[1], spec.guid.d[2], spec.guid.d[3],
+                        spec.guid.d[4], spec.guid.d[5], spec.guid.d[6], spec.guid.d[7]}};
+    PWSTR kf_path = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(guid, 0, nullptr, &kf_path)) && kf_path) {
+        std::string out = narrow_wide_utf8(kf_path);
+        CoTaskMemFree(kf_path);
+        if (!out.empty()) return PathUtils::normalize_windows_path(out);
+    }
+    std::string out = read_user_shell_folder(spec.reg_value);
+    if (!out.empty()) return PathUtils::normalize_windows_path(out);
+#else
+    (void)spec;
+#endif
+    if (profile_base.empty()) return {};
+    if (spec.fallback_sub[0] == '\0') return profile_base;
+    return PathUtils::normalize_windows_path(profile_base + "\\" + spec.fallback_sub);
+}
+
+std::string profile_directory_fallback() {
+#if defined(_WIN32)
+    const GUID guid = {kKfProfile.guid.a, kKfProfile.guid.b, kKfProfile.guid.c,
+                       {kKfProfile.guid.d[0], kKfProfile.guid.d[1], kKfProfile.guid.d[2], kKfProfile.guid.d[3],
+                        kKfProfile.guid.d[4], kKfProfile.guid.d[5], kKfProfile.guid.d[6], kKfProfile.guid.d[7]}};
+    PWSTR kf_path = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(guid, 0, nullptr, &kf_path)) && kf_path) {
+        std::string out = narrow_wide_utf8(kf_path);
+        CoTaskMemFree(kf_path);
+        if (!out.empty()) return PathUtils::normalize_windows_path(out);
+    }
+    wchar_t buf[1024]{};
+    const DWORD n = GetEnvironmentVariableW(L"USERPROFILE", buf, 1024);
+    if (n > 0 && n < 1024) return PathUtils::normalize_windows_path(narrow_wide_utf8(buf));
+    return "C:\\Users\\Public";
+#else
+    const char* home = std::getenv("HOME");
+    return home ? std::string(home) : std::string(".");
+#endif
+}
+
+} // namespace
+
 std::string PathUtils::resolve_shell_uri(std::string_view input, std::string_view user_profile_dir) {
     const std::string_view trimmed = trim_sv(input);
     const std::string lower = to_lower_ascii(trimmed);
     const std::string base = user_profile_dir.empty()
-        ? "C:\\Users\\Default"
+        ? profile_directory_fallback()
         : normalize_windows_path(user_profile_dir);
 
-    auto join_profile = [&](std::string_view sub) {
-        return normalize_windows_path(base + "\\" + std::string(sub));
-    };
+    auto known = [&](const KnownFolderSpec& spec) { return resolve_known_folder(spec, base); };
 
     if (lower == "home" || lower == "home:" || lower == "shell:home") {
         return "shell:Home";
@@ -249,16 +363,16 @@ std::string PathUtils::resolve_shell_uri(std::string_view input, std::string_vie
 
     if (lower.rfind("shell:", 0) == 0) {
         const std::string key = lower.substr(6);
-        if (key == "desktop") return join_profile("Desktop");
-        if (key == "downloads" || key == "{374de290-123f-4565-9164-39c4925e467b}") return join_profile("Downloads");
-        if (key == "personal" || key == "documents") return join_profile("Documents");
-        if (key == "mypictures" || key == "pictures") return join_profile("Pictures");
-        if (key == "mymusic" || key == "music") return join_profile("Music");
-        if (key == "myvideo" || key == "videos") return join_profile("Videos");
-        if (key == "profile" || key == "usersfilesfolder") return base;
-        if (key == "appdata") return join_profile("AppData\\Roaming");
-        if (key == "local appdata" || key == "localappdata") return join_profile("AppData\\Local");
-        if (key == "startup") return join_profile("AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup");
+        if (key == "desktop") return known(kKfDesktop);
+        if (key == "downloads" || key == "{374de290-123f-4565-9164-39c4925e467b}") return known(kKfDownloads);
+        if (key == "personal" || key == "documents") return known(kKfDocuments);
+        if (key == "mypictures" || key == "pictures") return known(kKfPictures);
+        if (key == "mymusic" || key == "music") return known(kKfMusic);
+        if (key == "myvideo" || key == "videos") return known(kKfVideos);
+        if (key == "profile" || key == "usersfilesfolder") return known(kKfProfile);
+        if (key == "appdata") return known(kKfRoamingAppData);
+        if (key == "local appdata" || key == "localappdata") return known(kKfLocalAppData);
+        if (key == "startup") return known(kKfStartup);
         return std::string(trimmed);
     }
 

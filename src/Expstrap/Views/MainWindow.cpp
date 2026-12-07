@@ -23,6 +23,7 @@ namespace {
 
 constexpr UINT WM_EXPSTRAP_FS_CHANGED = WM_APP + 42;
 constexpr UINT WM_EXPSTRAP_TRAY_EVENT = WM_APP + 43;
+constexpr UINT WM_EXPSTRAP_LIGHT_REPAINT = WM_APP + 44;
 constexpr UINT_PTR TIMER_SUBMENU_HOVER = 0xE571;
 constexpr UINT_PTR TIMER_PREVIEW_DEBOUNCE = 0xE572;
 constexpr int  HOTKEY_GLOBAL_SUMMON   = 0xE570;
@@ -183,6 +184,9 @@ bool MainWindow::create_and_show(int cmd_show, double* cold_start_ms_out) {
 
     vm_.set_window_handle(hwnd_, [this]() {
         if (hwnd_) PostMessageW(hwnd_, WM_EXPSTRAP_FS_CHANGED, 0, 0);
+    });
+    vm_.set_light_repaint_callback([this]() {
+        if (hwnd_) PostMessageW(hwnd_, WM_EXPSTRAP_LIGHT_REPAINT, 0, 0);
     });
 
     if (vm_.env().settings().always_on_top) {
@@ -740,6 +744,14 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_EXPSTRAP_FS_CHANGED: {
             vm_.refresh_current();
+            vm_.apply_pending_folder_sizes();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        }
+        case WM_EXPSTRAP_LIGHT_REPAINT: {
+            // Paint-only refresh: background work completed (thumbnails/folder sizes/search/checksums).
+            // Never re-enumerate the directory on this path.
+            vm_.apply_pending_folder_sizes();
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
         }
@@ -1308,16 +1320,16 @@ void MainWindow::render_pane(vm::TabState& pane, bool is_right_pane, float x, fl
             shell::RgbaIconBitmap thumb_bmp;
             bool got_bmp = false;
             if (entry.is_directory && vm_.env().settings().folder_composite_thumbnails && entry.full_path.find("://") == std::string::npos) {
-                got_bmp = vm_.thumbnails().load_folder_composite_thumbnail(entry.full_path, 64, thumb_bmp);
+                got_bmp = vm_.thumbnails().try_get_or_request_thumbnail_async(entry.full_path, 64, thumb_bmp, shell::ThumbnailPriority::Visible, true);
             } else if (!entry.is_directory && entry.full_path.find("://") == std::string::npos) {
-                got_bmp = vm_.thumbnails().load_image_thumbnail(entry.full_path, 72, thumb_bmp);
+                got_bmp = vm_.thumbnails().try_get_or_request_thumbnail_async(entry.full_path, 72, thumb_bmp, shell::ThumbnailPriority::Visible, false);
             }
 
             if (got_bmp) {
                 draw_bgra_bitmap(thumb_bmp, {rrect.left + (rw - 56.0f) * 0.5f, rrect.top + 6.0f, rrect.left + (rw + 56.0f) * 0.5f, rrect.top + 62.0f});
             } else {
                 shell::RgbaIconBitmap large_ico;
-                if (vm_.thumbnails().load_shell_icon(entry.full_path, entry.is_directory, large_ico, true) && large_ico.width > 0) {
+                if (vm_.thumbnails().get_icon_fast_or_async(entry.full_path, entry.is_directory, true, vm_.env().settings().icon_set, th.colors.accent, large_ico) && large_ico.width > 0) {
                     draw_bgra_bitmap(large_ico, {rrect.left + (rw - 44.0f) * 0.5f, rrect.top + 10.0f, rrect.left + (rw + 44.0f) * 0.5f, rrect.top + 54.0f});
                 } else {
                     draw_vector_icon(br, entry.is_directory ? "folder" : "file",
@@ -1335,7 +1347,7 @@ void MainWindow::render_pane(vm::TabState& pane, bool is_right_pane, float x, fl
         } else {
             // Details / List view: real cached BGRA shell icon + overlays (`SHGFI_ADDOVERLAYS`) — zero emoji!
             shell::RgbaIconBitmap ico;
-            if (vm_.thumbnails().load_shell_icon(entry.full_path, entry.is_directory, ico) && ico.width > 0) {
+            if (vm_.thumbnails().get_icon_fast_or_async(entry.full_path, entry.is_directory, false, vm_.env().settings().icon_set, th.colors.accent, ico) && ico.width > 0) {
                 const float iy = rrect.top + (row_h - 16.0f) * 0.5f;
                 draw_bgra_bitmap(ico, {x + 12.0f, iy, x + 28.0f, iy + 16.0f});
             } else {
@@ -1417,7 +1429,7 @@ void MainWindow::render_preview_pane(float x, float y, float w, float h) {
         && vm_.env().settings().preview_video;
     if ((pv.type == core::PreviewType::Image || video_pane_ok) && !pv.image_path.empty()) {
         shell::RgbaIconBitmap bmp;
-        if (vm_.thumbnails().load_image_thumbnail(pv.image_path, 256, bmp) && bmp.width > 0 && bmp.height > 0) {
+        if (vm_.thumbnails().try_get_or_request_thumbnail_async(pv.image_path, 256, bmp, shell::ThumbnailPriority::Visible, false) && bmp.width > 0 && bmp.height > 0) {
             const float max_w = w - 28.0f;
             const float scale = std::min(1.0f, max_w / static_cast<float>(bmp.width));
             const float dw = bmp.width * scale;
@@ -1532,7 +1544,7 @@ void MainWindow::render_quick_view_popup(float win_w, float win_h) {
 
     if (qv.data.type == core::PreviewType::Image) {
         shell::RgbaIconBitmap bmp;
-        if (vm_.thumbnails().load_image_thumbnail(qv.target_path, 512, bmp) && bmp.width > 0 && bmp.height > 0) {
+        if (vm_.thumbnails().try_get_or_request_thumbnail_async(qv.target_path, 512, bmp, shell::ThumbnailPriority::Visible, false) && bmp.width > 0 && bmp.height > 0) {
             const float fit = std::min((stage.right - stage.left - 16.0f) / bmp.width, (stage.bottom - stage.top - 16.0f) / bmp.height);
             const float dw = bmp.width * fit * qv.image_zoom;
             const float dh = bmp.height * fit * qv.image_zoom;
@@ -1548,7 +1560,7 @@ void MainWindow::render_quick_view_popup(float win_w, float win_h) {
                            {stage.left + 16.0f, stage.top + 20.0f, stage.right - 16.0f, stage.top + 48.0f});
         } else {
         shell::RgbaIconBitmap bmp;
-        if (vm_.thumbnails().load_image_thumbnail(qv.target_path, 384, bmp) && bmp.width > 0 && bmp.height > 0) {
+        if (vm_.thumbnails().try_get_or_request_thumbnail_async(qv.target_path, 384, bmp, shell::ThumbnailPriority::Visible, false) && bmp.width > 0 && bmp.height > 0) {
             const float fit = std::min((stage.right - stage.left - 16.0f) / bmp.width, (stage.bottom - stage.top - 64.0f) / bmp.height);
             const float dw = bmp.width * fit, dh = bmp.height * fit;
             const float ix = (stage.left + stage.right - dw) * 0.5f;

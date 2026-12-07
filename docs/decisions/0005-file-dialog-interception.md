@@ -1,6 +1,6 @@
 # ADR 0005: Overlay-Based File Dialog Interception (No Injection)
 
-- **Status:** Accepted (`v0.0.3-alpha`, EXPERIMENTAL)
+- **Status:** Accepted (`v0.0.3`, EXPERIMENTAL)
 - **Date:** 2026-12-07
 
 ## Context

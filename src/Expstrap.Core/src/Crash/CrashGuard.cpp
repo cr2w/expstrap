@@ -310,7 +310,7 @@ std::filesystem::path CrashCoordinator::write_crash_file(const CrashReportInfo& 
     char hdr[512];
     std::snprintf(hdr, sizeof(hdr),
                   "================================================================================\n"
-                  "expstrap 0.0.3-alpha Crash Report\n"
+                  "expstrap 0.0.3 Crash Report\n"
                   "Timestamp (UTC) : %s\n"
                   "Exception Code  : 0x%08X\n"
                   "Fault Address   : 0x%016llX\n"

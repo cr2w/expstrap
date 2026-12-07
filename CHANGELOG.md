@@ -5,7 +5,9 @@ All notable changes to `expstrap` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.0.3] - 2026-12-07
+
+Stable release superseding `0.0.3-alpha` (same date). Ships everything from `0.0.3-alpha` plus the stability, startup-weight, Quick Access and picker-delivery fixes below.
 
 ### Fixed
 - **Startup weight (\"weighs a lot immediately\"):** expstrap no longer recursively indexes the entire user profile in a detached thread on first launch (and no longer loads a potentially stale `search.idx`). Searches stay fully functional via Tier 2 (Windows SystemIndex) / Tier 3 (on-demand indexing of the searched folder, cancellable) or the LiveWalk tier. The grid's `2×2` folder-composite thumbnails and all `Grid`/`Tiles`/`Details` icons are now decoded strictly off the UI thread (`Visible`-priority async jobs, cache-first); missing thumbnails paint a vector placeholder and repaint when ready — the UI never blocks on `IThumbnailProvider`/WIC or the thumb worker's named-pipe RPC (1500 ms / 450 ms timeouts) anymore.

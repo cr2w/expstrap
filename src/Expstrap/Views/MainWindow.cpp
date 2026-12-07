@@ -1959,7 +1959,7 @@ void MainWindow::render_settings_window(ID2D1SolidColorBrush* br, float win_w, f
         }
         cy += 174.0f;
     } else if (sui.search_query.empty() && active_sec_name == "About") {
-        draw_utf8_text(rt_, fmt_title_, br, th.colors.text_primary, "expstrap 0.0.3-alpha", {body.left, cy, body.right, cy + 30.0f});
+        draw_utf8_text(rt_, fmt_title_, br, th.colors.text_primary, "expstrap 0.0.3", {body.left, cy, body.right, cy + 30.0f});
         cy += 34.0f;
         draw_utf8_text(rt_, fmt_body_, br, th.colors.text_secondary,
                        "Portable native C++20 / Direct2D Windows file explorer  |  Zero telemetry  |  Out-of-process shell sandbox",

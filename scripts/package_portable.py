@@ -5,6 +5,8 @@ Stages and packages the self-contained portable expstrap distribution (v0.0.3-al
 expstrap-<version>-win-<arch>/
 ├─ expstrap.exe
 ├─ expstrap-thumbsvc.exe
+├─ expstrap-fdt.dll   (EXPERIMENTAL dialog-injection payload; loaded only when the user enables
+│                      Settings → Integration → "Replace Open/Save File Dialogs via Injection")
 ├─ expstrap/
 │  └─ data/
 │     ├─ contextmenu.json
@@ -141,6 +143,9 @@ Quick Start:
   3. No installer, no admin privileges, and zero mandatory Registry writes.
   4. All settings, 14 JSON themes, keybindings, folder templates, custom
      context menus, cache, and logs live inside expstrap/data/.
+  5. expstrap-fdt.dll is shipped but INERT: it loads only if you opt into
+     Settings -> Integration -> "Replace Open/Save File Dialogs via Injection"
+     (EXPERIMENTAL, off by default). See docs/file-picker.md.
 
 Key Shortcuts:
   Ctrl+,                Full Settings window (12 sections + search)
@@ -215,9 +220,10 @@ def main() -> int:
     for d in (themes_dir, plugins_dir, logs_dir):
         d.mkdir(parents=True, exist_ok=True)
 
-    # 1. Copy expstrap.exe + expstrap-thumbsvc.exe
+    # 1. Copy expstrap.exe + expstrap-thumbsvc.exe + expstrap-fdt.dll (EXPERIMENTAL payload, inert unless enabled)
     shutil.copy2(find_artifact(bin_dir, "expstrap.exe"), stage_root / "expstrap.exe")
     shutil.copy2(find_artifact(bin_dir, "expstrap-thumbsvc.exe"), stage_root / "expstrap-thumbsvc.exe")
+    shutil.copy2(find_artifact(bin_dir, "expstrap-fdt.dll"), stage_root / "expstrap-fdt.dll")
 
     # 2. Seed contextmenu.json (including nested submenu example)
     (data_dir / "contextmenu.json").write_text(json.dumps(SEEDED_CONTEXT_MENU, indent=2) + "\n", encoding="utf-8")
@@ -296,6 +302,8 @@ def main() -> int:
         "- **Fixed File, Folder, Drive, Grid & App Icons:** Upgraded `expstrap-thumbsvc` icon extraction to use Windows 11 `IShellItemImageFactory` (`SIIGBF_ICONONLY`) + 32-bit DIB `DrawIconEx` alpha rendering, separated per-path cache keys for `.exe`/`.lnk`/`.ico`/`.url`/drives from extension keys, added safe zero-I/O `SHGFI_USEFILEATTRIBUTES` fallback so transient worker timeouts never cache blank badges, rendered crisp Direct2D vector navigation glyphs, and embedded a multi-size `expstrap.ico` Win32 icon resource.",
         "- **First-Class Explorer Replacement (`Win+E`, Folders & `explorer.exe`) in Settings (`Ctrl+,`):** Added a prominent **Explorer Replacement** section + General quick-jump hero card with live status, zero-admin native Windows 10/11 `HKCU` `OpenNewWindow` CLSID `Win+E` override (works even when `expstrap.exe` is closed!), `Directory` + `Folder` + `Drive` shell verbs, optional UAC-elevated `explorer.exe` IFEO `--ifeo-shim` (`DEBUG_ONLY_THIS_PROCESS` shell pass-through), and 1-click **Restore Windows Defaults**.",
         "- **Out-of-Process Crash Isolation, Cascading Submenus, Multi-Rename (`Ctrl+Shift+R`) & 14 Themes:** Sandboxed thumbnail/codec worker (`expstrap-thumbsvc.exe`), `<30 ms` cascading shell/JSON context menus, regex batch rename with `Ctrl+Z` Undo, inline `.zip`/`.7z`/`.tar`/`.rar` + `sftp://`/`mtp://` VFS, and 14 hand-crafted JSON themes.",
+        "- **EXPERIMENTAL System-Wide Open/Save Dialog Replacement — two independent modes (`Ctrl+,` → Integration):** (1) `integration.file_dialogs` (Method 1): `SetWinEventHook`-based overlay, zero foreign-process code; (2) `integration.file_dialogs_injection` (NEW, Method 2): a global `WH_GETMESSAGE` hook loads `expstrap-fdt.dll` into GUI processes, answering `CoCreateInstance(CLSID_FileOpenDialog/FileSaveDialog)` and `comdlg32!GetOpenFileNameW/GetSaveFileNameW` with expstrap via IAT detours (no remote threads, no code relocation); scoped via `integration.file_dialog_scope` (`open-and-save`/`open-only`/`save-only`), fail-safe to native dialogs on any error, elevated apps never hooked (UIPI), works while expstrap runs (`expstrap --fdt-hook` for a headless hook). Both off by default; Windows 10 & 11 only.",
+        "- **Video / Audio / Font Quick View & Preview Pane Upgrade:** the legacy catch-all `AudioVideo` preview type is now dispatched as three distinct first-class types — `Video` (out-of-proc poster frame + codec/resolution metadata), `Audio` (48-bar amplitude waveform visualizer), and `Font` (pangram specimen incl. a Cyrillic sample, rendered in the pane and in Quick View) — honoring the `previewVideo` / `previewAudioWaveform` / `previewFonts` settings, and the Quick View footer scrub bar now activates for all media kinds.",
         "",
         "### SHA-256 Checksums",
         "```text",

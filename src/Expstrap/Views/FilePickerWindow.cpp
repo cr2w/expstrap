@@ -249,7 +249,44 @@ std::vector<std::string> selected_full_paths(PickerState* state) {
     return out;
 }
 
+std::string pipe_line_safe(const std::string& in) {
+    std::string out;
+    out.reserve(in.size());
+    for (const unsigned char ch : in) {
+        if (ch == '\n' || ch == '\r') out += ' ';
+        else out += static_cast<char>(ch);
+    }
+    return out;
+}
+
+void write_pipe_ok(PickerState* state, const std::vector<std::string>& utf8_paths) {
+    const HANDLE hPipe = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(state->opts.pipe_handle));
+    if (!hPipe || hPipe == INVALID_HANDLE_VALUE) return;
+    std::string payload = "OK\n";
+    payload += pipe_line_safe(state->current_dir_utf8);
+    payload += '\n';
+    for (const auto& p : utf8_paths) { payload += pipe_line_safe(p); payload += '\n'; }
+    DWORD written = 0;
+    WriteFile(hPipe, payload.data(), static_cast<DWORD>(payload.size()), &written, nullptr);
+    CloseHandle(hPipe);
+}
+
+void write_pipe_cancel(PickerState* state) {
+    const HANDLE hPipe = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(state->opts.pipe_handle));
+    if (!hPipe || hPipe == INVALID_HANDLE_VALUE) return;
+    const char payload[] = "CANCEL\n";
+    DWORD written = 0;
+    WriteFile(hPipe, payload, static_cast<DWORD>(sizeof(payload) - 1), &written, nullptr);
+    CloseHandle(hPipe);
+}
+
 void deliver_to_parent_and_close(HWND hwnd, PickerState* state, const std::vector<std::string>& utf8_paths) {
+    if (state->opts.pipe_handle != 0) {
+        write_pipe_ok(state, utf8_paths);
+        state->exit_code = 42;
+        DestroyWindow(hwnd);
+        return;
+    }
     const HWND parent = reinterpret_cast<HWND>(state->opts.parent_hwnd);
     if (parent && IsWindow(parent)) {
         state->exit_code = 42;
@@ -280,6 +317,12 @@ void deliver_to_parent_and_close(HWND hwnd, PickerState* state, const std::vecto
 }
 
 void cancel_and_close(HWND hwnd, PickerState* state) {
+    if (state->opts.pipe_handle != 0) {
+        write_pipe_cancel(state);
+        state->exit_code = 43;
+        DestroyWindow(hwnd);
+        return;
+    }
     const HWND parent = reinterpret_cast<HWND>(state->opts.parent_hwnd);
     if (parent && IsWindow(parent)) {
         SendMessageW(parent, WM_CLOSE, 0, 0); // host app treats the dialog as cancelled
@@ -640,10 +683,12 @@ int run_file_picker_window(const FilePickerOptions& opts) {
         ? win::utf8_to_wide(opts.title) + L" — expstrap Picker"
         : (opts.kind == expstrap::shell::FileDialogKind::Save ? L"Save As — expstrap Picker" : L"Open — expstrap Picker");
 
+    const HWND owner = (opts.pipe_handle != 0 && opts.parent_hwnd != 0)
+        ? reinterpret_cast<HWND>(static_cast<uintptr_t>(opts.parent_hwnd)) : nullptr;
     HWND hwnd = CreateWindowExW(WS_EX_APPWINDOW, kClassName, wtitle.c_str(),
                                 WS_OVERLAPPEDWINDOW | WS_VISIBLE,
                                 origin_x, origin_y, width, height,
-                                nullptr, nullptr, GetModuleHandleW(nullptr), &state);
+                                owner, nullptr, GetModuleHandleW(nullptr), &state);
     if (!hwnd) {
         if (com_ok && com_hr != RPC_E_CHANGED_MODE) CoUninitialize();
         return 3;

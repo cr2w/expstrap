@@ -244,6 +244,7 @@ public:
     // EXPERIMENTAL (§5): apply integration.file_dialogs / integration.file_dialog_scope —
     // start or stop the SetWinEventHook picker interceptor (no-op off Windows).
     void sync_file_picker_interceptor();
+    void sync_file_dialog_injection();
 
     // Dual-pane support (F3 + synchronized navigation §4.3)
     bool is_dual_pane() const noexcept { return dual_pane_; }

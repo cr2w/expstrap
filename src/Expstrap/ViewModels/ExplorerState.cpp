@@ -1,6 +1,7 @@
 #include "ExplorerState.hpp"
 #include "../Shell/WinUtils.hpp"
 #include "../Shell/FilePickerInterceptor.hpp"
+#include "../Shell/FileDialogInjection.hpp"
 #include "Expstrap/Core/UnicodeText.hpp"
 
 #include <algorithm>
@@ -131,6 +132,10 @@ void MainViewModel::initialize_startup(std::string_view cli_folder) {
     }
 
     rebuild_sidebar();
+
+    // §5: hooks are runtime-only, so persisted EXPERIMENTAL picker settings must be re-applied at launch.
+    sync_file_picker_interceptor();
+    sync_file_dialog_injection();
 
     // First-run non-modal setup overlay on the Home page
     if (!env_.settings().first_run_completed) {
@@ -1588,6 +1593,21 @@ void MainViewModel::sync_file_picker_interceptor() {
         env_.settings().file_dialog_scope);
 }
 
+void MainViewModel::sync_file_dialog_injection() {
+    // EXPERIMENTAL §5 (Method 2): no-op off Windows; needs expstrap-fdt.dll next to the executable.
+    const bool want = env_.settings().replace_file_dialogs_injection;
+    if (!shell::FileDialogInjection::instance().sync_with_settings(want) && want) {
+        const std::string why = shell::FileDialogInjection::instance().last_error();
+        env_.logger().log("WARN", "FileDialogInjection", "Injection mode could not be enabled: " + why);
+        if (overlay_ == ActiveOverlay::SettingsWindow) {
+            settings_ui_.banner_note = "Injection mode could not be enabled: " + why;
+        }
+        // Reflect reality in the persisted setting (the hook is definitively not active).
+        env_.settings().replace_file_dialogs_injection = false;
+        env_.save_settings();
+    }
+}
+
 void MainViewModel::apply_setting_mutation(std::string_view setting_id) {
     // §1.5: toggle/cycle the setting via the catalog, persist, and apply side effects.
     core::SettingsCatalog::cycle_or_toggle(env_.settings(), setting_id);
@@ -1606,6 +1626,10 @@ void MainViewModel::apply_setting_mutation(std::string_view setting_id) {
     if (setting_id == "integration.file_dialogs" || setting_id == "integration.file_dialog_scope") {
         // EXPERIMENTAL §5: start/stop the SetWinEventHook picker interceptor immediately.
         sync_file_picker_interceptor();
+    }
+    if (setting_id == "integration.file_dialogs_injection") {
+        // EXPERIMENTAL §5 (Method 2): register/unregister the global WH_GETMESSAGE hook immediately.
+        sync_file_dialog_injection();
     }
     if (repaint_cb_) repaint_cb_();
 }
@@ -1755,9 +1779,11 @@ void MainViewModel::restore_windows_explorer_defaults() {
     env_.settings().background_tray_mode          = false;
     env_.settings().system_ifeo_redirect          = false;
     env_.settings().replace_file_dialogs          = false;  // §5 EXPERIMENTAL picker override disabled too
+    env_.settings().replace_file_dialogs_injection = false;  // §5 EXPERIMENTAL injection hook disabled too
     env_.settings().file_dialog_scope             = "open-and-save";
     env_.save_settings();
-    sync_file_picker_interceptor();                          // stop the hook immediately
+    sync_file_picker_interceptor();                          // stop the Method 1 hook immediately
+    shell::FileDialogInjection::instance().unregister_hook(); // stop the Method 2 hook immediately
     refresh_integration_status();
     settings_ui_.banner_note = "Restored 100% clean Windows File Explorer defaults (Win+E, Folders, and explorer.exe).";
     status_message_ = "Restored Windows File Explorer defaults";

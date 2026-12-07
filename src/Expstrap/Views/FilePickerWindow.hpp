@@ -25,6 +25,11 @@ struct FilePickerOptions {
     std::string filter_text;         // raw "Files of type" text, e.g. "PNG images (*.png)"
     std::string default_name;        // prefill for the filename edit (Save dialogs)
     std::string title;               // intercepted dialog caption (used for window title)
+    /// EXPERIMENTAL (Method 2): when non-zero, this is the inherited write-end handle of a pipe created by the
+    /// injecting `expstrap-fdt.dll`. On OK the picker writes "OK\n<current_dir>\n<path1>\n…\n" (UTF-8, paths
+    /// separated by newlines, unsafe characters sanitized) and on cancel "CANCEL\n". Nothing is written back
+    /// into any intercepted dialog in this mode.
+    uint64_t pipe_handle = 0;
 };
 
 /// @summary Run the modal picker. Exit codes: 0 = window closed without a decision; 2 = non-Windows

@@ -1224,6 +1224,7 @@ bool AppSettings::from_json_string(std::string_view text, AppSettings& out, std:
     s.background_tray_mode            = root.get_bool("backgroundTrayMode", false);
     s.system_ifeo_redirect            = root.get_bool("systemIfeoRedirect", false);
     s.replace_file_dialogs            = root.get_bool("replaceFileDialogs", false);
+    s.replace_file_dialogs_injection  = root.get_bool("replaceFileDialogsInjection", false);
     s.file_dialog_scope               = root.get_string("fileDialogScope", "open-and-save");
     s.dual_pane                       = root.get_bool("dualPane", false);
     s.always_on_top                   = root.get_bool("alwaysOnTop", false);
@@ -1380,6 +1381,7 @@ std::string AppSettings::to_json_string(int indent) const {
     root["backgroundTrayMode"]         = background_tray_mode;
     root["systemIfeoRedirect"]         = system_ifeo_redirect;
     root["replaceFileDialogs"]         = replace_file_dialogs;
+    root["replaceFileDialogsInjection"] = replace_file_dialogs_injection;
     root["fileDialogScope"]            = file_dialog_scope;
     root["dualPane"]                   = dual_pane;
     root["alwaysOnTop"]                = always_on_top;

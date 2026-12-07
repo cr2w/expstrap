@@ -345,6 +345,10 @@ struct AppSettings {
     bool replace_file_dialogs         = false;
     /// EXPERIMENTAL scope selector: "open-and-save" (default), "open-only", or "save-only".
     std::string file_dialog_scope     = "open-and-save";
+    /// EXPERIMENTAL (§5, Method 2): register a global WH_GETMESSAGE hook so `expstrap-fdt.dll` is loaded
+    /// into GUI processes and interposes Open/Save dialog creation (COM CLSIDs + comdlg32 W functions)
+    /// via IAT detours — no remote threads, no code relocation. Off by default; alternative to Method 1.
+    bool replace_file_dialogs_injection = false;
 
     // 11. Advanced & Crash Diagnostics
     bool logging_enabled              = true;

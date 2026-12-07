@@ -6,6 +6,7 @@ add_library(ExpstrapRuntime STATIC
     Shell/ShellContextMenu.cpp
     Shell/ThumbnailCache.cpp
     Shell/FilePickerInterceptor.cpp
+    Shell/FileDialogInjection.cpp
     Services/PortableEnvironment.cpp
     Services/PluginHost.cpp
     ViewModels/ExplorerState.cpp
@@ -55,6 +56,22 @@ if (MSVC)
     target_compile_options(ExpstrapRuntime PRIVATE /W3 /utf-8 /EHsc)
 else()
     target_compile_options(ExpstrapRuntime PRIVATE -Wall -Wextra -Werror -Wno-unused-parameter)
+endif()
+
+# EXPERIMENTAL (Method 2): expstrap-fdt.dll — loaded at runtime by expstrap.exe (never linked);
+# installed into GUI processes by the OS via SetWindowsHookExW(WH_GETMESSAGE, global).
+if (WIN32)
+    add_library(expstrap-fdt SHARED Fdt/fdt_main.cpp Assets/expstrap-fdt.rc)
+    set_target_properties(expstrap-fdt PROPERTIES
+        OUTPUT_NAME "expstrap-fdt"
+        PREFIX ""
+    )
+    target_compile_definitions(expstrap-fdt PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+    if (MSVC)
+        target_compile_definitions(expstrap-fdt PRIVATE _CRT_SECURE_NO_WARNINGS)
+        target_compile_options(expstrap-fdt PRIVATE /W3 /utf-8 /EHa)
+    endif()
+    target_link_libraries(expstrap-fdt PRIVATE comdlg32 shell32 ole32 uuid shlwapi psapi advapi32)
 endif()
 
 # Main executable: expstrap (.exe on Windows)

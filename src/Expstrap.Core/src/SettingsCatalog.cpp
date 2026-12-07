@@ -425,6 +425,7 @@ const std::vector<SettingDescriptor>& SettingsCatalog::all_descriptors() {
         {"integration.hotkey_chord",    "Integration", "Global Summon Hotkey Chord",  "Chord used when Summon Hotkey is enabled", SettingControlKind::Choice, {"Win+Shift+E", "Ctrl+Alt+E", "Alt+`"}},
         {"integration.file_dialogs",    "Integration", "Replace Open/Save File Dialogs (EXPERIMENTAL)", "EXPERIMENTAL, off by default, Windows 10 & 11: re-open system file pickers (browsers, Office, desktop apps) in expstrap via SetWinEventHook — no DLL injection, no API hooks inside foreign processes. Works while expstrap (or `expstrap --picker-hook`) is running. Unhooks instantly when disabled", SettingControlKind::Toggle, {}},
         {"integration.file_dialog_scope", "Integration", "File Picker Interception Scope", "EXPERIMENTAL: which system file dialogs expstrap hijacks (requires the file dialog override above)", SettingControlKind::Choice, {"open-and-save", "open-only", "save-only"}},
+        {"integration.file_dialogs_injection", "Integration", "Replace Open/Save File Dialogs via Injection (EXPERIMENTAL)", "EXPERIMENTAL, off by default, Windows 10 & 11: a global WH_GETMESSAGE hook loads expstrap-fdt.dll into GUI processes; it interposes the Open/Save dialog COM classes and comdlg32 W entry points with IAT detours (no remote threads, no code relocation) and answers them with expstrap. Any failure falls back to the native dialog; elevated apps are never affected (UIPI). Works while expstrap is running (or `expstrap --fdt-hook`). Alternative to the SetWinEventHook mode above — enabling both is pointless", SettingControlKind::Toggle, {}},
 
         // 11. Advanced (5)
         {"advanced.out_of_proc_guard",  "Advanced", "Run Shell Extensions Out of Process (Safety Lock)", "Master isolation toggle — turning OFF shows native crash risk warning", SettingControlKind::Toggle, {}},
@@ -570,6 +571,7 @@ std::string SettingsCatalog::format_value(const AppSettings& s, std::string_view
     if (id == "integration.global_hotkey")   return yn(s.enable_global_hotkey);
     if (id == "integration.hotkey_chord")    return s.global_hotkey;
     if (id == "integration.file_dialogs")    return yn(s.replace_file_dialogs);
+    if (id == "integration.file_dialogs_injection") return yn(s.replace_file_dialogs_injection);
     if (id == "integration.file_dialog_scope") return s.file_dialog_scope;
 
     if (id == "advanced.logging")            return yn(s.logging_enabled);
@@ -699,6 +701,7 @@ bool SettingsCatalog::set_value(AppSettings& s, std::string_view id, std::string
     if (id == "integration.global_hotkey")   { s.enable_global_hotkey = parse_bool_val(val); return true; }
     if (id == "integration.hotkey_chord")    { s.global_hotkey = val; return true; }
     if (id == "integration.file_dialogs")    { s.replace_file_dialogs = parse_bool_val(val); return true; }
+    if (id == "integration.file_dialogs_injection") { s.replace_file_dialogs_injection = parse_bool_val(val); return true; }
     if (id == "integration.file_dialog_scope") { s.file_dialog_scope = (val == "open-only" || val == "save-only") ? val : "open-and-save"; return true; }
 
     if (id == "advanced.logging")            { s.logging_enabled = parse_bool_val(val); return true; }

@@ -11,6 +11,7 @@
 #include "Services/PortableEnvironment.hpp"
 #include "Shell/WinUtils.hpp"
 #include "Shell/FilePickerInterceptor.hpp"
+#include "Shell/FileDialogInjection.hpp"
 #include "ViewModels/ExplorerState.hpp"
 #include "Views/MainWindow.hpp"
 #include "Views/FilePickerWindow.hpp"
@@ -138,6 +139,15 @@ void launch_real_explorer_bypassing_ifeo(const std::vector<std::string>& forward
 #endif
 
 #if defined(_WIN32)
+/// Ctrl+C / break / close handler for `--fdt-hook`: drops the global expstrap-fdt.dll hook, then exits.
+BOOL WINAPI fdt_hook_ctrl_handler(DWORD type) {
+    if (type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT || type == CTRL_CLOSE_EVENT) {
+        expstrap::shell::FileDialogInjection::instance().unregister_hook();
+        ExitProcess(0);
+    }
+    return FALSE;
+}
+
 /// Ctrl+C / break / close handler for `--picker-hook`: restores hidden intercepted dialogs, then exits.
 BOOL WINAPI picker_hook_ctrl_handler(DWORD type) {
     if (type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT || type == CTRL_CLOSE_EVENT) {
@@ -175,6 +185,28 @@ int app_main(const std::vector<std::string>& args, int cmd_show) {
         return expstrap::views::run_file_picker_window(picker);
     }
 
+    // §5 EXPERIMENTAL (Method 2): --fdt-pipe=<handle> renders the expstrap-native picker and reports the
+    // result back over an inherited pipe (the protocol spoken by the injected expstrap-fdt.dll) instead of
+    // writing back into a hidden native dialog. Standalone: no portable-env init, no D2D. The injector
+    // reads until pipe EOF, so the exit code only signals "delivered" (42) or "cancelled" (43).
+    for (size_t i = 1; i < args.size(); ++i) {
+        if (args[i].rfind("--fdt-pipe=", 0) != 0) continue;
+        expstrap::views::FilePickerOptions picker;
+        for (size_t j = 1; j < args.size(); ++j) {
+            const auto& a = args[j];
+            if (a.rfind("--fdt-pipe=", 0) == 0) picker.pipe_handle = std::strtoull(a.c_str() + 11, nullptr, 10);
+            else if (a == "--mode=save") picker.kind = expstrap::shell::FileDialogKind::Save;
+            else if (a == "--mode=open") picker.kind = expstrap::shell::FileDialogKind::Open;
+            else if (a.rfind("--parent-hwnd=", 0) == 0) picker.parent_hwnd = std::strtoull(a.c_str() + 14, nullptr, 10);
+            else if (a.rfind("--initial-dir=", 0) == 0) picker.initial_dir = a.substr(14);
+            else if (a.rfind("--filter=", 0) == 0) picker.filter_text = a.substr(9);
+            else if (a.rfind("--default-name=", 0) == 0) picker.default_name = a.substr(15);
+            else if (a.rfind("--title=", 0) == 0) picker.title = a.substr(8);
+        }
+        if (picker.pipe_handle == 0) return 2;
+        return expstrap::views::run_file_picker_window(picker);
+    }
+
     // §5 EXPERIMENTAL: --picker-hook runs a hook-only background process that intercepts system file
     // dialogs until killed (Ctrl+C / task kill). Useful when expstrap's main window is not open.
     for (size_t i = 1; i < args.size(); ++i) {
@@ -195,6 +227,30 @@ int app_main(const std::vector<std::string>& args, int cmd_show) {
             return static_cast<int>(msg.wParam);
 #else
             std::fprintf(stderr, "expstrap --picker-hook is only supported on Windows\n");
+            return 2;
+#endif
+        }
+    }
+
+    // §5 EXPERIMENTAL (Method 2): --fdt-hook keeps the global expstrap-fdt.dll WH_GETMESSAGE hook alive
+    // for as long as this background process runs (Ctrl+C / task kill to stop). Use this instead of the
+    // main expstrap window when the injection picker should work while expstrap itself is closed.
+    for (size_t i = 1; i < args.size(); ++i) {
+        if (args[i] == "--fdt-hook") {
+#if defined(_WIN32)
+            auto& host = expstrap::shell::FileDialogInjection::instance();
+            SetConsoleCtrlHandler(&fdt_hook_ctrl_handler, TRUE);
+            if (!host.sync_with_settings(true)) {
+                std::fprintf(stderr, "expstrap --fdt-hook: %s\n", host.last_error().c_str());
+                return 2;
+            }
+            std::fprintf(stdout, "expstrap --fdt-hook: injection file-dialog interception active. Ctrl+C to stop.\n");
+            MSG msg{};
+            while (GetMessageW(&msg, nullptr, 0, 0) > 0) {}
+            host.unregister_hook();
+            return static_cast<int>(msg.wParam);
+#else
+            std::fprintf(stderr, "expstrap --fdt-hook is only supported on Windows\n");
             return 2;
 #endif
         }

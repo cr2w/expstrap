@@ -93,6 +93,8 @@ std::vector<KeybindingSpec> KeybindingSpec::default_keybindings() {
         {"view:dual_pane",        "Toggle Dual-Pane Split",      "F3",           "F3"},
         {"view:toggle_sidebar",   "Toggle Navigation Sidebar",   "Ctrl+Shift+B", "Ctrl+Shift+B"},
         {"view:toggle_info",      "Toggle Right Info / Preview", "Space",        "Space"},
+        {"view:always_on_top",    "Toggle Always on Top",        "Ctrl+Shift+A", "Ctrl+Shift+A"},
+        {"view:focus_pane",       "Switch Dual-Pane Focus",      "F6",           "F6"},
         {"view:quick_view",       "Floating Quick Look Modal",   "Alt+Space",    "Alt+Space"},
         {"view:customize_mode",   "Toggle Customize Mode",       "Ctrl+Shift+I", "Ctrl+Shift+I"},
         {"file:new_folder",       "Create New Folder",           "Ctrl+Shift+N", "Ctrl+Shift+N"},
@@ -284,11 +286,12 @@ bool FolderTemplateRegistry::from_json_string(std::string_view text) {
 }
 
 // ---------------------------------------------------------------------------
-// SettingsCatalog (88 settings across all 12 sections — 100% wired & matrix-verified §1.5)
+// SettingsCatalog (one-page 'All Settings' view + per-section filtering — 100% wired & matrix-verified §1.5)
 // ---------------------------------------------------------------------------
 
 std::vector<std::string> SettingsCatalog::sections() {
     return {
+        "All Settings",  // §16 (0.0.5): one-page view of every setting; NOT a real section — search & descriptor filtering ignore it.
         "General",
         "Appearance",
         "Behavior",
@@ -317,7 +320,7 @@ const std::vector<SettingDescriptor>& SettingsCatalog::all_descriptors() {
         // 2. Appearance (25)
         {"appearance.theme",            "Appearance", "Active Theme",               "16 hand-crafted palettes plus OKLCH Adaptive Theme", SettingControlKind::Choice, {"ember", "dusk", "workbench", "deep-sea", "paper", "terminal", "windows-xp", "windows-98", "windows-7-aero", "macos-classic", "nord", "gruvbox-dark", "catppuccin-mocha", "solarized-dark", "tokyonight", "amoled", "adaptive"}},
         {"appearance.adaptive_seed",    "Appearance", "Adaptive Theme Seed Color",  "OKLCH perceptual primary hex color used when Active Theme is 'adaptive'", SettingControlKind::Choice, {"#D97706", "#3B82F6", "#10B981", "#E11D48", "#8B5CF6", "#0D9488", "#F59E0B"}},
-        {"appearance.adaptive_preset",  "Appearance", "Adaptive Theme Preset",      "Perceptual lightness/contrast target for Adaptive Theme", SettingControlKind::Choice, {"dark", "light", "high-contrast"}},
+        {"appearance.adaptive_preset",  "Appearance", "Adaptive Theme Variant",     "Adaptive generates matching light & dark variants from one seed color; 'auto' follows Windows light/dark mode", SettingControlKind::Choice, {"auto", "dark", "light", "high-contrast"}},
         {"appearance.accent_override",  "Appearance", "Custom Accent Override",     "Optional hex accent override applied on top of any theme (empty = theme default)", SettingControlKind::Choice, {"", "#E07A3F", "#38BDF8", "#34D399", "#F43F5E", "#FBBF24"}},
         {"appearance.font_override",    "Appearance", "UI Font Family Override",    "Custom DirectWrite font family (empty = theme typography)", SettingControlKind::Choice, {"", "Segoe UI Variable Text", "Segoe UI", "Inter", "Cascadia Code", "Consolas"}},
         {"appearance.font_size",        "Appearance", "UI Font Size Override",      "Base body font size in pt (0 = theme default)", SettingControlKind::Number, {"0", "12", "13", "14", "16"}},
@@ -346,6 +349,7 @@ const std::vector<SettingDescriptor>& SettingsCatalog::all_descriptors() {
         {"appearance.blinking_cursor",  "Appearance", "Blinking Address Cursor",    "Blink text caret in address bar, search, and terminal theme", SettingControlKind::Toggle, {}},
 
         // 3. Behavior (16)
+        {"updates.auto_check",          "General",   "Check for Updates on Startup", "One-time GitHub release check when expstrap opens; see About for in-app update", SettingControlKind::Toggle, {}},
         {"behavior.folders_first",      "Behavior", "Sort Folders Before Files",    "Keep directories grouped above files regardless of column", SettingControlKind::Toggle, {}},
         {"behavior.show_hidden",        "Behavior", "Show Hidden Files",            "Display items with FILE_ATTRIBUTE_HIDDEN", SettingControlKind::Toggle, {}},
         {"behavior.show_system",        "Behavior", "Show Protected OS Files",      "Display items with FILE_ATTRIBUTE_SYSTEM", SettingControlKind::Toggle, {}},
@@ -356,7 +360,6 @@ const std::vector<SettingDescriptor>& SettingsCatalog::all_descriptors() {
         {"behavior.recycle_bin",        "Behavior", "Delete to Recycle Bin",        "Send deleted files to Recycle Bin by default", SettingControlKind::Toggle, {}},
         {"behavior.confirm_perm_del",   "Behavior", "Ask Before Permanent Delete",  "Confirm Shift+Delete permanent file removal", SettingControlKind::Toggle, {}},
         {"behavior.multi_del_thresh",   "Behavior", "Multi-Delete Confirm Count",   "Warn when deleting at least N selected items", SettingControlKind::Number, {"3", "5", "10", "25"}},
-        {"behavior.middle_quick_view",  "Behavior", "Middle-Click Opens Quick View","Middle-click any image, video, audio, or text/LRC file for floating Quick View", SettingControlKind::Toggle, {}},
         {"behavior.space_action",       "Behavior", "Spacebar Action in File List", "Toggle right Info/Preview panel ('toggle-info'), open floating Quick Look ('quick-view'), or disable", SettingControlKind::Choice, {"toggle-info", "quick-view", "off"}},
         {"behavior.space_quick_view",   "Behavior", "Allow Spacebar Shortcut",      "Enable Spacebar shortcut when no text input has focus", SettingControlKind::Toggle, {}},
         {"behavior.type_to_search",     "Behavior", "Typing Starts Folder Search",  "Typing characters directly in a folder opens an inline search bar (Esc clears)", SettingControlKind::Toggle, {}},
@@ -420,7 +423,7 @@ const std::vector<SettingDescriptor>& SettingsCatalog::all_descriptors() {
         {"integration.context_verb",    "Integration", "Add 'Open in expstrap' Shell Verb","Add context menu entry on Windows folders & drives", SettingControlKind::Toggle, {}},
         {"integration.system_ifeo",     "Integration", "Redirect explorer.exe Launches (IFEO, Admin)", "Intercept direct explorer.exe <folder> invocations via safe --ifeo-shim (prompts UAC)", SettingControlKind::Toggle, {}},
         {"integration.tray_mode",       "Integration", "Persistent System Tray Icon", "Keep lightweight tray icon alive for instant background summon", SettingControlKind::Toggle, {}},
-        {"integration.always_on_top",   "Integration", "Always on Top Window",        "Pin expstrap above normal desktop windows", SettingControlKind::Toggle, {}},
+        {"integration.always_on_top",   "Integration", "Always on Top Window",        "Pin expstrap above normal desktop windows (off by default)", SettingControlKind::Toggle, {}},
         {"integration.global_hotkey",   "Integration", "Enable Summon Hotkey",        "Register secondary global summon hotkey", SettingControlKind::Toggle, {}},
         {"integration.hotkey_chord",    "Integration", "Global Summon Hotkey Chord",  "Chord used when Summon Hotkey is enabled", SettingControlKind::Choice, {"Win+Shift+E", "Ctrl+Alt+E", "Alt+`"}},
         {"integration.file_dialogs",    "Integration", "Replace Open/Save File Dialogs (EXPERIMENTAL)", "EXPERIMENTAL, off by default, Windows 10 & 11: re-open system file pickers (browsers, Office, desktop apps) in expstrap via SetWinEventHook — no DLL injection, no API hooks inside foreign processes. Works while expstrap (or `expstrap --picker-hook`) is running. Unhooks instantly when disabled", SettingControlKind::Toggle, {}},
@@ -435,7 +438,7 @@ const std::vector<SettingDescriptor>& SettingsCatalog::all_descriptors() {
         {"advanced.dual_pane",          "Advanced", "Dual-Pane Split View Active",    "Show side-by-side commander panes (F3)", SettingControlKind::Toggle, {}},
 
         // 12. About (2)
-        {"about.version",               "About", "expstrap Version",                 "0.0.4 (Portable x64 + ARM64)", SettingControlKind::Action, {}},
+        {"about.version",               "About", "expstrap Version",                 "0.0.5 (Portable x64 + ARM64)", SettingControlKind::Action, {}},
         {"about.license",               "About", "Open-Source License",              "MIT License — Copyright (c) 2026 shipri (Zero Telemetry)", SettingControlKind::Action, {}},
     };
     return kAll;
@@ -453,7 +456,8 @@ std::vector<SettingDescriptor> SettingsCatalog::filter_descriptors(
                 contains_ci(d.id, search_query)) {
                 out.push_back(d);
             }
-        } else if (section_filter.empty() || d.section == section_filter) {
+        } else if (section_filter.empty() || section_filter == "All Settings" || d.section == section_filter) {
+            // "All Settings" (§16): synthetic first tab — every descriptor, no section filter.
             out.push_back(d);
         }
     }
@@ -509,7 +513,6 @@ std::string SettingsCatalog::format_value(const AppSettings& s, std::string_view
     if (id == "behavior.recycle_bin")        return yn(s.delete_to_recycle_bin);
     if (id == "behavior.confirm_perm_del")   return yn(s.ask_before_permanent_delete);
     if (id == "behavior.multi_del_thresh")   return std::to_string(s.multi_delete_confirm_threshold);
-    if (id == "behavior.middle_quick_view")  return yn(s.middle_click_quick_view);
     if (id == "behavior.space_action")       return s.spacebar_action;
     if (id == "behavior.space_quick_view")   return yn(s.spacebar_quick_view);
     if (id == "behavior.type_to_search")     return yn(s.type_to_search);
@@ -568,6 +571,7 @@ std::string SettingsCatalog::format_value(const AppSettings& s, std::string_view
     if (id == "integration.system_ifeo")     return yn(s.system_ifeo_redirect);
     if (id == "integration.tray_mode")       return yn(s.background_tray_mode);
     if (id == "integration.always_on_top")   return yn(s.always_on_top);
+    if (id == "updates.auto_check")          return yn(s.auto_check_updates);
     if (id == "integration.global_hotkey")   return yn(s.enable_global_hotkey);
     if (id == "integration.hotkey_chord")    return s.global_hotkey;
     if (id == "integration.file_dialogs")    return yn(s.replace_file_dialogs);
@@ -579,7 +583,7 @@ std::string SettingsCatalog::format_value(const AppSettings& s, std::string_view
     if (id == "advanced.customize_mode")     return yn(s.customize_mode_overlay);
     if (id == "advanced.dual_pane")          return yn(s.dual_pane);
 
-    if (id == "about.version")               return "0.0.4";
+    if (id == "about.version")               return "0.0.5";
     if (id == "about.license")               return "MIT";
     return "";
 }
@@ -633,7 +637,6 @@ bool SettingsCatalog::set_value(AppSettings& s, std::string_view id, std::string
     if (id == "behavior.recycle_bin")        { s.delete_to_recycle_bin = parse_bool_val(val); return true; }
     if (id == "behavior.confirm_perm_del")   { s.ask_before_permanent_delete = parse_bool_val(val); return true; }
     if (id == "behavior.multi_del_thresh")   { s.multi_delete_confirm_threshold = std::max(1, std::atoi(val.c_str())); return true; }
-    if (id == "behavior.middle_quick_view")  { s.middle_click_quick_view = parse_bool_val(val); return true; }
     if (id == "behavior.space_action")       { s.spacebar_action = val; return true; }
     if (id == "behavior.space_quick_view")   { s.spacebar_quick_view = parse_bool_val(val); return true; }
     if (id == "behavior.type_to_search")     { s.type_to_search = parse_bool_val(val); return true; }
@@ -698,6 +701,7 @@ bool SettingsCatalog::set_value(AppSettings& s, std::string_view id, std::string
     if (id == "integration.system_ifeo")     { s.system_ifeo_redirect = parse_bool_val(val); return true; }
     if (id == "integration.tray_mode")       { s.background_tray_mode = parse_bool_val(val); return true; }
     if (id == "integration.always_on_top")   { s.always_on_top = parse_bool_val(val); return true; }
+    if (id == "updates.auto_check")          { s.auto_check_updates = parse_bool_val(val); return true; }
     if (id == "integration.global_hotkey")   { s.enable_global_hotkey = parse_bool_val(val); return true; }
     if (id == "integration.hotkey_chord")    { s.global_hotkey = val; return true; }
     if (id == "integration.file_dialogs")    { s.replace_file_dialogs = parse_bool_val(val); return true; }

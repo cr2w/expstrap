@@ -28,7 +28,7 @@ target_include_directories(ExpstrapCore PUBLIC
 target_link_libraries(ExpstrapCore PUBLIC Expstrap::PluginAbstractions)
 
 if (WIN32)
-    target_link_libraries(ExpstrapCore PUBLIC shlwapi advapi32 shell32 ole32 psapi)
+    target_link_libraries(ExpstrapCore PUBLIC shlwapi advapi32 shell32 ole32 psapi version)
 endif()
 
 if (MSVC)

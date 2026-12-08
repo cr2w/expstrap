@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 
 project(expstrap
-    VERSION 0.0.4
+    VERSION 0.0.5
     DESCRIPTION "Fast, lightweight, portable Windows Explorer replacement"
     LANGUAGES CXX
 )

@@ -69,6 +69,11 @@ FileDialogKind classify_dialog_button_caption(std::string_view caption) noexcept
 /// @summary True when `filter_text` smells like a "save as" filter line (used as a last-resort classifier).
 FileDialogKind classify_dialog_filter_text(std::string_view filter_text) noexcept;
 
+/// @summary Combined classifier for modern dialogs whose OK button is a DirectUI control with no
+///          child control ID (so `find_descendant_by_id(hwnd, IDOK)` fails) — falls back to the
+///          dialog TITLE ("Save As" / "Open") then the filter line. Unknown => Open.
+FileDialogKind classify_dialog_kind(std::string_view title, std::string_view ok_caption, std::string_view filter_text) noexcept;
+
 class FilePickerInterceptor {
 public:
     static FilePickerInterceptor& instance();

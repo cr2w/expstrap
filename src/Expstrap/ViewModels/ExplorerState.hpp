@@ -108,7 +108,7 @@ enum class ActiveOverlay {
     UndoHistoryDialog,      // §4.9 visual undo/redo stack inspector
     PerformancePanel,       // §2.5 live Performance & Diagnostics panel
     SessionsDialog,         // §4.2 save / switch named tab & split-view sessions
-    ConfirmPermanentDelete  // 0.0.4 destructive-action confirmation (§delete_to_recycle_bin)
+    ConfirmPermanentDelete  // 0.0.5 destructive-action confirmation (§delete_to_recycle_bin)
 };
 
 struct QuickViewState {
@@ -198,7 +198,7 @@ struct MultiRenameState {
 };
 
 struct SettingsUiState {
-    size_t section_index = 0; // index into SettingsCatalog::sections() (0..11)
+    size_t section_index = 0; // index into SettingsCatalog::sections() (0 = "All Settings")
     std::string search_query;
     bool search_focused = false;
     float scroll_y = 0.0f;
@@ -208,6 +208,26 @@ struct SettingsUiState {
     std::string editing_buffer;
     core::integration::IntegrationStatusCard integration_status;
     std::string banner_note;
+};
+
+/// Update-check / self-update state machine (§3: About page card + one-time check on open).
+struct UpdateUiState {
+    enum class Phase { Idle, Checking, UpToDate, Available, Downloading, ReadyToRestart, Failed };
+    Phase phase = Phase::Idle;
+    std::string latest_version;   // set when phase == Available/ReadyToRestart ("0.0.6")
+    std::string latest_tag;       // "v0.0.6"
+    std::string notes;            // release body excerpt
+    std::string release_url;      // browser fallback
+    std::string asset_url;        // portable zip direct download
+    std::string asset_name;
+    int64_t     asset_size = 0;
+    std::string error;            // set when phase == Failed
+    float       progress = 0.0f;  // [0,1] while Downloading
+    bool        check_started = false;
+    // Toast (one-time, non-modal, drawn bottom-right)
+    std::string toast_text;
+    bool        toast_visible = false;
+    std::string toast_tag;
 };
 
 class MainViewModel {
@@ -265,6 +285,8 @@ public:
     const TabState& right_pane() const noexcept { return secondary_pane_; }
 
     void navigate_to(std::string_view raw_input, bool push_history = true);
+    /// §14: open an archive file as a browsable virtual folder tab (zip:///7z://...).
+    void open_archive_path(std::string_view archive_path);
     void go_back();
     void go_forward();
     void go_up();
@@ -367,6 +389,8 @@ public:
     void toggle_right_panel();
     void handle_spacebar_shortcut();
     const core::PreviewData& current_preview() const noexcept { return preview_; }
+    /// Absolute path of the file currently shown in the right preview panel (empty for none/home).
+    const std::string& preview_target_path() const noexcept { return preview_target_path_; }
     void refresh_preview();
 
     QuickViewState& quick_view() noexcept { return quick_view_; }
@@ -385,6 +409,16 @@ public:
     // Settings Window (`Ctrl+,`, §1.5, §1.6)
     SettingsUiState& settings_ui() noexcept { return settings_ui_; }
     const SettingsUiState& settings_ui() const noexcept { return settings_ui_; }
+    UpdateUiState& update_ui() noexcept { return update_ui_; }
+    const UpdateUiState& update_ui() const noexcept { return update_ui_; }
+    /// Kick off an async update check against GitHub Releases (no-op if one is in flight).
+    void start_update_check(bool user_initiated);
+    /// Download the portable zip for the available release (no-op unless phase == Available).
+    void start_update_download();
+    /// Installer swapped the exe; tell the window to close so the updater can replace it.
+    void restart_to_apply_update();
+    void dismiss_update_toast();
+    void show_update_toast_for(const std::string& tag);
     void open_settings(size_t initial_section_idx = 0);
     void apply_setting_mutation(std::string_view setting_id);
     void apply_setting_value(std::string_view setting_id, std::string_view choice_value);
@@ -485,7 +519,9 @@ private:
     PerfMetricsState perf_metrics_;
     DropIndicatorState drop_indicator_;
     MultiRenameState multi_rename_;
+    std::string preview_target_path_;
     SettingsUiState settings_ui_;
+    UpdateUiState update_ui_;
     bool customize_mode_ = false;
     core::remote::RemoteVirtualFs remote_vfs_;
     core::integration::ExplorerReplacementManager integration_mgr_;

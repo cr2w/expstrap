@@ -260,7 +260,7 @@ struct AppSettings {
     bool terminal_blinking_cursor     = false;
     std::string accent_color_override = "";
     std::string adaptive_seed_hex     = "#D97706";   // §3.3 OKLCH adaptive theme seed color
-    std::string adaptive_preset       = "dark";      // "dark", "light", "high-contrast"
+    std::string adaptive_preset       = "auto";      // "auto" (follow OS), "dark", "light", "high-contrast"
 
     // 3. Behavior
     bool folders_first                = true;
@@ -274,7 +274,6 @@ struct AppSettings {
     bool ask_before_permanent_delete  = true;
     int multi_delete_confirm_threshold = 5;
     bool tree_auto_expand             = true;
-    bool middle_click_quick_view      = true;        // Middle-click Quick View modal!
     bool spacebar_quick_view          = true;
     std::string spacebar_action       = "toggle-info"; // §1.4 & §4.5: "toggle-info" (Space toggles right Info/Preview pane), "quick-view", "off"
     std::string default_open_filter   = "all";       // §3.8: "all", "files", "folders", "images", "videos", "audio", "documents", "archives"
@@ -351,6 +350,8 @@ struct AppSettings {
     bool replace_file_dialogs_injection = false;
 
     // 11. Advanced & Crash Diagnostics
+    bool auto_check_updates           = true;  // §3: one-time GitHub release check on app open
+    std::string update_snoozed_version;          // tag the user dismissed the toast for (e.g. "v0.0.5")
     bool logging_enabled              = true;
     std::string log_level             = "INFO"; // "DEBUG", "INFO", "WARN", "ERROR"
     bool customize_mode_overlay       = false;

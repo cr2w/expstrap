@@ -10,12 +10,12 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "shipri"
       VALUE "FileDescription", "expstrap - EXPERIMENTAL system-wide Open/Save file dialog interceptor (dialog replacement payload)"
-      VALUE "FileVersion", "0.0.4"
+      VALUE "FileVersion", "0.0.5"
       VALUE "InternalName", "expstrap-fdt"
       VALUE "LegalCopyright", "MIT License (c) 2026 shipri"
       VALUE "OriginalFilename", "expstrap-fdt.dll"
       VALUE "ProductName", "expstrap"
-      VALUE "ProductVersion", "0.0.4"
+      VALUE "ProductVersion", "0.0.5"
     END
   END
   BLOCK "VarFileInfo"

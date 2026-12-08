@@ -5,7 +5,7 @@
 ///          `DwmExtendFrameIntoClientArea`, rounded corners, Mica/Acrylic, XP Luna/Win98/Aero/macOS caption buttons)
 ///        - Customizable Toolbar (`settings.toolbar_buttons`) + **Customize Mode** clickable zone overlay
 ///        - Collapsible Sidebar (`Pinned` above real `SHGetKnownFolderPath` `Quick Access`, Drive usage rings/bars, MTP/SFTP)
-///        - Virtualized File View (Details, List, Grid, Tiles) with real BGRA icons, 2x2 folder composites, & Middle-Click Quick View
+///        - Virtualized File View (Details, List, Grid, Tiles) with real BGRA icons, 2x2 folder composites
 ///        - Cascading Arbitrary-Depth Context Menu (150 ms hover intent, click, Right/Left Arrow, async spinner)
 ///        - Floating Movable **Quick View** Popup (Video scrub/motion, Image zoom/pan, Audio waveform, `.lrc`/Text)
 ///        - Full 12-Section Searchable Settings Window (`Ctrl+,`), Multi-Rename Dialog (`Ctrl+Shift+R`), Live Theme Editor,
@@ -34,7 +34,6 @@ struct HitZone {
         ChromeMinimize,
         ChromeMaximize,
         ChromeClose,
-        ChromeSystemMenu,
         TabSelect,
         TabClose,
         NewTabBtn,
@@ -48,8 +47,8 @@ struct HitZone {
         AddressBarField,
         AutocompleteItem,
         SearchField,
-        ViewModeCycle,
-        ThemeButton,
+        ViewMenuBtn,
+        ViewMenuOption,
         DualPaneButton,
         SettingsButton,
         SidebarGroupToggle,
@@ -63,6 +62,7 @@ struct HitZone {
         SetupThemeChip,
         SetupStartFolderChip,
         SetupShellToggle,
+        SetupIntegrationToggle,
         SetupFinishBtn,
         SettingsSectionTab,
         SettingsSearchField,
@@ -104,12 +104,15 @@ struct HitZone {
         FilterDropdownBtn,
         FilterDropdownOption,
         PanelToggleBtn,
-        ViewGridBtn,
-        DualIconBtn,
-        SettingsGearBtn,
         CustomizeZoneTarget,
         EditorActionBtn,
-        OverlayCloseBtn
+        OverlayCloseBtn,
+        UpdateToast,
+        UpdateToastDismiss,
+        PreviewPlayPause,
+        PreviewVolDown,
+        PreviewVolUp,
+        OpenArchiveBtn
     };
 
     Kind kind = Kind::None;
@@ -124,6 +127,13 @@ struct HitZone {
     }
 };
 
+// §21: short-lived press state for global button press feedback (cleared on button-up / after 180 ms)
+struct PressFeedbackState {
+    HitZone zone{};
+    std::chrono::steady_clock::time_point until{};
+    bool active = false;
+};
+
 class MainWindow {
 public:
     explicit MainWindow(vm::MainViewModel& view_model);
@@ -135,6 +145,7 @@ public:
 private:
     vm::MainViewModel& vm_;
     std::vector<HitZone> hit_zones_;
+    PressFeedbackState press_feedback_{};
 
     float mouse_x_ = -1.0f;
     float mouse_y_ = -1.0f;
@@ -156,13 +167,17 @@ private:
     float qv_drag_off_x_ = 0.0f;
     float qv_drag_off_y_ = 0.0f;
 
-    // Quick View media playback (MCI child window; §2.5 real audio/video playback, 0.0.4)
+    // Quick View media playback (MCI child window; §2.5 real audio/video playback, 0.0.5)
     shell::MediaPlayback quickview_media_;
+    std::string panel_media_path_; // file currently loaded in the MCI engine for the right panel transport
     std::string media_open_attempted_for_;
     bool media_open_failed_ = false;
 
     // File drag-out gesture (left-button drag from a selected file row; §24)
     bool filter_dropdown_open_ = false;
+    bool view_dropdown_open_ = false;
+    struct ViewBtnRect { float left = 0.0f, top = 0.0f, right = 0.0f, bottom = 0.0f; };
+    ViewBtnRect view_btn_rect_{};
 
     bool file_drag_maybe_ = false;
 #if defined(_WIN32)
@@ -228,6 +243,7 @@ private:
     void close_quickview_media();
     float measure_text_width(IDWriteTextFormat* fmt, std::string_view utf8);
     void update_window_title();
+    void render_view_dropdown(float win_w, float win_h);
     void render_filter_dropdown(float win_w, float win_h);
 
     void on_left_click(float px, float py, bool double_click, bool ctrl, bool shift);

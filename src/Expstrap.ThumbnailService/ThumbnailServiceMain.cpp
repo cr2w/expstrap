@@ -323,7 +323,7 @@ WorkerFrame process_request_frame(const WorkerFrame& req) {
     if (op == WorkerOp::Ping) {
         resp.code = static_cast<uint16_t>(WorkerStatus::Ok);
         resp.meta["service"] = "expstrap-thumbsvc";
-        resp.meta["version"] = "0.0.4";
+        resp.meta["version"] = "0.0.5";
         return resp;
     }
 
@@ -397,7 +397,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         if (arg == "--version" || arg == "-v") {
-            std::printf("expstrap-thumbsvc 0.0.4\n");
+            std::printf("expstrap-thumbsvc 0.0.5\n");
             return 0;
         }
         if (arg == "--self-test") {

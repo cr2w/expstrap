@@ -1154,7 +1154,7 @@ bool AppSettings::from_json_string(std::string_view text, AppSettings& out, std:
     s.terminal_blinking_cursor        = root.get_bool("terminalBlinkingCursor", false);
     s.accent_color_override           = root.get_string("accentColorOverride", "");
     s.adaptive_seed_hex               = root.get_string("adaptiveSeedHex", "#D97706");
-    s.adaptive_preset                 = root.get_string("adaptivePreset", "dark");
+    s.adaptive_preset                 = root.get_string("adaptivePreset", "auto");
 
     s.folders_first                   = root.get_bool("foldersFirst", true);
     s.show_hidden_files               = root.get_bool("showHiddenFiles", false);
@@ -1167,7 +1167,6 @@ bool AppSettings::from_json_string(std::string_view text, AppSettings& out, std:
     s.ask_before_permanent_delete     = root.get_bool("askBeforePermanentDelete", true);
     s.multi_delete_confirm_threshold  = static_cast<int>(root.get_int64("multiDeleteConfirmThreshold", 5));
     s.tree_auto_expand                = root.get_bool("treeAutoExpand", true);
-    s.middle_click_quick_view         = root.get_bool("middleClickQuickView", true);
     s.spacebar_quick_view             = root.get_bool("spacebarQuickView", true);
     s.spacebar_action                 = root.get_string("spacebarAction", "toggle-info");
     s.default_open_filter             = root.get_string("defaultOpenFilter", "all");
@@ -1175,6 +1174,8 @@ bool AppSettings::from_json_string(std::string_view text, AppSettings& out, std:
     s.type_to_search                  = root.get_bool("typeToSearch", true);
 
     s.default_conflict_policy         = root.get_string("defaultConflictPolicy", "keep-both");
+    s.auto_check_updates              = root.get_bool("autoCheckUpdates", true);
+    s.update_snoozed_version          = root.get_string("updateSnoozedVersion", "");
     s.use_windows_file_dialogs        = root.get_bool("useWindowsFileDialogs", false);
     s.copy_on_drag_same_drive         = root.get_bool("copyOnDragSameDrive", false);
     s.undo_history_limit              = static_cast<int>(root.get_int64("undoHistoryLimit", 50));
@@ -1324,7 +1325,6 @@ std::string AppSettings::to_json_string(int indent) const {
     root["askBeforePermanentDelete"]   = ask_before_permanent_delete;
     root["multiDeleteConfirmThreshold"]= static_cast<int64_t>(multi_delete_confirm_threshold);
     root["treeAutoExpand"]             = tree_auto_expand;
-    root["middleClickQuickView"]       = middle_click_quick_view;
     root["spacebarQuickView"]          = spacebar_quick_view;
     root["spacebarAction"]             = spacebar_action;
     root["defaultOpenFilter"]          = default_open_filter;
@@ -1332,6 +1332,8 @@ std::string AppSettings::to_json_string(int indent) const {
     root["typeToSearch"]               = type_to_search;
 
     root["defaultConflictPolicy"]      = default_conflict_policy;
+    root["autoCheckUpdates"]          = auto_check_updates;
+    root["updateSnoozedVersion"]      = update_snoozed_version;
     root["useWindowsFileDialogs"]      = use_windows_file_dialogs;
     root["copyOnDragSameDrive"]        = copy_on_drag_same_drive;
     root["undoHistoryLimit"]           = static_cast<int64_t>(undo_history_limit);

@@ -350,8 +350,13 @@ void test_recursive_context_menu_and_14_themes() {
 }
 
 void test_settings_catalog_keybindings_and_templates() {
-    // ≥72 settings across 12 sections (§2.2)
-    CHECK_EQ(SettingsCatalog::sections().size(), size_t(12));
+    // ≥72 settings across 13 tabs: synthetic "All Settings" page + 12 real sections (§2.2 / §16)
+    CHECK_EQ(SettingsCatalog::sections().size(), size_t(13));
+    CHECK_EQ(SettingsCatalog::sections().front(), std::string("All Settings"));
+    // "All Settings" is synthetic — section filtering treats it as no filter (returns every descriptor)
+    CHECK_EQ(SettingsCatalog::filter_descriptors("All Settings", "").size(),
+             SettingsCatalog::all_descriptors().size());
+    CHECK_TRUE(SettingsCatalog::filter_descriptors("General", "").size() < SettingsCatalog::all_descriptors().size());
     CHECK_TRUE(SettingsCatalog::all_descriptors().size() >= 72);
     CHECK_TRUE(!SettingsCatalog::filter_descriptors("", "scanlines").empty());
 

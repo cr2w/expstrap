@@ -344,6 +344,76 @@ bool uia_set_dialog_text(HWND parent, const std::wstring& text) {
     return ok;
 }
 
+/// Modern dialogs render Open/Save/Cancel as DirectUI elements with no HWND at all, so WM_COMMAND and
+/// WM_CLOSE do nothing on them. The reliable press is UIA InvokePattern on the Button element whose name
+/// matches the action (falling back, for confirm, to the single non-Cancel button if there is exactly one).
+/// Returns true when a button was invoked.
+bool uia_invoke_button(HWND parent, bool cancel, bool is_save) {
+    static const char* kCancelHints[] = {"cancel", "abbrechen", "annuler", "annul", "cancelar",
+                                         "отмен", "відмін", "скасув"};
+    static const char* kSaveHints[]   = {"save", "speichern", "guardar", "enregistr", "export",
+                                         "сохран", "запис", "збереж"};
+    static const char* kOpenHints[]   = {"open", "öffnen", "oeffn", "abrir", "upload", "import",
+                                         "choose", "select", "browse", "відкри", "откры", "вибер", "выбер"};
+    IUIAutomation* uia = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&uia))) || !uia) return false;
+    bool done = false;
+    IUIAutomationElement* root = nullptr;
+    if (SUCCEEDED(uia->ElementFromHandle(parent, &root)) && root) {
+        IUIAutomationCondition* cond = nullptr;
+        VARIANT v{};
+        v.vt = VT_I4;
+        v.lVal = UIA_ButtonControlTypeId;
+        if (SUCCEEDED(uia->CreatePropertyCondition(UIA_ControlTypePropertyId, v, &cond)) && cond) {
+            IUIAutomationElementArray* arr = nullptr;
+            if (SUCCEEDED(root->FindAll(TreeScope_Descendants, cond, &arr)) && arr) {
+                int count = 0;
+                arr->get_Length(&count);
+                auto has = [](const std::string& f, const char* const* hints, size_t hints_n) {
+                    for (size_t i = 0; i < hints_n; ++i) {
+                        if (f.find(hints[i]) != std::string::npos) return true;
+                    }
+                    return false;
+                };
+                const char* const* pick = cancel ? kCancelHints : (is_save ? kSaveHints : kOpenHints);
+                const size_t pick_n = cancel ? std::size(kCancelHints) : (is_save ? std::size(kSaveHints) : std::size(kOpenHints));
+                int pick_idx = -1, non_cancel = 0, non_cancel_idx = -1;
+                for (int i = 0; i < count; ++i) {
+                    IUIAutomationElement* el = nullptr;
+                    if (FAILED(arr->GetElement(i, &el)) || !el) continue;
+                    BSTR bstr = nullptr;
+                    el->get_CurrentName(&bstr);
+                    const std::wstring name(bstr ? bstr : L"", bstr ? SysStringLen(bstr) : 0);
+                    if (bstr) SysFreeString(bstr);
+                    const std::string f = core::UnicodeText::fold_case(win::wide_to_utf8(name));
+                    const bool is_cancel_like = has(f, kCancelHints, std::size(kCancelHints));
+                    if (!is_cancel_like) { ++non_cancel; non_cancel_idx = i; }
+                    if (pick_idx < 0 && has(f, pick, pick_n)) pick_idx = i;
+                    el->Release();
+                }
+                int target_idx = pick_idx;
+                if (target_idx < 0 && !cancel && non_cancel == 1) target_idx = non_cancel_idx;
+                if (target_idx >= 0) {
+                    IUIAutomationElement* el = nullptr;
+                    if (SUCCEEDED(arr->GetElement(target_idx, &el)) && el) {
+                        IUIAutomationInvokePattern* inv = nullptr;
+                        if (SUCCEEDED(el->GetCurrentPattern(UIA_InvokePatternId, reinterpret_cast<IUnknown**>(&inv))) && inv) {
+                            done = SUCCEEDED(inv->Invoke());
+                            inv->Release();
+                        }
+                        el->Release();
+                    }
+                }
+                arr->Release();
+            }
+            cond->Release();
+        }
+        root->Release();
+    }
+    uia->Release();
+    return done;
+}
+
 void deliver_to_parent_and_close(HWND hwnd, PickerState* state, const std::vector<std::string>& utf8_paths) {
     if (state->opts.pipe_handle != 0) {
         write_pipe_ok(state, utf8_paths);
@@ -364,7 +434,7 @@ void deliver_to_parent_and_close(HWND hwnd, PickerState* state, const std::vecto
             }
         }
         bool text_set = false;
-        // 1) Legacy dialogs: classic Win32 child controls.
+        // 1) Legacy dialogs: classic Win32 child controls — WM_SETTEXT works there.
         if (const HWND combo = win::find_descendant(parent, L"ComboBoxEx32")) {
             if (const HWND edit = win::find_descendant(combo, L"Edit")) {
                 SendMessageW(edit, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(text.c_str()));
@@ -374,16 +444,27 @@ void deliver_to_parent_and_close(HWND hwnd, PickerState* state, const std::vecto
             SendMessageW(edit, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(text.c_str()));
             text_set = true;
         }
-        // 2) Modern dialogs: UI Automation ValuePattern (DirectUI controls).
-        if (!text_set) {
-            text_set = uia_set_dialog_text(parent, text);
-        }
+        const bool used_uia = !text_set && uia_set_dialog_text(parent, text);
+        if (!text_set) text_set = used_uia;
+        const bool is_save = state->opts.kind == expstrap::shell::FileDialogKind::Save;
         if (text_set) {
-            const HWND ok_btn = win::find_descendant_by_id(parent, IDOK);
-            if (ok_btn) {
-                SendMessageW(parent, WM_COMMAND, MAKEWPARAM(IDOK, BN_CLICKED), reinterpret_cast<LPARAM>(ok_btn));
+            bool pressed = false;
+            if (used_uia) {
+                // Modern DirectUI dialogs ignore WM_COMMAND — press OK via UIA InvokePattern.
+                pressed = uia_invoke_button(parent, /*cancel=*/false, is_save);
             } else {
-                SendMessageW(parent, WM_COMMAND, MAKEWPARAM(IDOK, BN_CLICKED), 0);
+                const HWND ok_btn = win::find_descendant_by_id(parent, IDOK);
+                SendMessageW(parent, WM_COMMAND, MAKEWPARAM(IDOK, BN_CLICKED), reinterpret_cast<LPARAM>(ok_btn));
+                pressed = true; // classic dialog proc always handles WM_COMMAND
+            }
+            if (!pressed) {
+                // OK button unreachable (hostile chrome): unhide the native dialog instead of
+                // confirming nothing. Exit 44 = not delivered; the interceptor watchdog restores too.
+                ShowWindow(parent, SW_SHOW);
+                SetForegroundWindow(parent);
+                state->exit_code = 44;
+                DestroyWindow(hwnd);
+                return;
             }
         } else {
             // Delivery impossible (hostile/unknown dialog chrome): bring the native dialog back
@@ -406,8 +487,27 @@ void cancel_and_close(HWND hwnd, PickerState* state) {
     }
     const HWND parent = reinterpret_cast<HWND>(state->opts.parent_hwnd);
     if (parent && IsWindow(parent)) {
-        SendMessageW(parent, WM_CLOSE, 0, 0); // host app treats the dialog as cancelled
-        state->exit_code = 43;
+        const bool classic = win::find_descendant_by_id(parent, IDCANCEL) != nullptr ||
+                             win::find_descendant(parent, L"ComboBoxEx32") != nullptr;
+        bool delivered = false;
+        if (classic) {
+            const HWND cancel_btn = win::find_descendant_by_id(parent, IDCANCEL);
+            SendMessageW(parent, WM_COMMAND, MAKEWPARAM(IDCANCEL, BN_CLICKED), reinterpret_cast<LPARAM>(cancel_btn));
+            delivered = true; // classic dialog proc always handles WM_COMMAND
+        } else {
+            // Modern DirectUI dialogs ignore WM_CLOSE/WM_COMMAND — press Cancel via UIA InvokePattern.
+            const bool is_save = state->opts.kind == expstrap::shell::FileDialogKind::Save;
+            delivered = uia_invoke_button(parent, /*cancel=*/true, is_save);
+        }
+        if (delivered) {
+            state->exit_code = 43;
+        } else {
+            // Refuse to strand a hidden dialog on a host that never cancelled: unhide it and
+            // report 44 (not delivered) so the interceptor watchdog leaves it visible.
+            ShowWindow(parent, SW_SHOW);
+            SetForegroundWindow(parent);
+            state->exit_code = 44;
+        }
     }
     DestroyWindow(hwnd);
 }

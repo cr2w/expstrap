@@ -1,4 +1,5 @@
 #include "ExplorerState.hpp"
+#include "../Shell/UpdateChecker.hpp"
 #include "../Shell/WinUtils.hpp"
 #include "../Shell/FilePickerInterceptor.hpp"
 #include "../Shell/FileDialogInjection.hpp"
@@ -136,6 +137,11 @@ void MainViewModel::initialize_startup(std::string_view cli_folder) {
     // First-run non-modal setup overlay on the Home page
     if (!env_.settings().first_run_completed) {
         overlay_ = ActiveOverlay::FirstRunSetup;
+    }
+
+    // §3: one-time update check on open (Settings → About shows GitHub version + in-app updater).
+    if (env_.settings().auto_check_updates) {
+        start_update_check(false);
     }
 }
 
@@ -1397,8 +1403,130 @@ void MainViewModel::set_right_panel_visible(bool visible) {
     refresh_preview();
 }
 
+void MainViewModel::open_archive_path(std::string_view archive_path) {
+    const std::string vuri = core::archive::ArchiveVirtualFs::make_archive_uri(archive_path);
+    if (vuri.empty()) {
+        status_message_ = "Not a supported archive: " + std::string(archive_path);
+        return;
+    }
+    new_tab(vuri);
+}
+
 void MainViewModel::toggle_right_panel() {
     set_right_panel_visible(!env_.settings().show_preview_pane);
+}
+
+#if !defined(EXPSTRAP_VERSION)
+#define EXPSTRAP_VERSION "0.0.0"
+#endif
+
+void MainViewModel::start_update_check(bool user_initiated) {
+    if (update_ui_.phase == UpdateUiState::Phase::Checking) return;
+    if (update_ui_.phase == UpdateUiState::Phase::Downloading) return;
+    update_ui_.check_started = true;
+    update_ui_.phase = UpdateUiState::Phase::Checking;
+    if (user_initiated) status_message_ = "Checking for updates...";
+    if (light_repaint_cb_) light_repaint_cb_();
+
+    std::thread([this, user_initiated]() {
+        const shell::ReleaseInfo rel = shell::fetch_latest_release(EXPSTRAP_VERSION);
+        if (rel.fetched) {
+            const int cmp = shell::compare_versions(rel.version, EXPSTRAP_VERSION);
+            if (cmp > 0) {
+                std::lock_guard<std::mutex> lk(search_mutex_);
+                update_ui_.phase         = UpdateUiState::Phase::Available;
+                update_ui_.latest_tag    = rel.tag;
+                update_ui_.latest_version = rel.version;
+                update_ui_.notes         = rel.notes;
+                update_ui_.release_url   = rel.html_url.empty() ? std::string(shell::kReleasesPage) : rel.html_url;
+                const char* arch =
+#if defined(_M_ARM64) || defined(__aarch64__)
+                    "win-arm64";
+#else
+                    "win-x64";
+#endif
+                if (const shell::ReleaseAsset* asset = shell::choose_portable_asset(rel, arch)) {
+                    update_ui_.asset_url  = asset->url;
+                    update_ui_.asset_name = asset->name;
+                    update_ui_.asset_size = asset->size;
+                }
+                status_message_ = "Update available: " + rel.tag;
+                // One-time notification (skip when the user already dismissed this tag)
+                if (env_.settings().update_snoozed_version != rel.tag) {
+                    update_ui_.toast_text    = "Update available: " + rel.tag;
+                    update_ui_.toast_visible = true;
+                    update_ui_.toast_tag     = rel.tag;
+                }
+            } else {
+                std::lock_guard<std::mutex> lk(search_mutex_);
+                update_ui_.phase = UpdateUiState::Phase::UpToDate;
+                if (user_initiated) status_message_ = "expstrap is up to date (" EXPSTRAP_VERSION ").";
+            }
+        } else {
+            std::lock_guard<std::mutex> lk(search_mutex_);
+            update_ui_.phase = UpdateUiState::Phase::Failed;
+            update_ui_.error = rel.error;
+            if (user_initiated) status_message_ = "Update check failed: " + rel.error;
+        }
+        if (light_repaint_cb_) light_repaint_cb_(); else if (repaint_cb_) repaint_cb_();
+    }).detach();
+}
+
+void MainViewModel::show_update_toast_for(const std::string& tag) {
+    update_ui_.toast_visible = true;
+    update_ui_.toast_text    = "Update available: " + tag;
+    update_ui_.toast_tag     = tag;
+    if (light_repaint_cb_) light_repaint_cb_();
+}
+
+void MainViewModel::dismiss_update_toast() {
+    if (!update_ui_.toast_tag.empty()) {
+        env_.settings().update_snoozed_version = update_ui_.toast_tag; // don't nag about the same version again
+        env_.save_settings();
+    }
+    update_ui_.toast_visible = false;
+    if (light_repaint_cb_) light_repaint_cb_();
+}
+
+void MainViewModel::start_update_download() {
+    if (update_ui_.phase != UpdateUiState::Phase::Available || update_ui_.asset_url.empty()) return;
+    update_ui_.phase    = UpdateUiState::Phase::Downloading;
+    update_ui_.progress = 0.0f;
+    if (light_repaint_cb_) light_repaint_cb_();
+
+    const std::string url  = update_ui_.asset_url;
+    const std::string name = update_ui_.asset_name;
+    const int64_t size     = update_ui_.asset_size;
+    std::thread([this, url, name, size]() {
+        const auto dest = std::filesystem::temp_directory_path() / "expstrap-update" / name;
+        std::string err;
+        const bool ok = shell::download_file(url, dest, [this](float p) {
+            update_ui_.progress = p;
+            if (light_repaint_cb_) light_repaint_cb_();
+        }, err, size);
+        if (ok) {
+            std::string updater_err;
+            if (shell::launch_self_updater(dest, updater_err)) {
+                update_ui_.phase = UpdateUiState::Phase::ReadyToRestart;
+                status_message_  = "Update downloaded — restart to finish.";
+            } else {
+                update_ui_.phase = UpdateUiState::Phase::Failed;
+                update_ui_.error = updater_err;
+                status_message_  = "Could not launch updater: " + updater_err;
+            }
+        } else {
+            update_ui_.phase = UpdateUiState::Phase::Failed;
+            update_ui_.error = err;
+            status_message_  = "Update download failed: " + err;
+        }
+        if (light_repaint_cb_) light_repaint_cb_(); else if (repaint_cb_) repaint_cb_();
+    }).detach();
+}
+
+void MainViewModel::restart_to_apply_update() {
+#if defined(_WIN32)
+    if (hwnd_) PostMessageW(static_cast<HWND>(hwnd_), WM_CLOSE, 0, 0);
+#endif
 }
 
 void MainViewModel::handle_spacebar_shortcut() {
@@ -1415,6 +1543,7 @@ void MainViewModel::handle_spacebar_shortcut() {
 }
 
 void MainViewModel::refresh_preview() {
+    preview_target_path_.clear();
     if (!env_.settings().show_preview_pane) {
         preview_ = {};
         return;
@@ -1429,10 +1558,12 @@ void MainViewModel::refresh_preview() {
                 return;
             }
             preview_ = core::PreviewInspector::inspect_path(core::PathUtils::from_utf8(pane.current_path));
+            preview_target_path_ = pane.current_path;
             return;
         }
 
         const std::string& target = sel.front();
+        preview_target_path_ = target;
         if (target.find("://") != std::string::npos) {
             preview_ = {};
             preview_.title = core::PathUtils::file_name(target);
@@ -1488,8 +1619,11 @@ core::MenuTargetContext MainViewModel::build_menu_context(bool force_background)
 void MainViewModel::open_context_menu_at(int client_x, int client_y, bool background_only) {
     last_menu_ctx_ = build_menu_context(background_only);
     const auto plug_items = plugin_host_.query_menu_items(last_menu_ctx_, 15);
-    // §2.1: ultra-fast first-paint menu (< 5 ms) with lazy native submenu expansion on hover.
-    context_menu_model_ = menu_extractor_.build_fast_first_paint_menu(
+    // §5: build the menu from the ORIGINAL shell context menu (IContextMenu::QueryContextMenu,
+    // exactly what Explorer shows — 7-Zip & co. included) harvested into our skinned popup.
+    // Lazy submenu expansion on hover keeps it fast; built-ins/custom JSON items are appended.
+    context_menu_model_ = menu_extractor_.build_menu(
+        hwnd_,
         last_menu_ctx_,
         env_.context_menu(),
         env_.settings().enable_native_shell_menu,
@@ -1743,7 +1877,7 @@ void MainViewModel::apply_setting_mutation(std::string_view setting_id) {
     if (setting_id == "fileops.use_windows_dialogs") {
         shell_ops_.set_use_windows_dialogs(env_.settings().use_windows_file_dialogs);
     }
-    if (setting_id == "contextmenu.native_shell") {
+    if (setting_id == "menu.native_shell") {
         menu_extractor_.prewarm_common_verbs_async();
     }
     if (setting_id == "integration.file_dialogs" || setting_id == "integration.file_dialog_scope") {
@@ -1771,7 +1905,7 @@ void MainViewModel::apply_setting_value(std::string_view setting_id, std::string
     core::SettingsCatalog::set_value(env_.settings(), setting_id, choice_value);
     env_.save_settings();
     apply_integration_setting_change(setting_id);
-    if (setting_id == "appearance.icon_set" || setting_id == "appearance.theme" || setting_id == "appearance.adaptive_preset") {
+    if (setting_id == "appearance.icon_set" || setting_id == "appearance.theme" || setting_id == "appearance.adaptive_preset" || setting_id == "appearance.adaptive_seed") {
         thumbnails_.advance_viewport_epoch();
     }
     if (setting_id == "fileops.use_windows_dialogs") {
@@ -1981,6 +2115,7 @@ std::vector<core::CommandItem> MainViewModel::collect_all_commands() const {
         {"nav:duplicate_tab",     "Duplicate Current Tab",            "Tabs",       "Ctrl+D"},
         {"nav:reopen_tab",        "Reopen Closed Tab",                "Tabs",       "Ctrl+Shift+T"},
         {"view:dual_pane",        "Toggle Dual-Pane Split View",      "View",       "F3"},
+        {"view:focus_pane",       "Focus Other Dual-Pane Pane",       "View",       "F6"},
         {"view:preview_pane",     "Toggle Preview Pane",              "View",       "Alt+P"},
         {"view:sidebar",          "Toggle Left Sidebar",              "View",       "Ctrl+Shift+B"},
         {"view:details",          "Switch to Details View",           "View",       "Ctrl+Shift+1"},
@@ -1988,7 +2123,7 @@ std::vector<core::CommandItem> MainViewModel::collect_all_commands() const {
         {"view:grid",             "Switch to Grid Thumbnails View",   "View",       "Ctrl+Shift+3"},
         {"view:tiles",            "Switch to Tiles View",             "View",       "Ctrl+Shift+4"},
         {"view:hidden",           "Toggle Show Hidden Files",         "View",       "Ctrl+H"},
-        {"view:always_on_top",    "Toggle Always on Top",             "Window",     "Ctrl+Shift+T"},
+        {"view:always_on_top",    "Toggle Always on Top",             "Window",     "Ctrl+Shift+A"},
         {"view:folder_sizes",     "Toggle Folder Sizes View",         "View",       ""},
         {"view:perf",             "Open Performance & Diagnostics",   "View",       ""},
         {"win:new_window",        "Open New expstrap Window",         "Window",     "Ctrl+N"},
@@ -2085,11 +2220,23 @@ void MainViewModel::execute_command_by_id(std::string_view cmd_id) {
     else if (cmd_id == "nav:up") go_up();
     else if (cmd_id == "nav:back") go_back();
     else if (cmd_id == "nav:forward") go_forward();
-    else if (cmd_id == "nav:new_tab") new_tab("shell:Home");
+    else if (cmd_id == "nav:new_tab") open_home_tab_singleton(); // Ctrl+T: single Home tab, never stack duplicates
     else if (cmd_id == "nav:close_tab") close_tab(active_tab_);
     else if (cmd_id == "nav:duplicate_tab") duplicate_tab(active_tab_);
-    else if (cmd_id == "nav:reopen_tab") reopen_closed_tab();
+    else if (cmd_id == "nav:reopen_tab" || cmd_id == "nav:reopen_closed_tab") reopen_closed_tab();
+    else if (cmd_id == "view:toggle_sidebar") toggle_sidebar_visibility();
+    else if (cmd_id == "view:toggle_info") handle_spacebar_shortcut(); // respects behavior.space_action (off/quick-view/toggle-info)
+    else if (cmd_id == "view:quick_view") {
+        if (!focused_pane().selected_indices.empty()) {
+            open_quick_view_for_index(*focused_pane().selected_indices.begin());
+        }
+    }
+    else if (cmd_id == "view:customize_mode") toggle_customize_mode();
+    else if (cmd_id == "edit:settings") open_settings(0);
+    else if (cmd_id == "edit:multi_rename") open_multi_rename();
+    else if (cmd_id == "edit:palette") { overlay_ = ActiveOverlay::CommandPalette; palette_query_.clear(); update_palette_results(); }
     else if (cmd_id == "view:dual_pane") toggle_dual_pane();
+    else if (cmd_id == "view:focus_pane") { if (is_dual_pane()) set_right_pane_focused(!is_right_pane_focused()); }
     else if (cmd_id == "view:preview_pane") toggle_right_panel();
     else if (cmd_id == "view:sidebar") toggle_sidebar_visibility();
     else if (cmd_id == "view:details") focused_pane().view_mode = core::ViewMode::Details;

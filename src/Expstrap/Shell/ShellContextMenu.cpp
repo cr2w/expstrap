@@ -627,7 +627,7 @@ BuiltContextMenu ShellContextMenuExtractor::build_menu(
         UnifiedMenuItem qv;
         qv.id = "std:quick_view";
         qv.label = "Quick View";
-        qv.shortcut_hint = "Middle-Click / Space";
+        qv.shortcut_hint = "Space";
         qv.icon_glyph = "eye";
         qv.origin = MenuEntryOrigin::BuiltInStandard;
         built.items.insert(built.items.begin() + 1, std::move(qv));

@@ -16,6 +16,8 @@ add_library(ExpstrapRuntime STATIC
 )
 add_library(Expstrap::Runtime ALIAS ExpstrapRuntime)
 
+target_compile_definitions(ExpstrapRuntime PUBLIC EXPSTRAP_VERSION="${PROJECT_VERSION}")
+
 target_include_directories(ExpstrapRuntime
     PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -49,6 +51,7 @@ if (WIN32)
             bcrypt
             advapi32
             psapi
+            winhttp
     )
 elseif (UNIX AND NOT APPLE)
     target_link_libraries(ExpstrapRuntime PUBLIC dl pthread)

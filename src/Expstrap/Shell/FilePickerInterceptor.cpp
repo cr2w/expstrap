@@ -144,6 +144,37 @@ FileDialogKind classify_dialog_filter_text(std::string_view filter_text) noexcep
     return FileDialogKind::None;
 }
 
+FileDialogKind classify_dialog_kind(std::string_view title, std::string_view ok_caption, std::string_view filter_text) noexcept {
+    // 1) The OK button caption is the strongest signal when reachable (classic comdlg32 dialogs).
+    const std::string ok_fold = core::UnicodeText::fold_case(ok_caption);
+    if (!ok_fold.empty()) {
+        const FileDialogKind by_btn = classify_dialog_button_caption(ok_caption);
+        // classify_dialog_button_caption defaults to Open when nothing matches, so re-check for a real match.
+        for (const char* hint : {"save", "збер", "сохр", "спомн", "запиши", "export", "guardar", "speichern", "open", "відкри", "откры", "abrir", "öffnen"}) {
+            if (ok_fold.find(hint) != std::string::npos) return by_btn;
+        }
+    }
+    // 2) Dialog title — always readable on both classic and DirectUI dialogs ("Save As", "Open", "Open File", "Save File").
+    const std::string t = core::UnicodeText::fold_case(title);
+    if (!t.empty()) {
+        if (t.find("save") != std::string::npos || t.find("збереж") != std::string::npos ||
+            t.find("сохр") != std::string::npos || t.find("speichern") != std::string::npos ||
+            t.find("guardar") != std::string::npos || t.find("запис") != std::string::npos) {
+            return FileDialogKind::Save;
+        }
+        if (t.find("open") != std::string::npos || t.find("відкри") != std::string::npos ||
+            t.find("откры") != std::string::npos || t.find("öffnen") != std::string::npos ||
+            t.find("abrir") != std::string::npos || t.find("upload") != std::string::npos ||
+            t.find("import") != std::string::npos || t.find("вбір") != std::string::npos) {
+            return FileDialogKind::Open;
+        }
+    }
+    // 3) Filter line — last resort before the Open default.
+    const FileDialogKind by_filter = classify_dialog_filter_text(filter_text);
+    if (by_filter != FileDialogKind::None) return by_filter;
+    return FileDialogKind::Open;
+}
+
 std::wstring FilePickerInterceptor::build_picker_command_line(const PickerLaunch& launch, const std::wstring& self_exe_wide) {
     auto shq = [](std::string_view utf8_value) {
         // Values may not contain raw quotes; degrade them to apostrophes instead of breaking the command line.
@@ -286,15 +317,13 @@ bool FilePickerInterceptor::probe_dialog(void* hwnd_v, PickerLaunch& out, FileDi
         if (out.filter_text.empty()) out.filter_text = c8;
     }
 
-    // Classify Open vs Save from the default push-button caption (EN/UK/RU at minimum).
-    out.kind = FileDialogKind::Open;
+    // Classify Open vs Save: OK button (classic) → dialog TITLE (modern DirectUI) → filter line.
+    // Modern common-item dialogs have no IDOK descendant, so title is the primary signal there.
+    std::string ok_caption;
     if (const HWND ok_btn = find_descendant_by_id(hwnd, kIdOkButton)) {
-        out.kind = classify_dialog_button_caption(win::wide_to_utf8(window_text_w(ok_btn)));
+        ok_caption = win::wide_to_utf8(window_text_w(ok_btn));
     }
-    // Tie-breaker: a filter combo whose text says "save" overrides the (default) Open classification.
-    if (classify_dialog_filter_text(out.filter_text) == FileDialogKind::Save) {
-        out.kind = FileDialogKind::Save;
-    }
+    out.kind = classify_dialog_kind(out.title, ok_caption, out.filter_text);
 
     if (!file_dialog_kind_in_scope(out.kind, scope)) return false;
     return true;

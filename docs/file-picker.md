@@ -89,11 +89,11 @@ The `--picker-mode` / `--fdt-pipe` window is a compact, DPI-aware Win32 ListView
 
 On **confirm**, the selected path(s) are reported to the caller:
 
-- Method 1: written into the hidden intercepted dialog's filename edit; its default push button is clicked.
+- Method 1: written into the hidden intercepted dialog's filename edit (classic `ComboBoxEx32 → Edit` via `WM_SETTEXT`, modern DirectUI via UI Automation `ValuePattern::SetValue`); the default push button is then pressed — classic dialogs via `WM_COMMAND IDOK`, modern DirectUI dialogs (which have no HWND for Open/Save/Cancel at all) via UI Automation `InvokePattern` on the Button whose name matches the action. If neither the text nor the button can be reached, the native dialog is un-hidden and exit code `44` is reported instead of confirming nothing.
 - Method 2: returned in-band over the pipe to the DLL, which hands them to the calling process through COM
   (`GetResult`/`GetResults`/`GetCurrentSelection`) or through `OPENFILENAMEW.lpstrFile` (classic API).
 
-On **cancel**, Method 1 sends `WM_CLOSE` to the hidden dialog (host cancels); Method 2 reports `ERROR_CANCELLED`
+On **cancel**, Method 1 presses Cancel — classic dialogs via `WM_COMMAND IDCANCEL`, modern DirectUI dialogs via UI Automation `InvokePattern` on the Cancel button; if the cancel can't be delivered the native dialog is un-hidden again (exit code `44`) so the host is never left blocked behind a hidden dialog. Method 2 reports `ERROR_CANCELLED`
 (`HRESULT_FROM_WIN32(ERROR_CANCELLED)` / `FALSE`), the exact values the native APIs use.
 
 ## Method 2 internals (for reviewers)
@@ -145,8 +145,11 @@ On **cancel**, Method 1 sends `WM_CLOSE` to the hidden dialog (host cancels); Me
 - **Filter detection is best effort.** The "Files of type" combo is read heuristically from descendant `ComboBox`
   controls (Method 1) or from the captured `COMDLG_FILTERSPEC`/`OPENFILENAMEW` filter (Method 2); if nothing
   matches, `All files (*.*)` is used and no filtering is lost.
-- **Open vs Save classification** uses the default push button caption (EN/UK/RU). Unknown captions default to
-  "Open". You can restrict the interception scope with `integration.file_dialog_scope`.
+- **Open vs Save classification** uses the default push button caption (EN/UK/RU/DE/ES, classic dialogs), the dialog
+  TITLE (modern DirectUI common-item dialogs have no reachable IDOK descendant — "Save As" is read from the title),
+  and the filter line as a last resort. Unknown captions default to "Open". A modern SAVE dialog that would otherwise
+  open in Open-mode picker is thus still classified correctly. You can restrict the interception scope with
+  `integration.file_dialog_scope`.
 - **Initial directory** cannot be read reliably from `DirectUIHWND` (Method 1), so the picker opens at the desktop/profile
   folder (or where you last navigated). Method 2 receives the app's actual initial folder and passes it to the picker.
 - **Code signing.** `expstrap-fdt.dll` is loaded into foreign processes; like any hook DLL, security
@@ -178,7 +181,7 @@ On **cancel**, Method 1 sends `WM_CLOSE` to the hidden dialog (host cancels); Me
 |---|---|
 | Picker never appears | expstrap is not running — start it, or run `expstrap --picker-hook` (Method 1) / `expstrap --fdt-hook` (Method 2). Confirm the toggle is ON. |
 | Native dialog left hidden (host stuck) | Force-quit the picker process — the interceptor watchdog restores the hidden dialog automatically (within ~1 s) and `expstrap` unhooks it too (Method 1). Restart the host app if it still shows nothing. |
-| Result not delivered (beep on confirm) | Intercepted dialog belonged to an elevated process (UIPI, Method 1). Disable the experimental toggle for that app, or switch to Method 2 (elevated apps simply get native dialogs). |
+| Result not delivered (beep on confirm) | Intercepted dialog belonged to an elevated process (UIPI, Method 1). Disable the experimental toggle for that app, or switch to Method 2 (elevated apps simply get native dialogs). If the picker cannot reach the dialog's controls at all, the native dialog is automatically un-hidden and left untouched (exit `44`) instead of confirming an empty filename. |
 | Wrong filter list | Filter not detectable in that app — picker shows `All files (*.*)`; type a glob into the path bar or pick files normally. |
 | Two pickers appear | Method 1: another hook already ran — `Local\expstrap-file-dialog-hook-v1` mutex prevents duplicate hijacking. Method 2: only one global hook can be owned; a second `--fdt-hook` instance exits with an error. |
 | Antivirus flags `expstrap-fdt.dll` | Expected for a fresh hook DLL; add a false-positive report or use Method 1, which performs zero foreign-process work. |

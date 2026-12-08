@@ -1,4 +1,18 @@
 #include "Expstrap/Core/PreviewDetector.hpp"
+#include "Expstrap/Core/Archive/ArchiveVfs.hpp"
+#include <cstdio>
+#include <cwchar>
+#include <iterator>
+
+#if defined(_WIN32)
+  #ifndef WIN32_LEAN_AND_MEAN
+    #define WIN32_LEAN_AND_MEAN
+  #endif
+  #ifndef NOMINMAX
+    #define NOMINMAX
+  #endif
+  #include <windows.h>
+#endif
 #include "Expstrap/Core/FileModel.hpp"
 #include "Expstrap/Core/PathUtils.hpp"
 
@@ -377,6 +391,101 @@ PreviewData PreviewInspector::inspect_path(const std::filesystem::path& path, si
         if (out.total_bytes > max_text_bytes) {
             out.metadata_kv.push_back({"Preview Cap", "First " + FileEntry::format_bytes(max_text_bytes)});
         }
+        return out;
+    }
+
+    // 1.5 Archives (zip/7z/tar/rar): TOC listing + pointer to the in-app virtual folder browser
+    if (core::archive::ArchiveVirtualFs::is_archive_file_path(full_u8)) {
+        std::vector<core::archive::RawArchiveItem> items;
+        std::string notice;
+        const bool ok = core::archive::ArchiveVirtualFs::read_toc(path, items, &notice);
+        out.type = PreviewType::Archive;
+        const char* fmt = "Archive";
+        switch (core::archive::ArchiveVirtualFs::detect_format(full_u8)) {
+            case core::archive::ArchiveFormat::Zip:      fmt = "ZIP Archive"; break;
+            case core::archive::ArchiveFormat::SevenZip: fmt = "7-Zip Archive"; break;
+            case core::archive::ArchiveFormat::Tar:      fmt = "TAR Archive"; break;
+            case core::archive::ArchiveFormat::TarGz:    fmt = "TAR.GZ Archive"; break;
+            case core::archive::ArchiveFormat::Rar:      fmt = "RAR Archive"; break;
+            default: break;
+        }
+        size_t files = 0;
+        uint64_t uncompressed = 0;
+        if (ok) {
+            for (const auto& it : items) {
+                if (!it.is_dir) ++files;
+                uncompressed += it.uncompressed_bytes;
+            }
+            for (size_t i = 0; i < items.size() && out.archive_entries.size() < 40; ++i) {
+                const auto& it = items[i];
+                out.archive_entries.push_back((it.is_dir ? std::string("[dir]  ") : std::string()) + it.inner_path);
+            }
+            if (items.size() > out.archive_entries.size()) {
+                out.archive_entries.push_back("... and " + std::to_string(items.size() - out.archive_entries.size()) + " more entries");
+            }
+        }
+        out.metadata_kv.push_back({"Format", fmt});
+        if (ok) {
+            out.metadata_kv.push_back({"Entries", std::to_string(items.size())});
+            out.metadata_kv.push_back({"Uncompressed", FileEntry::format_bytes(uncompressed)});
+        } else {
+            out.metadata_kv.push_back({"Notice", notice.empty() ? std::string("Could not list archive contents") : notice});
+        }
+        out.metadata_kv.push_back({"Hint", "Double-click to browse inside expstrap"});
+        out.text_body.clear();
+        return out;
+    }
+
+    // 1.6 Programs & shortcuts: PE version info (Windows) shown as "app info" instead of a hex dump
+    if (ext == ".exe" || ext == ".dll" || ext == ".msi" || ext == ".lnk") {
+        out.type = PreviewType::BinarySummary;
+        out.subtitle = FileEntry::classify_type(ext, false) + " | " + FileEntry::format_bytes(out.total_bytes);
+#if defined(_WIN32)
+        const std::wstring wfull = [](const std::filesystem::path& p) { return p.wstring(); }(path);
+        DWORD dummy = 0;
+        const DWORD size = GetFileVersionInfoSizeW(wfull.c_str(), &dummy);
+        if (size > 0) {
+            std::vector<uint8_t> vbuf(size);
+            if (GetFileVersionInfoW(wfull.c_str(), 0, size, vbuf.data())) {
+                VS_FIXEDFILEINFO* ffi = nullptr;
+                UINT ffi_len = 0;
+                if (VerQueryValueW(vbuf.data(), L"\\", reinterpret_cast<void**>(&ffi), &ffi_len) && ffi) {
+                    char verbuf[64];
+                    std::snprintf(verbuf, sizeof(verbuf), "%u.%u.%u.%u",
+                                  static_cast<unsigned>(HIWORD(ffi->dwFileVersionMS)),
+                                  static_cast<unsigned>(LOWORD(ffi->dwFileVersionMS)),
+                                  static_cast<unsigned>(HIWORD(ffi->dwFileVersionLS)),
+                                  static_cast<unsigned>(LOWORD(ffi->dwFileVersionLS)));
+                    out.metadata_kv.push_back({"File Version", verbuf});
+                }
+                struct LangCp { WORD language; WORD codepage; };
+                LangCp* langs = nullptr;
+                UINT langs_len = 0;
+                if (VerQueryValueW(vbuf.data(), L"\\VarFileInfo\\Translation", reinterpret_cast<void**>(&langs), &langs_len) && langs && langs_len > 0) {
+                    wchar_t subblock[80];
+                    const wchar_t* keys[] = {L"FileDescription", L"ProductName", L"CompanyName", L"LegalCopyright", L"FileVersion"};
+                    const char* names[] = {"Description", "Product", "Company", "Copyright", "Version"};
+                    for (size_t ki = 0; ki < std::size(keys); ++ki) {
+                        std::swprintf(subblock, std::size(subblock), L"\\StringFileInfo\\%04x%04x\\%ls", langs[0].language, langs[0].codepage, keys[ki]);
+                        wchar_t* value = nullptr;
+                        UINT value_len = 0;
+                        if (VerQueryValueW(vbuf.data(), subblock, reinterpret_cast<void**>(&value), &value_len) && value && value_len > 0) {
+                            std::string u8;
+                            const int len = WideCharToMultiByte(CP_UTF8, 0, value, -1, nullptr, 0, nullptr, nullptr);
+                            if (len > 1) {
+                                u8.resize(static_cast<size_t>(len - 1));
+                                WideCharToMultiByte(CP_UTF8, 0, value, -1, u8.data(), len - 1, nullptr, nullptr);
+                                out.metadata_kv.push_back({names[ki], u8});
+                            }
+                        }
+                    }
+                }
+            }
+        }
+#endif
+        out.metadata_kv.push_back({"Type", ext == ".lnk" ? "Shortcut" : "Application"});
+        out.metadata_kv.push_back({"Size", FileEntry::format_bytes(out.total_bytes)});
+        out.metadata_kv.push_back({"Location", full_u8});
         return out;
     }
 

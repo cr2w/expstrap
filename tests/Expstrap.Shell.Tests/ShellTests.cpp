@@ -552,6 +552,17 @@ void test_file_picker_interceptor_helpers() {
     CHECK_EQ(static_cast<int>(shell::classify_dialog_button_caption("Сохранить")), static_cast<int>(shell::FileDialogKind::Save));
     CHECK_EQ(static_cast<int>(shell::classify_dialog_button_caption("відкрити")), static_cast<int>(shell::FileDialogKind::Open));
     CHECK_EQ(static_cast<int>(shell::classify_dialog_filter_text("PNG images (*.png)")), static_cast<int>(shell::FileDialogKind::None));
+    // Modern dialogs (no reachable IDOK): classification falls back to the dialog title
+    CHECK_EQ(static_cast<int>(shell::classify_dialog_kind("Save As", "", "All files (*.*)")), static_cast<int>(shell::FileDialogKind::Save));
+    CHECK_EQ(static_cast<int>(shell::classify_dialog_kind("Save As — Notepad", "", "Text documents (*.txt)")), static_cast<int>(shell::FileDialogKind::Save));
+    CHECK_EQ(static_cast<int>(shell::classify_dialog_kind("Open", "", "All files (*.*)")), static_cast<int>(shell::FileDialogKind::Open));
+    CHECK_EQ(static_cast<int>(shell::classify_dialog_kind("Відкрити", "", "")), static_cast<int>(shell::FileDialogKind::Open));
+    // Classic dialogs: OK button caption wins over the title
+    CHECK_EQ(static_cast<int>(shell::classify_dialog_kind("Save As", "&Open", "")), static_cast<int>(shell::FileDialogKind::Open));
+    CHECK_EQ(static_cast<int>(shell::classify_dialog_kind("Open", "&Save", "")), static_cast<int>(shell::FileDialogKind::Save));
+    // Title silent, filter smells like save => Save; otherwise Open default
+    CHECK_EQ(static_cast<int>(shell::classify_dialog_kind("", "", "Save as (*.txt)")), static_cast<int>(shell::FileDialogKind::Save));
+    CHECK_EQ(static_cast<int>(shell::classify_dialog_kind("", "", "PNG images (*.png)")), static_cast<int>(shell::FileDialogKind::Open));
 
     shell::FilePickerInterceptor::PickerLaunch launch;
     launch.kind = shell::FileDialogKind::Save;

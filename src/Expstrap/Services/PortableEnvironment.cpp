@@ -2,6 +2,16 @@
 #include "../Shell/WinUtils.hpp"
 #include "Expstrap/Core/PathUtils.hpp"
 
+#if defined(_WIN32)
+  #ifndef WIN32_LEAN_AND_MEAN
+    #define WIN32_LEAN_AND_MEAN
+  #endif
+  #ifndef NOMINMAX
+    #define NOMINMAX
+  #endif
+  #include <windows.h>
+#endif
+
 #include <algorithm>
 #include <fstream>
 #include <sstream>
@@ -9,6 +19,23 @@
 namespace expstrap::services {
 
 namespace {
+
+/// §17: resolve Adaptive Theme "auto" against the Windows light/dark personalization setting.
+/// Defaults to dark when the value is missing or unreadable (matches historic behavior).
+bool system_prefers_light() noexcept {
+#if defined(_WIN32)
+    DWORD value = 0;
+    DWORD size  = sizeof(value);
+    LSTATUS rc  = RegGetValueW(HKEY_CURRENT_USER,
+                               L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                               L"AppsUseLightTheme",
+                               RRF_RT_REG_DWORD, nullptr, &value, &size);
+    if (rc != ERROR_SUCCESS) return false;
+    return value != 0;
+#else
+    return false;
+#endif
+}
 
 std::string read_file_utf8(const std::filesystem::path& p) {
     std::ifstream ifs(p, std::ios::binary);
@@ -50,9 +77,6 @@ std::filesystem::path choose_data_dir(const std::filesystem::path& exe_dir) {
         }
     }
 #if defined(_WIN32)
-    if (const wchar_t* local = _wgetenv_s(L"LOCALAPPDATA")) {
-        // _wgetenv_s returns errno_t, use getenv-style below instead
-    }
     const char* appdata = std::getenv("LOCALAPPDATA");
     if (appdata && *appdata) {
         return std::filesystem::path(appdata) / "expstrap" / "data";
@@ -173,7 +197,7 @@ void PortableEnvironment::initialize() {
                 ks.default_chord = el.get_string("defaultChord", ks.chord);
                 if (!ks.command_id.empty()) keybindings_.push_back(std::move(ks));
             }
-            // Ensure new v0.0.4 keybindings (Ctrl+Shift+B, Ctrl+Shift+T, view:toggle_info) exist
+            // Ensure new v0.0.5 keybindings (Ctrl+Shift+B, Ctrl+Shift+T, view:toggle_info) exist
             for (const auto& def_kb : core::KeybindingSpec::default_keybindings()) {
                 const bool exists = std::any_of(keybindings_.begin(), keybindings_.end(), [&](const auto& k) {
                     return k.command_id == def_kb.command_id;
@@ -312,8 +336,11 @@ void PortableEnvironment::refresh_active_theme() {
     if (settings_.theme_id == "adaptive") {
         core::RgbaColor seed{217, 119, 6, 255};
         core::RgbaColor::parse_hex(settings_.adaptive_seed_hex, seed);
+        // §17: "auto" follows the OS light/dark personalization; both variants are generated from the same seed.
+        std::string preset = settings_.adaptive_preset;
+        if (preset == "auto") preset = system_prefers_light() ? "light" : "dark";
         active_theme_ = core::ThemeDefinition::generate_adaptive_theme(
-            seed, settings_.adaptive_preset, "adaptive", "Adaptive (" + settings_.adaptive_preset + ")");
+            seed, preset, "adaptive", "Adaptive (" + settings_.adaptive_preset + ")");
     } else {
         bool matched = false;
         for (const auto& t : themes_) {

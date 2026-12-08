@@ -147,6 +147,9 @@ struct FileOpDialogState {
     std::vector<std::string> retry_sources;
     std::string retry_dest;
     bool retry_is_move = false;
+    /// What the Retry button must redo: "copy" | "move" | "delete" (recycle) | "delete_permanent".
+    /// (v0.0.6: previously "retry" after a failed delete COPIED each target into the same folder.)
+    std::string retry_op = "copy";
 };
 
 struct UntrustedPromptState {
@@ -228,6 +231,28 @@ struct UpdateUiState {
     std::string toast_text;
     bool        toast_visible = false;
     std::string toast_tag;
+};
+
+/// Live theme-editor state (ActiveOverlay::ThemeEditor). Simple mode derives the whole palette
+/// from one seed color via the OKLCH engine; advanced mode edits individual tokens live.
+/// Lightweight view of the advanced-mode token table (shared with the renderer; the color
+/// member pointers stay private to the .cpp).
+struct ThemeTokenDisplay {
+    const char* label;
+};
+const std::vector<ThemeTokenDisplay>& theme_token_table();
+
+struct ThemeEditorUiState {
+    bool advanced = false;
+    bool name_editing = false;
+    std::string name_buffer;
+    bool seed_editing = false;
+    std::string seed_buffer;
+    std::string simple_variant = "dark"; // "dark" | "light"
+    int focused_token = -1;             // advanced mode: index into the token table (-1 = none)
+    std::string token_hex_buffer;       // buffered hex for the focused token (Enter applies)
+    std::string status;                 // one-line status shown in the editor footer
+    core::ThemeDefinition draft;        // working palette (rendered live)
 };
 
 class MainViewModel {
@@ -347,6 +372,8 @@ public:
     void cmd_open_properties();
     void handle_dropped_files(const std::vector<std::string>& paths, std::string_view dest_folder, bool force_copy);
     void retry_failed_file_op();
+    /// Rerun the failed operation through an elevated helper (UAC, `--file-op-elevated`).
+    void retry_failed_file_op_elevated();
 
     const core::FileOperationCoordinator& coordinator() const noexcept { return coordinator_; }
     FileOpDialogState& file_op_dialog() noexcept { return file_op_dialog_; }
@@ -408,6 +435,8 @@ public:
 
     // Settings Window (`Ctrl+,`, §1.5, §1.6)
     SettingsUiState& settings_ui() noexcept { return settings_ui_; }
+    ThemeEditorUiState& theme_editor_ui() noexcept { return theme_editor_ui_; }
+    const ThemeEditorUiState& theme_editor_ui() const noexcept { return theme_editor_ui_; }
     const SettingsUiState& settings_ui() const noexcept { return settings_ui_; }
     UpdateUiState& update_ui() noexcept { return update_ui_; }
     const UpdateUiState& update_ui() const noexcept { return update_ui_; }
@@ -420,6 +449,14 @@ public:
     void dismiss_update_toast();
     void show_update_toast_for(const std::string& tag);
     void open_settings(size_t initial_section_idx = 0);
+    /// Theme editor (ActiveOverlay::ThemeEditor). Opens with a draft cloned from `base_id`
+    /// (falls back to the active theme), simple mode by default.
+    void open_theme_editor(std::string_view base_id = {});
+    void theme_editor_derive_simple();       // re-derive draft palette from seed_buffer + simple_variant
+    void theme_editor_apply_token_hex();     // commit token_hex_buffer -> focused token
+    void theme_editor_focus_token(int token_index);
+    void theme_editor_save(bool apply);      // write expstrap/data/themes/<id>.json (never clobbers a builtin id)
+    void theme_editor_refresh_themes();      // reload expstrap/data/themes/*.json from disk
     void apply_setting_mutation(std::string_view setting_id);
     void apply_setting_value(std::string_view setting_id, std::string_view choice_value);
     void apply_setting_reset(std::string_view setting_id);
@@ -521,6 +558,7 @@ private:
     MultiRenameState multi_rename_;
     std::string preview_target_path_;
     SettingsUiState settings_ui_;
+    ThemeEditorUiState theme_editor_ui_;
     UpdateUiState update_ui_;
     bool customize_mode_ = false;
     core::remote::RemoteVirtualFs remote_vfs_;

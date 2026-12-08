@@ -27,6 +27,7 @@ namespace {
 constexpr UINT WM_EXPSTRAP_FS_CHANGED = WM_APP + 42;
 constexpr UINT WM_EXPSTRAP_TRAY_EVENT = WM_APP + 43;
 constexpr UINT WM_EXPSTRAP_LIGHT_REPAINT = WM_APP + 44;
+constexpr UINT WM_EXPSTRAP_ACTIVATE_EXISTING = WM_APP + 45; // single-instance activate (from Program.cpp)
 constexpr UINT_PTR TIMER_SUBMENU_HOVER = 0xE571;
 constexpr UINT_PTR TIMER_PREVIEW_DEBOUNCE = 0xE572;
 constexpr UINT_PTR TIMER_FS_DEBOUNCE      = 0xE573;
@@ -129,6 +130,10 @@ const shell::UnifiedMenuItem* resolve_submenu_parent(
 #endif
 
 #if defined(_WIN32)
+static size_t zone_index_of(const std::vector<HitZone>& zones, const std::vector<HitZone>::reverse_iterator& it) {
+    return static_cast<size_t>(zones.rend() - it) - 1;
+}
+
 float MainWindow::measure_text_width(IDWriteTextFormat* fmt, std::string_view utf8) {
     if (!dwrite_factory_ || !fmt || utf8.empty()) return 0.0f;
     const std::wstring wide = win::utf8_to_wide(utf8);
@@ -595,6 +600,13 @@ void MainWindow::draw_vector_icon(
         rt_->FillRectangle({x + sz * 0.14f, y + sz * 0.62f, x + sz * 0.14f + bw, y + sz * 0.86f}, br);
         rt_->FillRectangle({x + sz * 0.40f, y + sz * 0.40f, x + sz * 0.40f + bw, y + sz * 0.86f}, br);
         rt_->FillRectangle({x + sz * 0.66f, y + sz * 0.18f, x + sz * 0.66f + bw, y + sz * 0.86f}, br);
+    } else if (icon_id == "filter") {
+        // Funnel: wide rim tapering to a narrow spout with a stem.
+        rt_->DrawLine({x + sz * 0.12f, y + sz * 0.20f}, {x + sz * 0.88f, y + sz * 0.20f}, br, sw);
+        rt_->DrawLine({x + sz * 0.12f, y + sz * 0.20f}, {x + sz * 0.42f, y + sz * 0.55f}, br, sw);
+        rt_->DrawLine({x + sz * 0.88f, y + sz * 0.20f}, {x + sz * 0.58f, y + sz * 0.55f}, br, sw);
+        rt_->DrawLine({x + sz * 0.42f, y + sz * 0.55f}, {x + sz * 0.42f, y + sz * 0.82f}, br, sw);
+        rt_->DrawLine({x + sz * 0.58f, y + sz * 0.55f}, {x + sz * 0.58f, y + sz * 0.82f}, br, sw);
     } else if (icon_id == "panel_right") {
         rt_->DrawRectangle({x + 1.5f, y + 2.5f, x + sz - 1.5f, y + sz - 2.5f}, br, sw);
         rt_->DrawLine({x + sz * 0.66f, y + 2.5f}, {x + sz * 0.66f, y + sz - 2.5f}, br, sw);
@@ -864,6 +876,12 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
                 InvalidateRect(hwnd_, nullptr, FALSE);
                 return 0;
             }
+            if (vm_.active_overlay() == vm::ActiveOverlay::ThemeEditor) {
+                return 0; // modal: swallow (the preview strip has no scroll)
+            }
+            if (vm_.active_overlay() != vm::ActiveOverlay::None) {
+                return 0; // any other modal overlay: the file view behind stays put
+            }
             auto& pane = vm_.focused_pane();
             const float before = pane.scroll_y;
             pane.scroll_y = std::max(0.0f, pane.scroll_y - static_cast<float>(delta) * 0.6f);
@@ -882,6 +900,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
                 const float my = static_cast<float>(GET_Y_LPARAM(lp));
                 press_feedback_.active = false;
                 for (auto it = hit_zones_.rbegin(); it != hit_zones_.rend(); ++it) {
+                    if (zone_index_of(hit_zones_, it) < overlay_zone_base_) continue;
                     if (it->contains(mx, my)) { press_feedback_.zone = *it; press_feedback_.active = true; break; }
                 }
             }
@@ -934,18 +953,45 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
             // §25: OLE IDropTarget — accepts HDROP **and** CIDA (7-Zip/shell PIDL arrays)
             OleInitialize(nullptr); // IDropTarget registration requires OLE on this thread
             drop_target_ = new shell::DropTarget([this](IDataObject* data, const std::vector<std::string>& paths) {
-                if (vm_.focused_pane().is_home()) return;
-                const std::string dest = vm_.focused_pane().current_path;
-                // §25: shell copy engine understands CF_HDROP + CIDA PIDL arrays (7-Zip & Explorer).
-                bool ok = shell::Win32ShellFileOperation::copy_dropped_data_object(hwnd_, data, dest);
-                if (!ok && !paths.empty()) {
-                    shell::Win32ShellFileOperation ops(hwnd_);
-                    ok = ops.copy_items(paths, dest, core::ConflictResolution::RenameWithSuffix).success;
+                if (vm_.focused_pane().is_home()) { reset_drop_indicator(); return; }
+                // §9 (v0.0.6): dropping onto a *folder row* copies INTO that folder; otherwise the
+                // current directory. (The drop-target highlight already told the user which applies.)
+                std::string dest = vm_.focused_pane().current_path;
+                if (external_drop_row_ < vm_.focused_pane().items.size()) {
+                    const auto& e = vm_.focused_pane().items[external_drop_row_];
+                    if (e.is_directory) dest = e.full_path;
                 }
-                (void)ok;
+                // §25: shell copy engine understands CF_HDROP + CIDA PIDL arrays (7-Zip & Explorer).
+                const bool ok = shell::Win32ShellFileOperation::copy_dropped_data_object(hwnd_, data, dest);
+                if (!ok && !paths.empty()) {
+                    // Fallback through the normal pipeline — it surfaces a retryable error dialog.
+                    vm_.handle_dropped_files(paths, dest, /*force_copy=*/true);
+                }
+                reset_drop_indicator();
                 vm_.refresh_current();
                 InvalidateRect(hwnd_, nullptr, FALSE);
             });
+            drop_target_->set_drag_hover_callbacks(
+                [this](LONG sx, LONG sy, const std::vector<std::string>& paths) {
+                    POINT client{sx, sy};
+                    ScreenToClient(hwnd_, &client);
+                    const bool home = vm_.focused_pane().is_home();
+                    external_drop_row_ = home ? kNoExternalDropRow
+                                       : row_index_under(static_cast<float>(client.x), static_cast<float>(client.y));
+                    std::string dest = home ? std::string() : vm_.focused_pane().current_path;
+                    if (external_drop_row_ < vm_.focused_pane().items.size()) {
+                        const auto& e = vm_.focused_pane().items[external_drop_row_];
+                        if (e.is_directory) dest = e.full_path;
+                    }
+                    auto& di = vm_.drop_indicator();
+                    di.active = !home;
+                    di.item_count = paths.size();
+                    di.hover_x = client.x;
+                    di.hover_y = client.y;
+                    di.target_folder = dest;
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                },
+                [this]() { reset_drop_indicator(); });
             RegisterDragDrop(hwnd_, static_cast<IDropTarget*>(drop_target_));
             return 0;
         }
@@ -984,10 +1030,86 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_EXPSTRAP_TRAY_EVENT: {
-            if (lp == WM_LBUTTONUP || lp == WM_LBUTTONDBLCLK) {
+            const UINT ev = static_cast<UINT>(lp);
+            if (ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK) {
                 ShowWindow(hwnd_, SW_RESTORE);
                 SetForegroundWindow(hwnd_);
+                return 0;
             }
+            if (ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU) {
+                // §8 (v0.0.6): full tray menu — Open / Settings / Check for Updates / Restart / Exit.
+                constexpr UINT kTrayOpen = 41001, kTraySettings = 41002, kTrayUpdates = 41003,
+                               kTrayRestart = 41004, kTrayExit = 41005;
+                HMENU menu = CreatePopupMenu();
+                if (menu) {
+                    AppendMenuW(menu, MF_STRING, kTrayOpen,     L"Open expstrap");
+                    AppendMenuW(menu, MF_STRING, kTraySettings, L"Settings");
+                    AppendMenuW(menu, MF_STRING, kTrayUpdates,  L"Check for Updates");
+                    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+                    AppendMenuW(menu, MF_STRING, kTrayRestart,  L"Restart expstrap");
+                    AppendMenuW(menu, MF_STRING, kTrayExit,     L"Exit");
+                    POINT pt{};
+                    GetCursorPos(&pt);
+                    // Required so the menu dismisses when the user clicks elsewhere.
+                    SetForegroundWindow(hwnd_);
+                    const UINT picked = static_cast<UINT>(TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+                                                                          pt.x, pt.y, 0, hwnd_, nullptr));
+                    DestroyMenu(menu);
+                    switch (picked) {
+                        case kTrayOpen:
+                            ShowWindow(hwnd_, SW_RESTORE);
+                            SetForegroundWindow(hwnd_);
+                            break;
+                        case kTraySettings:
+                            vm_.open_settings();
+                            ShowWindow(hwnd_, SW_RESTORE);
+                            SetForegroundWindow(hwnd_);
+                            break;
+                        case kTrayUpdates:
+                            vm_.start_update_check(/*user_initiated=*/true);
+                            break;
+                        case kTrayRestart:
+                            // Relaunch AFTER the old process exits (single-instance will otherwise
+                            // just forward to this still-running instance and exit).
+                            {
+                                wchar_t exe[MAX_PATH]{};
+                                if (GetModuleFileNameW(nullptr, exe, MAX_PATH) > 0) {
+                                    wchar_t cmd[MAX_PATH + 64]{};
+                                    _snwprintf(cmd, MAX_PATH + 64, L"/c timeout /t 2 /nobreak >nul & start \"\" \"%ls\"", exe);
+                                    const HINSTANCE rc = ShellExecuteW(nullptr, L"open", L"cmd.exe", cmd, nullptr, SW_HIDE);
+                                    (void)rc;
+                                }
+                                PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+                            }
+                            break;
+                        case kTrayExit:
+                            PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+                            break;
+                        default: break; // menu dismissed
+                    }
+                }
+                return 0;
+            }
+            return 0;
+        }
+        case WM_COPYDATA: {
+            // Single-instance handoff: another expstrap process forwarded the folder to open.
+            const auto* cds = reinterpret_cast<const COPYDATASTRUCT*>(lp);
+            if (cds && cds->dwData == 0x45585346u /* 'EXSF' */ && cds->lpData && cds->cbData >= sizeof(wchar_t)) {
+                std::wstring w(reinterpret_cast<const wchar_t*>(cds->lpData), cds->cbData / sizeof(wchar_t));
+                while (!w.empty() && w.back() == L'\0') w.pop_back();
+                const std::string path = win::wide_to_utf8(w);
+                ShowWindow(hwnd_, SW_RESTORE);
+                SetForegroundWindow(hwnd_);
+                if (!path.empty()) vm_.new_tab(path);
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return TRUE;
+            }
+            return FALSE;
+        }
+        case WM_EXPSTRAP_ACTIVATE_EXISTING: {
+            ShowWindow(hwnd_, SW_RESTORE);
+            SetForegroundWindow(hwnd_);
             return 0;
         }
         case WM_HOTKEY: {
@@ -1033,6 +1155,55 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd_, msg, wp, lp);
 }
 
+// In search mode every result should say WHERE it lives. If the user's column set has no visible
+// "path" column, synthesize a temporary "Location" column right after Name (render-only; the user's
+// saved column layout is untouched).
+std::vector<core::ColumnState> effective_columns(const vm::TabState& pane) {
+    std::vector<core::ColumnState> cols = pane.columns;
+    if (!pane.in_search_mode) return cols;
+    bool has_path = false;
+    for (const auto& c : cols) {
+        if (c.id == "path" && c.visible) { has_path = true; break; }
+    }
+    if (has_path) return cols;
+    core::ColumnState path_col;
+    path_col.id = "path";
+    path_col.title = "Location";
+    path_col.width = 340;
+    path_col.visible = true;
+    auto it = cols.begin();
+    for (; it != cols.end(); ++it) {
+        if (it->id == "name") { ++it; break; }
+    }
+    cols.insert(it, path_col);
+    return cols;
+}
+
+float MainWindow::density_scale() const {
+    const std::string& d = vm_.env().settings().density;
+    if (d == "compact") return 0.82f;
+    if (d == "spacious") return 1.18f;
+    return 1.0f;
+}
+
+void MainWindow::reset_drop_indicator() {
+    external_drop_row_ = kNoExternalDropRow;
+    vm_.drop_indicator().active = false;
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+size_t MainWindow::row_index_under(float x, float y) const {
+    for (auto it = hit_zones_.rbegin(); it != hit_zones_.rend(); ++it) {
+        if (it->kind != HitZone::Kind::FileRow || !it->contains(x, y)) continue;
+        const auto& pane = vm_.focused_pane();
+        if (it->index < pane.items.size() && pane.items[it->index].is_directory) {
+            return static_cast<size_t>(it->index);
+        }
+        return kNoExternalDropRow;
+    }
+    return kNoExternalDropRow;
+}
+
 void MainWindow::render_frame() {
     if (!ensure_device_resources()) return;
     hit_zones_.clear();
@@ -1044,8 +1215,9 @@ void MainWindow::render_frame() {
     rt_->Clear(to_d2d(th.colors.background));
 
     cap_bar_h_ = th.metrics.titlebar_height;
-    constexpr float kToolbarH   = 44.0f;
-    constexpr float kStatusBarH = 26.0f;
+    const float dscale = density_scale();
+    const float kToolbarH   = 44.0f * dscale;
+    const float kStatusBarH = 26.0f * dscale;
     const bool show_toolbar_now    = vm_.env().settings().show_toolbar;
     const bool show_statusbar_now  = vm_.env().settings().show_status_bar;
     const float toolbar_h   = show_toolbar_now   ? kToolbarH   : 0.0f;
@@ -1065,9 +1237,15 @@ void MainWindow::render_frame() {
 
     if (vm_.env().settings().show_sidebar) {
         const float sb_w = static_cast<float>(std::clamp(vm_.env().settings().sidebar_width_px, 160, 480));
-        render_sidebar(0.0f, body_y, sb_w, body_h);
-        content_x += sb_w;
-        content_w = std::max(0.0f, content_w - sb_w);
+        const bool sidebar_right = (vm_.env().settings().sidebar_position == "right");
+        if (sidebar_right) {
+            render_sidebar(std::max(0.0f, sz.width - sb_w), body_y, sb_w, body_h);
+            content_w = std::max(0.0f, content_w - sb_w);   // content stays left; sidebar docks right
+        } else {
+            render_sidebar(0.0f, body_y, sb_w, body_h);
+            content_x += sb_w;
+            content_w = std::max(0.0f, content_w - sb_w);
+        }
     }
 
     if (vm_.env().settings().show_preview_pane && !vm_.active_tab().is_home()) {
@@ -1122,8 +1300,51 @@ void MainWindow::render_frame() {
     if (vm_.is_customize_mode()) {
         render_customize_overlay(sz.width, sz.height);
     }
+    overlay_zone_base_ = hit_zones_.size();
     if (vm_.active_overlay() != vm::ActiveOverlay::None) {
         render_active_overlay(sz.width, sz.height);
+    } else {
+        overlay_zone_base_ = 0; // every zone is clickable
+    }
+
+    // §9 (v0.0.6): external drag-over — highlight the hovered folder row and float a "drop N items"
+    // badge at the cursor. DragLeave/Drop reset it (see reset_drop_indicator).
+    if (vm_.drop_indicator().active) {
+        const auto& di = vm_.drop_indicator();
+        ID2D1SolidColorBrush* drow_br = nullptr;
+        if (rt_->CreateSolidColorBrush(to_d2d(th.colors.selection_bg), &drow_br) == S_OK && drow_br) {
+            if (external_drop_row_ != kNoExternalDropRow) {
+                const bool want_right = vm_.is_right_pane_focused();
+                for (const auto& zone : hit_zones_) {
+                    if (zone.kind != HitZone::Kind::FileRow) continue;
+                    if (static_cast<size_t>(zone.index) != external_drop_row_) continue;
+                    if (zone.right_pane != want_right) continue;
+                    const D2D1_RECT_F zr{zone.x - 1.0f, zone.y, zone.x + zone.w + 1.0f, zone.y + zone.h};
+                    rt_->FillRectangle(zr, drow_br);
+                    drow_br->SetColor(to_d2d(th.colors.accent));
+                    rt_->DrawRectangle(zr, drow_br, 1.5f);
+                    break;
+                }
+            }
+            drow_br->Release();
+        }
+        // Badge: target folder leaf + item count.
+        std::string badge = "Drop to copy " + std::to_string(di.item_count) + (di.item_count == 1 ? " item into " : " items into ");
+        const std::string leaf = core::PathUtils::file_name(di.target_folder.empty() ? vm_.focused_pane().current_path : di.target_folder);
+        badge += leaf.empty() ? std::string("here") : leaf;
+        const std::string badge_w_text = badge;
+        const float bw = std::min(360.0f, measure_text_width(fmt_small_, badge_w_text) + 28.0f);
+        const float bx = std::clamp(static_cast<float>(di.hover_x) + 16.0f, 6.0f, std::max(6.0f, sz.width - bw - 6.0f));
+        const float by = std::clamp(static_cast<float>(di.hover_y) + 18.0f, 6.0f, std::max(6.0f, sz.height - 34.0f));
+        const D2D1_RECT_F badge_r{bx, by, bx + bw, by + 28.0f};
+        ID2D1SolidColorBrush* b_br = nullptr;
+        if (rt_->CreateSolidColorBrush(to_d2d(th.colors.surface), &b_br) == S_OK && b_br) {
+            draw_rect_themed(rt_, b_br, th, badge_r, 4.0f, th.colors.surface, &th.colors.accent);
+            draw_vector_icon(b_br, "folder", badge_r.left + 7.0f, badge_r.top + 6.0f, 15.0f, th.colors.accent);
+            draw_utf8_text(rt_, fmt_small_, b_br, th.colors.text_primary, badge_w_text,
+                           {badge_r.left + 27.0f, badge_r.top, badge_r.right - 6.0f, badge_r.bottom});
+            b_br->Release();
+        }
     }
 
     // §3 update toast: bottom-right, non-modal, one-time per release (suppressed while a modal overlay is up)
@@ -1353,7 +1574,7 @@ void MainWindow::render_nav_toolbar(float width, float y, float h) {
     // Right-side utility cluster: neat mono icons (View / Dual Pane / Folder Sizes / Info Panel / Settings).
     // Themes moved into Settings -> Appearance (Theme Gallery + In-App Theme Editor), no more pills.
     const float search_w = 196.0f;
-    const float right_btns_w = 200.0f;
+    const float right_btns_w = 238.0f;
     const float addr_w = std::max(140.0f, width - x - search_w - right_btns_w - 20.0f);
 
     const D2D1_RECT_F addr_r{x + 4.0f, y + 6.0f, x + 4.0f + addr_w, y + h - 6.0f};
@@ -1428,6 +1649,7 @@ void MainWindow::render_nav_toolbar(float width, float y, float h) {
         ux += 38.0f;
     }
     draw_icon_btn("dual_pane",    HitZone::Kind::DualPaneButton, vm_.is_dual_pane());
+    draw_icon_btn("filter",       HitZone::Kind::FilterDropdownBtn, filter_dropdown_open_);
     draw_icon_btn("sizes",        HitZone::Kind::SizesToggleBtn, focused_now.folder_sizes_view);
     draw_icon_btn("panel_right",  HitZone::Kind::PanelToggleBtn, vm_.env().settings().show_preview_pane);
     draw_icon_btn("gear",         HitZone::Kind::SettingsButton, false);
@@ -1458,7 +1680,7 @@ void MainWindow::render_sidebar(float x, float y, float w, float h) {
 
         if (grp.collapsed) continue;
         for (const auto& node : grp.nodes) {
-            const float row_h = (node.used_ratio >= 0.0) ? 42.0f : 28.0f;
+            const float row_h = ((node.used_ratio >= 0.0) ? 42.0f : 28.0f) * density_scale();
             if (cy + row_h > y + h) break;
 
             const bool active = (vm_.focused_pane().current_path == node.target_path);
@@ -1595,7 +1817,7 @@ void MainWindow::render_pane(vm::TabState& pane, bool is_right_pane, float x, fl
         const float cell_w0 = (pane.view_mode == core::ViewMode::Grid) ? 140.0f
                             : (pane.view_mode == core::ViewMode::Tiles) ? 230.0f : 0.0f;
         const size_t cols0 = (cell_w0 > 0.0f) ? std::max<size_t>(1, static_cast<size_t>(std::floor((w - 16.0f) / cell_w0))) : 1;
-        const float row_h0 = (cell_w0 > 0.0f) ? 114.0f : th.metrics.row_height;
+        const float row_h0 = (cell_w0 > 0.0f) ? 114.0f : th.metrics.row_height * density_scale();
         const float list_h0 = h - ((pane.view_mode == core::ViewMode::Details) ? 28.0f : 0.0f);
         const double rows = std::ceil(pane.items.size() / static_cast<double>(cols0));
         const float max_scroll = std::max(0.0f, static_cast<float>(rows) * row_h0 - std::max(0.0f, list_h0));
@@ -1608,9 +1830,10 @@ void MainWindow::render_pane(vm::TabState& pane, bool is_right_pane, float x, fl
     if (pane.view_mode == core::ViewMode::Details) {
         const float hdr_h = 28.0f;
         draw_rect_themed(rt_, br, th, {x, y, x + w, y + hdr_h}, 0.0f, th.colors.surface, &th.colors.border);
+        const auto eff_cols = effective_columns(pane);
         float col_x = x + 12.0f;
-        for (size_t ci = 0; ci < pane.columns.size(); ++ci) {
-            const auto& col = pane.columns[ci];
+        for (size_t ci = 0; ci < eff_cols.size(); ++ci) {
+            const auto& col = eff_cols[ci];
             if (!col.visible) continue;
             std::string title = col.title;
             if (pane.sort_spec.column_id == col.id) {
@@ -1628,7 +1851,7 @@ void MainWindow::render_pane(vm::TabState& pane, bool is_right_pane, float x, fl
     const bool is_grid = (pane.view_mode == core::ViewMode::Grid || pane.view_mode == core::ViewMode::Tiles);
     const float cell_w = (pane.view_mode == core::ViewMode::Grid) ? 140.0f : 230.0f;
     const size_t cols_per_row = is_grid ? std::max<size_t>(1, static_cast<size_t>(std::floor((w - 16.0f) / cell_w))) : 1;
-    const float row_h = is_grid ? 114.0f : th.metrics.row_height;
+    const float row_h = is_grid ? 114.0f : th.metrics.row_height * density_scale();
 
     const auto slice = core::FileListEngine::compute_virtual_slice(
         pane.items.size(), pane.scroll_y, list_h, row_h, cols_per_row);
@@ -1692,9 +1915,17 @@ void MainWindow::render_pane(vm::TabState& pane, bool is_right_pane, float x, fl
             draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary,
                            display_name,
                            {rrect.left + 6.0f, rrect.top + 66.0f, rrect.right - 6.0f, rrect.top + 88.0f});
-            draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted,
-                           entry.is_directory ? "Folder" : entry.formatted_size(),
-                           {rrect.left + 6.0f, rrect.top + 88.0f, rrect.right - 6.0f, rrect.bottom - 4.0f});
+            {
+                std::string sub = entry.is_directory ? "Folder" : entry.formatted_size();
+                if (pane.in_search_mode) {
+                    const std::string parent = core::PathUtils::parent_path(entry.full_path);
+                    sub = parent.empty() ? entry.full_path : parent;
+                    if (sub.size() > 46) sub = "..." + sub.substr(sub.size() - 43); // keep the tail (closest folder)
+                }
+                draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted,
+                               sub,
+                               {rrect.left + 6.0f, rrect.top + 88.0f, rrect.right - 6.0f, rrect.bottom - 4.0f});
+            }
         } else {
             // Details / List view: real cached BGRA shell icon + overlays (`SHGFI_ADDOVERLAYS`) — zero emoji!
             shell::RgbaIconBitmap ico;
@@ -1707,8 +1938,9 @@ void MainWindow::render_pane(vm::TabState& pane, bool is_right_pane, float x, fl
                                  entry.is_directory ? th.colors.accent : th.colors.text_secondary);
             }
 
+            const auto eff_cols2 = effective_columns(pane);
             float col_x = x + 12.0f;
-            for (const auto& col : pane.columns) {
+            for (const auto& col : eff_cols2) {
                 if (!col.visible) continue;
                 std::string cell;
                 float text_pad = 0.0f;
@@ -1728,7 +1960,14 @@ void MainWindow::render_pane(vm::TabState& pane, bool is_right_pane, float x, fl
                 else if (col.id == "created") cell = entry.formatted_created();
                 else if (col.id == "attributes") cell = entry.formatted_attributes();
                 else if (col.id == "extension") cell = entry.extension;
-                else if (col.id == "path") cell = entry.full_path;
+                else if (col.id == "path") {
+                    if (pane.in_search_mode) {
+                        const std::string parent = core::PathUtils::parent_path(entry.full_path);
+                        cell = parent.empty() ? entry.full_path : parent; // show WHERE the result lives
+                    } else {
+                        cell = entry.full_path;
+                    }
+                }
                 else {
                     cell = vm_.plugin_host().compute_column_cell(col.id, entry.full_path, entry.is_directory);
                 }
@@ -2231,19 +2470,18 @@ void MainWindow::render_status_bar(float width, float y, float h) {
     left += "  |  " + vm_.status_message();
     draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary, left, {12.0f, y, width - 260.0f, y + h});
 
-    const std::string right = "Free: " + core::FileEntry::format_bytes(vm_.current_drive_free_bytes()) +
-                              "  |  " + th.name;
-    draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, right, {width - 374.0f, y, width - 118.0f, y + h});
+    const std::string right = core::FileEntry::format_bytes(vm_.current_drive_free_bytes()) + " free";
+    draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, right, {width - 200.0f, y, width - 12.0f, y + h});
 
-    // §12: filter dropdown button — shows current filter, opens a menu (remember/default handled by settings)
-    const float fb_w = 96.0f;
-    const D2D1_RECT_F fbtn{width - 112.0f, y + 2.0f, width - 8.0f, y + h - 2.0f};
-    const bool fhov = (mouse_x_ >= fbtn.left && mouse_x_ <= fbtn.right && mouse_y_ >= fbtn.top && mouse_y_ <= fbtn.bottom);
-    draw_rect_themed(rt_, br, th, fbtn, 4.0f, (fhov || filter_dropdown_open_) ? th.colors.hover_bg : th.colors.surface_alt, &th.colors.border);
-    const std::string flabel = "Filter: " + pane.active_filter;
-    draw_utf8_text(rt_, fmt_small_, br, th.colors.text_primary, flabel, {fbtn.left + 6.0f, fbtn.top, fbtn.right - 14.0f, fbtn.bottom});
-    draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, "v", {fbtn.right - 14.0f, fbtn.top, fbtn.right - 2.0f, fbtn.bottom});
-    hit_zones_.push_back({HitZone::Kind::FilterDropdownBtn, fbtn.left, fbtn.top, fbtn.right - fbtn.left, fbtn.bottom - fbtn.top, 0, {}, false, 0});
+    // §6 (v0.0.6): the filter menu now lives in the toolbar (third icon) as a funnel glyph. When a
+    // non-default filter is active, surface it as a small chip on the far right of the status bar.
+    if (pane.active_filter != "all" && !pane.active_filter.empty()) {
+        const float chip_w = std::min(150.0f, measure_text_width(fmt_small_, pane.active_filter) + 56.0f);
+        const D2D1_RECT_F chip{width - chip_w - 12.0f, y + 4.0f, width - 12.0f, y + h - 4.0f};
+        draw_rect_themed(rt_, br, th, chip, 4.0f, th.colors.selection_bg);
+        draw_vector_icon(br, "filter", chip.left + 4.0f, chip.top + 3.0f, 12.0f, th.colors.accent);
+        draw_utf8_text(rt_, fmt_small_, br, th.colors.accent, pane.active_filter, {chip.left + 20.0f, chip.top, chip.right - 6.0f, chip.bottom});
+    }
 
     br->Release();
 }
@@ -2263,7 +2501,7 @@ void MainWindow::render_view_dropdown(float win_w, float win_h) {
         {"view_tiles",   "Tiles",   core::ViewMode::Tiles},
     };
     const size_t n = std::size(kOpts);
-    const float item_h = 28.0f, pad = 6.0f;
+    const float item_h = 28.0f * density_scale(), pad = 6.0f;
     const float mw = 132.0f;
     const float mh = pad * 2.0f + n * item_h;
     const float anchor_r = view_btn_rect_.right > view_btn_rect_.left ? view_btn_rect_.right : (win_w - 40.0f);
@@ -2298,11 +2536,12 @@ void MainWindow::render_filter_dropdown(float win_w, float win_h) {
 
     static const char* kFilters[] = {"all", "files", "folders", "images", "videos", "audio", "documents", "archives"};
     const size_t n = std::size(kFilters);
-    const float item_h = 26.0f, pad = 6.0f;
+    const float item_h = 26.0f * density_scale(), pad = 6.0f;
     const float mw = 150.0f;
     const float mh = pad * 2.0f + n * item_h;
+    const float kToolbarH = 44.0f * density_scale();
     const float mx = std::clamp(win_w - mw - 8.0f, 6.0f, win_w - mw - 6.0f);
-    const float my = std::max(40.0f, win_h - 26.0f - mh - 4.0f);
+    const float my = std::max(40.0f, cap_bar_h_ + kToolbarH + 2.0f); // drop down from the toolbar button
 
     draw_rect_themed(rt_, br, th, {mx, my, mx + mw, my + mh}, th.metrics.menu_radius, th.colors.menu_bg, &th.colors.border);
     const std::string cur = vm_.focused_pane().active_filter;
@@ -2342,9 +2581,12 @@ void MainWindow::render_context_menu(float win_w, float win_h) {
         }
         const float mw = std::clamp(36.0f + widest + 96.0f, 180.0f, max_menu_w);
         (void)max_text;
+        const float dscale = density_scale();
+        const float item_h = 27.0f * dscale;
+        const float sep_h = 9.0f * dscale;
         float mh = 12.0f;
         for (const auto& it : items) {
-            mh += (it.origin == shell::MenuEntryOrigin::Separator) ? 9.0f : 27.0f;
+            mh += (it.origin == shell::MenuEntryOrigin::Separator) ? sep_h : item_h;
         }
         mh = std::min(mh, win_h - 16.0f);
 
@@ -2359,16 +2601,16 @@ void MainWindow::render_context_menu(float win_w, float win_h) {
         for (size_t i = 0; i < items.size(); ++i) {
             row_ys_out[i] = iy;
             const auto& it = items[i];
-            if (iy + 24.0f > my + mh) break;
+            if (iy + item_h - 3.0f > my + mh) break;
 
             if (it.origin == shell::MenuEntryOrigin::Separator) {
                 br->SetColor(to_d2d(th.colors.border));
                 rt_->DrawLine({mx + 10.0f, iy + 4.0f}, {mx + mw - 10.0f, iy + 4.0f}, br, 1.0f);
-                iy += 9.0f;
+                iy += sep_h;
                 continue;
             }
 
-            const D2D1_RECT_F ir{mx + 5.0f, iy, mx + mw - 5.0f, iy + 26.0f};
+            const D2D1_RECT_F ir{mx + 5.0f, iy, mx + mw - 5.0f, iy + item_h - 1.0f};
             const bool is_open_branch = (static_cast<size_t>(depth) < open_submenu_path_.size() && open_submenu_path_[depth] == i);
             const bool hov = (mouse_x_ >= ir.left && mouse_x_ <= ir.right && mouse_y_ >= ir.top && mouse_y_ <= ir.bottom);
             if ((hov || is_open_branch) && !it.disabled) {
@@ -2395,8 +2637,8 @@ void MainWindow::render_context_menu(float win_w, float win_h) {
                                {ir.right - 84.0f, ir.top, ir.right - 8.0f, ir.bottom});
             }
 
-            hit_zones_.push_back({HitZone::Kind::ContextMenuItem, ir.left, ir.top, ir.right - ir.left, 26.0f, i, {}, false, depth});
-            iy += 27.0f;
+            hit_zones_.push_back({HitZone::Kind::ContextMenuItem, ir.left, ir.top, ir.right - ir.left, item_h - 1.0f, i, {}, false, depth});
+            iy += item_h;
         }
     };
 
@@ -2492,17 +2734,20 @@ void MainWindow::render_settings_window(ID2D1SolidColorBrush* br, float win_w, f
     const std::string active_sec_name = all_sections.empty() ? "General" : all_sections[active_idx];
 
     const float rail_w = 196.0f;
+    const float ds = density_scale();
     rt_->DrawLine({px + rail_w, py + 52.0f}, {px + rail_w, py + ph}, br, 1.0f);
-    float sy = py + 62.0f;
+    const float ri_h = 28.0f * ds;   // rail item height (cozy baseline, density-aware)
+    const float ri_step = 32.0f * ds;
+    float sy = py + 60.0f;
     for (size_t s = 0; s < all_sections.size(); ++s) {
         const bool act = sui.search_query.empty() && (s == active_idx);
-        const D2D1_RECT_F sr{px + 10.0f, sy, px + rail_w - 10.0f, sy + 32.0f};
+        const D2D1_RECT_F sr{px + 10.0f, sy, px + rail_w - 10.0f, sy + ri_h};
         if (act) draw_rect_themed(rt_, br, th, sr, 4.0f, th.colors.selection_bg, &th.colors.accent);
         const std::string rail_lbl = (all_sections[s] == "Integration") ? "Explorer Replacement" : all_sections[s];
-        draw_utf8_text(rt_, act ? fmt_bold_ : fmt_body_, br, th.colors.text_primary,
-                       rail_lbl, {sr.left + 12.0f, sr.top, sr.right - 6.0f, sr.bottom});
-        hit_zones_.push_back({HitZone::Kind::SettingsSectionTab, sr.left, sr.top, sr.right - sr.left, 32.0f, s, {}, false, 0});
-        sy += 36.0f;
+        draw_utf8_text(rt_, act ? fmt_bold_ : fmt_small_, br, th.colors.text_primary,
+                       rail_lbl, {sr.left + 10.0f, sr.top, sr.right - 4.0f, sr.bottom});
+        hit_zones_.push_back({HitZone::Kind::SettingsSectionTab, sr.left, sr.top, sr.right - sr.left, ri_h, s, {}, false, 0});
+        sy += ri_step;
     }
 
     // Right scrollable pane
@@ -2580,23 +2825,38 @@ void MainWindow::render_settings_window(ID2D1SolidColorBrush* br, float win_w, f
                        {te_btn.left + 12.0f, te_btn.top, te_btn.right - 4.0f, te_btn.bottom});
         hit_zones_.push_back({HitZone::Kind::SettingsActionBtn, te_btn.left, te_btn.top, 170.0f, 32.0f, 0, "open_theme_editor", false, 0});
         cy += 64.0f;
-        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, "Hand-Crafted Theme Gallery (16 Built-in Themes + Adaptive)", {body.left, cy, body.right, cy + 24.0f});
+        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, "Hand-Crafted Theme Gallery (16 Built-in Themes)", {body.left, cy, body.right, cy + 24.0f});
         cy += 28.0f;
-        // Adaptive (OKLCH) card: one picked color drives BOTH light and dark variants ("Auto" follows Windows)
+        // §6 (v0.0.6): ONE Adaptive submenu — Light & Dark (and Auto) are all derived from YOUR seed
+        // color; there are no corporate preset pairs. Pick the seed via Adaptive Theme Seed Color or
+        // the Theme Editor (Simple mode).
+        draw_utf8_text(rt_, fmt_small_, br, th.colors.text_primary, "Adaptive  (one seed color → both palettes)",
+                       {body.left, cy, body.right - 8.0f, cy + 20.0f});
+        cy += 22.0f;
         draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted,
-                       "Adaptive generates a perceptually-harmonized light AND dark palette from a single seed color — pick Auto under Adaptive Theme Variant to follow Windows.",
-                       {body.left, cy, body.right - 8.0f, cy + 18.0f});
-        cy += 20.0f;
+                       "Perceptually-harmonized variants generated from your seed — Light, Dark, or Auto (follows Windows).",
+                       {body.left, cy, body.right - 8.0f, cy + 17.0f});
+        cy += 21.0f;
         {
-            const bool adaptive_sel = (th.id == "adaptive");
-            const D2D1_RECT_F ac{body.left, cy, body.left + 166.0f, cy + 44.0f};
+            const std::string& preset = vm_.env().settings().adaptive_preset;
+            const bool adaptive_active = (th.id == "adaptive");
             core::RgbaColor seed{217, 119, 6, 255};
             core::RgbaColor::parse_hex(vm_.env().settings().adaptive_seed_hex, seed);
-            draw_rect_themed(rt_, br, th, ac, 4.0f, th.colors.surface, adaptive_sel ? &th.colors.accent : &th.colors.border);
-            draw_rect_themed(rt_, br, th, {ac.left + 8.0f, ac.top + 10.0f, ac.left + 16.0f, ac.bottom - 10.0f}, 2.0f, seed);
-            draw_utf8_text(rt_, adaptive_sel ? fmt_bold_ : fmt_small_, br, th.colors.text_primary, "Adaptive",
-                           {ac.left + 22.0f, ac.top + 4.0f, ac.right - 6.0f, ac.bottom - 4.0f});
-            hit_zones_.push_back({HitZone::Kind::SetupThemeChip, ac.left, ac.top, 166.0f, 44.0f, 0, "adaptive", false, 0});
+            const char* labels[] = {"Auto (Windows)", "Light", "Dark"};
+            const char* payloads[] = {"adaptive_auto", "adaptive_light", "adaptive_dark"};
+            const char* preset_ids[] = {"auto", "light", "dark"};
+            float ax = body.left;
+            for (int vi = 0; vi < 3; ++vi) {
+                const float wchip = 150.0f;
+                const D2D1_RECT_F chip{ax, cy, ax + wchip, cy + 44.0f};
+                const bool sel = adaptive_active && (preset == preset_ids[vi]);
+                draw_rect_themed(rt_, br, th, chip, 4.0f, th.colors.surface, sel ? &th.colors.accent : &th.colors.border);
+                draw_rect_themed(rt_, br, th, {chip.left + 8.0f, chip.top + 10.0f, chip.left + 16.0f, chip.bottom - 10.0f}, 2.0f, seed);
+                draw_utf8_text(rt_, sel ? fmt_bold_ : fmt_small_, br, th.colors.text_primary, labels[vi],
+                               {chip.left + 22.0f, chip.top, chip.right - 6.0f, chip.bottom});
+                hit_zones_.push_back({HitZone::Kind::SettingsActionBtn, chip.left, chip.top, wchip, 44.0f, 0, payloads[vi], false, 0});
+                ax += wchip + 8.0f;
+            }
             cy += 52.0f;
         }
         float gx = body.left;
@@ -2754,20 +3014,24 @@ void MainWindow::render_settings_window(ID2D1SolidColorBrush* br, float win_w, f
         if (drop_desc) drop_current = core::SettingsCatalog::format_value(st, drop_desc->id);
     }
 
+    const float row_h = 46.0f * ds;
+    const float row_gap = 3.0f * ds;
     for (const auto& d : descriptors) {
-        const float rh = 52.0f;
+        const float rh = row_h;
         if (cy + rh >= body.top - 20.0f && cy <= body.bottom + 20.0f) {
-            const D2D1_RECT_F row{body.left, cy, body.right - 8.0f, cy + rh - 4.0f};
+            const D2D1_RECT_F row{body.left, cy, body.right - 8.0f, cy + rh - row_gap};
             draw_rect_themed(rt_, br, th, row, 4.0f, th.colors.background, &th.colors.border);
 
+            const float label_h = 17.0f * ds;
             draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, d.label,
-                           {row.left + 12.0f, row.top + 5.0f, row.right - 220.0f, row.top + 25.0f});
+                           {row.left + 10.0f, row.top + 2.0f * ds, row.right - 220.0f, row.top + 2.0f * ds + label_h});
             draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, d.description,
-                           {row.left + 12.0f, row.top + 25.0f, row.right - 220.0f, row.bottom - 4.0f});
+                           {row.left + 10.0f, row.top + 1.0f + label_h, row.right - 220.0f, row.bottom - 2.0f * ds});
 
             const std::string val_str = core::SettingsCatalog::format_value(st, d.id);
             const std::string def_str = core::SettingsCatalog::format_value(factory_defaults, d.id);
-            const D2D1_RECT_F ctrl{row.right - 196.0f, row.top + 10.0f, row.right - 68.0f, row.bottom - 10.0f};
+            const float ctrl_inset = std::max(4.0f, row.bottom - row.top - 30.0f) * 0.5f;
+            const D2D1_RECT_F ctrl{row.right - 196.0f, row.top + ctrl_inset, row.right - 68.0f, row.bottom - ctrl_inset};
             const bool is_on = (d.kind == core::SettingControlKind::Toggle &&
                                 (val_str == "ON" || val_str.rfind("ON ", 0) == 0 || val_str == "On" || val_str == "true"));
             draw_rect_themed(rt_, br, th, ctrl, 4.0f, is_on ? th.colors.selection_bg : th.colors.surface_alt,
@@ -2780,7 +3044,7 @@ void MainWindow::render_settings_window(ID2D1SolidColorBrush* br, float win_w, f
             if (drop_desc && d.id == drop_desc->id) drop_anchor = ctrl;
 
             if (val_str != def_str) {
-                const D2D1_RECT_F rbtn{row.right - 62.0f, row.top + 10.0f, row.right - 10.0f, row.bottom - 10.0f};
+                const D2D1_RECT_F rbtn{row.right - 62.0f, row.top + ctrl_inset, row.right - 10.0f, row.bottom - ctrl_inset};
                 draw_rect_themed(rt_, br, th, rbtn, 4.0f, th.colors.surface_alt, &th.colors.border);
                 draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary, "Reset", {rbtn.left + 9.0f, rbtn.top, rbtn.right, rbtn.bottom});
                 hit_zones_.push_back({HitZone::Kind::SettingsResetControl, rbtn.left, rbtn.top, 52.0f, ctrl.bottom - ctrl.top, 0, d.id, false, 0});
@@ -3030,37 +3294,206 @@ void MainWindow::render_active_overlay(float win_w, float win_h) {
             ry += 29.0f;
         }
     } else if (ov == vm::ActiveOverlay::ThemeEditor) {
-        const float pw = 660.0f, ph = 490.0f;
+        // §6 (v0.0.6): REAL theme editor — simple mode derives a full OKLCH palette from one seed
+        // color; advanced mode edits every palette token live. Footer is pinned to the panel bottom;
+        // body height differs between modes.
+        auto& te = vm_.theme_editor_ui();
+        const auto& d   = te.draft;
+        const auto& dc  = d.colors;
+
+        const float pw = 720.0f, ph = 600.0f;
         const float px = (win_w - pw) * 0.5f, py = (win_h - ph) * 0.5f;
         draw_rect_themed(rt_, br, th, {px, py, px + pw, py + ph}, th.metrics.corner_radius + 2.0f, th.colors.surface, &th.colors.border);
-        draw_utf8_text(rt_, fmt_title_, br, th.colors.text_primary, "Live Theme Gallery & Editor",
-                       {px + 20.0f, py + 14.0f, px + 460.0f, py + 44.0f});
 
-        float cx = px + 20.0f, cy = py + 54.0f;
-        for (const auto& t : vm_.env().themes()) {
-            const D2D1_RECT_F chip{cx, cy, cx + 196.0f, cy + 38.0f};
-            const bool act = (t.id == th.id);
-            draw_rect_themed(rt_, br, th, chip, 4.0f, t.colors.surface, act ? &th.colors.accent : &t.colors.border);
-            br->SetColor(to_d2d(t.colors.accent));
-            rt_->FillRectangle({chip.left + 6.0f, chip.top + 8.0f, chip.left + 12.0f, chip.bottom - 8.0f}, br);
-            draw_utf8_text(rt_, act ? fmt_bold_ : fmt_body_, br, t.colors.text_primary, t.name,
-                           {chip.left + 18.0f, chip.top, chip.right - 6.0f, chip.bottom});
-            hit_zones_.push_back({HitZone::Kind::SetupThemeChip, chip.left, chip.top, 196.0f, 38.0f, 0, t.id, false, 0});
-            cx += 206.0f;
-            if (cx + 196.0f > px + pw) { cx = px + 20.0f; cy += 46.0f; }
+        draw_utf8_text(rt_, fmt_title_, br, th.colors.text_primary, "Theme Editor",
+                       {px + 20.0f, py + 12.0f, px + 240.0f, py + 40.0f});
+
+        // X close (far right) + Simple | Advanced tab pills to its left
+        const D2D1_RECT_F x_btn{px + pw - 52.0f, py + 12.0f, px + pw - 16.0f, py + 12.0f + 26.0f};
+        draw_rect_themed(rt_, br, th, x_btn, 4.0f, th.colors.surface_alt, &th.colors.border);
+        draw_utf8_text(rt_, fmt_body_, br, th.colors.text_primary, "X",
+                       {x_btn.left, x_btn.top, x_btn.right, x_btn.bottom});
+        hit_zones_.push_back({HitZone::Kind::OverlayCloseBtn, x_btn.left, x_btn.top, 36.0f, 26.0f, 0, {}, false, 0});
+
+        const float tab_w = 96.0f, tab_h = 26.0f;
+        for (int i = 0; i < 2; ++i) {
+            const bool is_adv = (i == 1);
+            const bool sel = (te.advanced == is_adv);
+            const D2D1_RECT_F tr{px + pw - 64.0f - tab_w * 2.0f + i * (tab_w + 6.0f), py + 12.0f,
+                                 px + pw - 64.0f - tab_w * 2.0f + i * (tab_w + 6.0f) + tab_w, py + 12.0f + tab_h};
+            draw_rect_themed(rt_, br, th, tr, 13.0f, sel ? th.colors.accent : th.colors.surface_alt,
+                             sel ? nullptr : &th.colors.border);
+            draw_utf8_text(rt_, fmt_bold_, br, sel ? core::RgbaColor{255,255,255,255} : th.colors.text_secondary,
+                           is_adv ? "Advanced" : "Simple",
+                           {tr.left + 20.0f, tr.top, tr.right - 4.0f, tr.bottom});
+            hit_zones_.push_back({HitZone::Kind::EditorActionBtn, tr.left, tr.top, tab_w, tab_h, 0,
+                                  is_adv ? "te_tab_advanced" : "te_tab_simple", false, 0});
         }
 
-        const D2D1_RECT_F open_dir_btn{px + 20.0f, py + ph - 48.0f, px + 210.0f, py + ph - 16.0f};
-        draw_rect_themed(rt_, br, th, open_dir_btn, 5.0f, th.colors.accent);
-        draw_utf8_text(rt_, fmt_bold_, br, {255,255,255,255}, "Open Themes Folder",
-                       {open_dir_btn.left + 16.0f, open_dir_btn.top, open_dir_btn.right, open_dir_btn.bottom});
-        hit_zones_.push_back({HitZone::Kind::EditorActionBtn, open_dir_btn.left, open_dir_btn.top, 190.0f, 32.0f, 0, "open_themes_dir", false, 0});
+        float cy = py + 46.0f;
 
-        const D2D1_RECT_F close_btn{px + pw - 110.0f, py + ph - 48.0f, px + pw - 20.0f, py + ph - 16.0f};
-        draw_rect_themed(rt_, br, th, close_btn, 5.0f, th.colors.surface_alt, &th.colors.border);
-        draw_utf8_text(rt_, fmt_body_, br, th.colors.text_primary, "Close",
-                       {close_btn.left + 24.0f, close_btn.top, close_btn.right, close_btn.bottom});
-        hit_zones_.push_back({HitZone::Kind::OverlayCloseBtn, close_btn.left, close_btn.top, 90.0f, 32.0f, 0, {}, false, 0});
+        // ---- Theme name row (click to edit) ----
+        const D2D1_RECT_F name_row{px + 20.0f, cy, px + pw - 20.0f, cy + 34.0f};
+        draw_rect_themed(rt_, br, th, name_row, 4.0f, th.colors.input_bg, te.name_editing ? &th.colors.accent : &th.colors.border);
+        draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, "Name", {name_row.left + 10.0f, name_row.top + 1.0f, name_row.left + 60.0f, name_row.bottom});
+        const std::string shown_name = te.name_editing ? (te.name_buffer + "|") : te.name_buffer;
+        draw_utf8_text(rt_, fmt_body_, br, th.colors.text_primary, shown_name,
+                       {name_row.left + 62.0f, name_row.top, name_row.right - 10.0f, name_row.bottom});
+        hit_zones_.push_back({HitZone::Kind::EditorActionBtn, name_row.left, name_row.top, name_row.right - name_row.left, 34.0f, 0, "te_name_edit", false, 0});
+        cy += 42.0f;
+
+        if (!te.advanced) {
+            // ---- Simple mode: one seed color drives the whole OKLCH palette ----
+            draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary,
+                           "Pick ONE color — expstrap derives a harmonious light or dark palette from it (OKLCH).",
+                           {px + 20.0f, cy, px + pw - 20.0f, cy + 18.0f});
+            cy += 28.0f;
+
+            const D2D1_RECT_F seed_row{px + 20.0f, cy, px + 20.0f + 300.0f, cy + 36.0f};
+            draw_rect_themed(rt_, br, th, seed_row, 4.0f, th.colors.input_bg, te.seed_editing ? &th.colors.accent : &th.colors.border);
+            core::RgbaColor seed_col{217, 119, 6, 255};
+            core::RgbaColor::parse_hex(te.seed_buffer, seed_col);
+            draw_rect_themed(rt_, br, th, {seed_row.left + 8.0f, seed_row.top + 6.0f, seed_row.left + 28.0f, seed_row.bottom - 6.0f}, 3.0f, seed_col);
+            const std::string seed_txt = te.seed_editing ? (te.seed_buffer + "|") : te.seed_buffer;
+            draw_utf8_text(rt_, fmt_body_, br, th.colors.text_primary, seed_txt,
+                           {seed_row.left + 38.0f, seed_row.top, seed_row.right - 8.0f, seed_row.bottom});
+            hit_zones_.push_back({HitZone::Kind::EditorActionBtn, seed_row.left, seed_row.top, seed_row.right - seed_row.left, 36.0f, 0, "te_seed_edit", false, 0});
+
+            // Variant pills (derived from the SAME seed)
+            for (int vi = 0; vi < 2; ++vi) {
+                const bool want_light = (vi == 1);
+                const bool sel = (te.simple_variant == (want_light ? "light" : "dark"));
+                const D2D1_RECT_F vr{px + 336.0f + vi * 88.0f, cy, px + 336.0f + vi * 88.0f + 78.0f, cy + 36.0f};
+                draw_rect_themed(rt_, br, th, vr, 4.0f, sel ? th.colors.selection_bg : th.colors.surface_alt, sel ? &th.colors.accent : &th.colors.border);
+                draw_utf8_text(rt_, sel ? fmt_bold_ : fmt_body_, br, sel ? th.colors.accent : th.colors.text_primary,
+                               want_light ? "Light" : "Dark",
+                               {vr.left + 14.0f, vr.top, vr.right, vr.bottom});
+                hit_zones_.push_back({HitZone::Kind::EditorActionBtn, vr.left, vr.top, vr.right - vr.left, 36.0f, 0,
+                                      want_light ? "te_variant_light" : "te_variant_dark", false, 0});
+            }
+
+            const D2D1_RECT_F derive_btn{px + 20.0f, cy + 48.0f, px + 190.0f, cy + 82.0f};
+            draw_rect_themed(rt_, br, th, derive_btn, 5.0f, th.colors.accent);
+            draw_utf8_text(rt_, fmt_bold_, br, {255,255,255,255}, "Derive Palette",
+                           {derive_btn.left + 22.0f, derive_btn.top, derive_btn.right, derive_btn.bottom});
+            hit_zones_.push_back({HitZone::Kind::EditorActionBtn, derive_btn.left, derive_btn.top, 170.0f, 34.0f, 0, "te_derive", false, 0});
+            cy += 56.0f;
+            draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary,
+                           "The SAME seed drives both variants — Dark and Light are always generated together.",
+                           {px + 20.0f, cy, px + pw - 20.0f, cy + 17.0f});
+            cy += 20.0f;
+            draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted,
+                           "Fine-tune any single token in the Advanced tab — save keeps built-ins untouched (a new theme file is created).",
+                           {px + 20.0f, cy, px + pw - 20.0f, cy + 17.0f});
+            cy += 20.0f;
+        } else {
+            // ---- Advanced mode: every palette token editable (hex), live ----
+            const float grid_top = cy + 22.0f;
+            draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary,
+                           "Every palette token. Click a row, fix the hex below, Enter applies (Tab cycles rows).",
+                           {px + 20.0f, cy, px + pw - 20.0f, cy + 16.0f});
+            const auto& tokens = vm::theme_token_table();
+            const size_t col_n = 2;
+            const size_t per_col = (tokens.size() + col_n - 1) / col_n;
+            const float col_w = (pw - 40.0f) / static_cast<float>(col_n);
+            for (size_t i = 0; i < tokens.size(); ++i) {
+                const size_t col = i / per_col;
+                const size_t row = i % per_col;
+                const float tx = px + 20.0f + col * col_w;
+                const float ty = grid_top + row * 21.0f;
+                const bool sel = (te.focused_token == static_cast<int>(i));
+                const D2D1_RECT_F tr{tx, ty, tx + col_w - 8.0f, ty + 19.0f};
+                if (sel) draw_rect_themed(rt_, br, th, tr, 3.0f, th.colors.selection_bg);
+                draw_utf8_text(rt_, fmt_small_, br, sel ? th.colors.accent : th.colors.text_primary,
+                               tokens[i].label, {tr.left + 6.0f, tr.top, tr.left + 132.0f, tr.bottom});
+                hit_zones_.push_back({HitZone::Kind::EditorActionBtn, tr.left, tr.top, tr.right - tr.left, 19.0f,
+                                      i, "te_token", false, 0});
+            }
+            cy = grid_top + per_col * 21.0f + 6.0f;
+            // Focused-token hex field
+            const D2D1_RECT_F hex_row{px + 20.0f, cy, px + 20.0f + 300.0f, cy + 32.0f};
+            if (te.focused_token >= 0) {
+                draw_rect_themed(rt_, br, th, hex_row, 4.0f, th.colors.input_bg, &th.colors.accent);
+                const std::string label = std::string(tokens[static_cast<size_t>(te.focused_token)].label) + "  hex:";
+                draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary, label,
+                               {hex_row.left + 10.0f, hex_row.top, hex_row.left + 132.0f, hex_row.bottom});
+                draw_utf8_text(rt_, fmt_body_, br, th.colors.text_primary, te.token_hex_buffer + "|",
+                               {hex_row.left + 134.0f, hex_row.top, hex_row.right - 8.0f, hex_row.bottom});
+            } else {
+                draw_rect_themed(rt_, br, th, hex_row, 4.0f, th.colors.input_bg, &th.colors.border);
+                draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, "Select a token row above…",
+                               {hex_row.left + 10.0f, hex_row.top, hex_row.right - 8.0f, hex_row.bottom});
+            }
+            hit_zones_.push_back({HitZone::Kind::EditorActionBtn, hex_row.left, hex_row.top, hex_row.right - hex_row.left, 32.0f,
+                                  0, "te_token_field", false, 0});
+            cy += 42.0f;
+        }
+
+        // ---- Live preview strip: the DRAFT palette applied to mini chrome (pinned above footer) ----
+        const float fy_pin = py + ph - 62.0f;
+        const float pv_top = fy_pin - 86.0f;
+        const float pv_h = 76.0f;
+        {
+            const D2D1_RECT_F pv{px + 20.0f, pv_top, px + pw - 20.0f, pv_top + pv_h};
+            auto fill_solid = [&](const D2D1_RECT_F& r, const core::RgbaColor& c) {
+                ID2D1SolidColorBrush* b = nullptr;
+                rt_->CreateSolidColorBrush(to_d2d(c), &b);
+                if (b) { rt_->FillRectangle(r, b); b->Release(); }
+            };
+            draw_rect_themed(rt_, br, th, pv, 6.0f, dc.background, &dc.border);
+            fill_solid({pv.left + 2.0f, pv.top + 2.0f, pv.right - 2.0f, pv.top + 17.0f}, dc.chrome_bg);
+            fill_solid({pv.left + 2.0f, pv.top + 17.0f, pv.left + 92.0f, pv.bottom - 2.0f}, dc.sidebar);
+            fill_solid({pv.left + 96.0f, pv.top + 23.0f, pv.right - 2.0f, pv.bottom - 2.0f}, dc.surface);
+            fill_solid({pv.left + 106.0f, pv.top + 30.0f, pv.right - 12.0f, pv.top + 46.0f}, dc.selection_bg);
+            const D2D1_RECT_F ab{pv.right - 110.0f, pv.bottom - 19.0f, pv.right - 12.0f, pv.bottom - 5.0f};
+            fill_solid(ab, dc.accent);
+            draw_utf8_text(rt_, fmt_small_, br, {255,255,255,255}, "OK", {ab.left + 30.0f, ab.top, ab.right, ab.bottom});
+            draw_utf8_text(rt_, fmt_small_, br, dc.chrome_text, d.name,
+                           {pv.left + 10.0f, pv.top + 2.0f, pv.left + 240.0f, pv.top + 17.0f});
+            draw_utf8_text(rt_, fmt_small_, br, dc.text_primary, "report.pdf",
+                           {pv.left + 106.0f, pv.top + 27.0f, pv.left + 300.0f, pv.top + 46.0f});
+            const core::RgbaColor swatches[] = {dc.accent, dc.accent_hover, dc.text_primary, dc.text_secondary, dc.border, dc.danger, dc.success};
+            float sx = pv.left + 10.0f;
+            for (const auto& c : swatches) {
+                fill_solid({sx, pv.bottom - 10.0f, sx + 24.0f, pv.bottom - 3.0f}, c);
+                sx += 32.0f;
+            }
+        }
+
+        // ---- Pinned footer row: refresh/folder left, save actions right ----
+        const float fy = fy_pin;
+        const D2D1_RECT_F refresh_btn{px + 20.0f, fy, px + 20.0f + 164.0f, fy + 28.0f};
+        draw_rect_themed(rt_, br, th, refresh_btn, 4.0f, th.colors.surface_alt, &th.colors.border);
+        draw_utf8_text(rt_, fmt_small_, br, th.colors.text_primary, "Refresh Themes Folder",
+                       {refresh_btn.left + 8.0f, refresh_btn.top, refresh_btn.right, refresh_btn.bottom});
+        hit_zones_.push_back({HitZone::Kind::EditorActionBtn, refresh_btn.left, refresh_btn.top, 164.0f, 28.0f, 0, "te_refresh", false, 0});
+
+        const D2D1_RECT_F folder_btn{px + 192.0f, fy, px + 192.0f + 148.0f, fy + 28.0f};
+        draw_rect_themed(rt_, br, th, folder_btn, 4.0f, th.colors.surface_alt, &th.colors.border);
+        draw_utf8_text(rt_, fmt_small_, br, th.colors.text_primary, "Open Themes Folder",
+                       {folder_btn.left + 8.0f, folder_btn.top, folder_btn.right, folder_btn.bottom});
+        hit_zones_.push_back({HitZone::Kind::EditorActionBtn, folder_btn.left, folder_btn.top, 148.0f, 28.0f, 0, "open_themes_dir", false, 0});
+
+        const D2D1_RECT_F save_btn{px + pw - 268.0f, fy, px + pw - 148.0f, fy + 28.0f};
+        draw_rect_themed(rt_, br, th, save_btn, 4.0f, th.colors.surface_alt, &th.colors.accent);
+        draw_utf8_text(rt_, fmt_body_, br, th.colors.text_primary, "Save Theme",
+                       {save_btn.left + 18.0f, save_btn.top, save_btn.right, save_btn.bottom});
+        hit_zones_.push_back({HitZone::Kind::EditorActionBtn, save_btn.left, save_btn.top, 120.0f, 28.0f, 0, "te_save", false, 0});
+
+        const D2D1_RECT_F save_apply_btn{px + pw - 140.0f, fy, px + pw - 20.0f, fy + 28.0f};
+        draw_rect_themed(rt_, br, th, save_apply_btn, 4.0f, th.colors.accent);
+        draw_utf8_text(rt_, fmt_bold_, br, {255,255,255,255}, "Save & Apply",
+                       {save_apply_btn.left + 14.0f, save_apply_btn.top, save_apply_btn.right, save_apply_btn.bottom});
+        hit_zones_.push_back({HitZone::Kind::EditorActionBtn, save_apply_btn.left, save_apply_btn.top, 120.0f, 28.0f, 0, "te_save_apply", false, 0});
+
+        // Status line (save/refresh feedback + shortcut hint)
+        const D2D1_RECT_F status_rc{px + 20.0f, py + ph - 28.0f, px + pw - 20.0f, py + ph - 8.0f};
+        if (!te.status.empty()) {
+            draw_utf8_text(rt_, fmt_small_, br, th.colors.success, te.status, status_rc);
+        } else {
+            draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted,
+                           "Saves write to expstrap/data/themes/<id>.json — built-in themes are never clobbered.", status_rc);
+        }
     } else if (ov == vm::ActiveOverlay::ContextMenuEditor) {
         const float pw = 660.0f, ph = 440.0f;
         const float px = (win_w - pw) * 0.5f, py = (win_h - ph) * 0.5f;
@@ -3175,17 +3608,23 @@ void MainWindow::render_active_overlay(float win_w, float win_h) {
                            {fx + 22.0f, fy2, fx + fw - 22.0f, fy2 + 20.0f});
         }
 
-        const D2D1_RECT_F retry_btn{fx + fw - 320.0f, fy + fh - 52.0f, fx + fw - 174.0f, fy + fh - 14.0f};
+        const D2D1_RECT_F admin_btn{fx + fw - 372.0f, fy + fh - 52.0f, fx + fw - 216.0f, fy + fh - 14.0f};
+        draw_rect_themed(rt_, br, th, admin_btn, 5.0f, th.colors.surface_alt, &th.colors.accent);
+        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, "Retry as Admin",
+                       {admin_btn.left + 14.0f, admin_btn.top, admin_btn.right, admin_btn.bottom});
+        hit_zones_.push_back({HitZone::Kind::FileOpErrorRetryAdmin, admin_btn.left, admin_btn.top, admin_btn.right - admin_btn.left, 38.0f, 0, {}, false, 0});
+
+        const D2D1_RECT_F retry_btn{fx + fw - 208.0f, fy + fh - 52.0f, fx + fw - 128.0f, fy + fh - 14.0f};
         draw_rect_themed(rt_, br, th, retry_btn, 5.0f, th.colors.accent);
         draw_utf8_text(rt_, fmt_bold_, br, {255,255,255,255}, "Retry",
-                       {retry_btn.left + 32.0f, retry_btn.top, retry_btn.right, retry_btn.bottom});
+                       {retry_btn.left + 14.0f, retry_btn.top, retry_btn.right, retry_btn.bottom});
         hit_zones_.push_back({HitZone::Kind::FileOpErrorRetry, retry_btn.left, retry_btn.top, retry_btn.right - retry_btn.left, 38.0f, 0, {}, false, 0});
 
-        const D2D1_RECT_F close_btn{fx + fw - 166.0f, fy + fh - 52.0f, fx + fw - 18.0f, fy + fh - 14.0f};
+        const D2D1_RECT_F close_btn{fx + fw - 120.0f, fy + fh - 52.0f, fx + fw - 18.0f, fy + fh - 14.0f};
         draw_rect_themed(rt_, br, th, close_btn, 5.0f, th.colors.surface_alt, &th.colors.border);
         draw_utf8_text(rt_, fmt_body_, br, th.colors.text_primary, "Close",
-                       {close_btn.left + 32.0f, close_btn.top, close_btn.right, close_btn.bottom});
-        hit_zones_.push_back({HitZone::Kind::FileOpErrorClose, close_btn.left, close_btn.top, 148.0f, 38.0f, 0, {}, false, 0});
+                       {close_btn.left + 26.0f, close_btn.top, close_btn.right, close_btn.bottom});
+        hit_zones_.push_back({HitZone::Kind::FileOpErrorClose, close_btn.left, close_btn.top, 102.0f, 38.0f, 0, {}, false, 0});
     } else if (ov == vm::ActiveOverlay::UntrustedCommandPrompt) {
         // §4: themed confirmation for user-authored context menu commands flagged as untrusted
         const auto& up = vm_.untrusted_prompt();
@@ -3255,6 +3694,7 @@ void MainWindow::render_active_overlay(float win_w, float win_h) {
 
 void MainWindow::on_middle_click(float px, float py) {
     for (auto it = hit_zones_.rbegin(); it != hit_zones_.rend(); ++it) {
+        if (zone_index_of(hit_zones_, it) < overlay_zone_base_) continue; // modal up: background inert
         if (!it->contains(px, py)) continue;
         if (it->kind == HitZone::Kind::TabSelect) {
             vm_.close_tab(it->index);
@@ -3275,6 +3715,7 @@ void MainWindow::on_left_click(float px, float py, bool double_click, bool ctrl,
     vm_.settings_ui().search_focused = false;
 
     for (auto it = hit_zones_.rbegin(); it != hit_zones_.rend(); ++it) {
+        if (zone_index_of(hit_zones_, it) < overlay_zone_base_) continue; // modal up: background inert
         if (!it->contains(px, py)) continue;
 
         switch (it->kind) {
@@ -3528,7 +3969,14 @@ void MainWindow::on_left_click(float px, float py, bool double_click, bool ctrl,
                     // §8: the "Intercept explorer.exe (UAC)" button was unwired — it now works.
                     vm_.toggle_system_ifeo_redirect(!vm_.settings_ui().integration_status.system_wide_ifeo_active);
                 } else if (it->payload == "open_theme_editor") {
-                    vm_.set_overlay(vm::ActiveOverlay::ThemeEditor);
+                    vm_.open_theme_editor(); // draft from the active theme; reloads the themes folder first
+                } else if (it->payload == "adaptive_auto" || it->payload == "adaptive_light" || it->payload == "adaptive_dark") {
+                    // §6: single Adaptive theme; Light/Dark/Auto all derive from the user's seed color.
+                    vm_.env().settings().adaptive_preset =
+                        (it->payload == "adaptive_dark") ? "dark" : (it->payload == "adaptive_light" ? "light" : "auto");
+                    vm_.env().set_active_theme("adaptive");
+                    vm_.env().save_settings();
+                    rebuild_text_formats();
                 } else if (it->payload == "check_updates") {
                     vm_.start_update_check(/*user_initiated=*/true);
                 } else if (it->payload == "download_update") {
@@ -3715,6 +4163,38 @@ void MainWindow::on_left_click(float px, float py, bool double_click, bool ctrl,
                     vm_.env().save_context_menu();
                 } else if (it->payload.rfind("sys_props:", 0) == 0) {
                     shell::Win32ShellFileOperation::show_system_properties(hwnd_, it->payload.substr(10));
+                } else if (it->payload == "te_tab_simple") {
+                    vm_.theme_editor_ui().advanced = false;
+                    vm_.theme_editor_ui().focused_token = -1;
+                } else if (it->payload == "te_tab_advanced") {
+                    vm_.theme_editor_ui().advanced = true;
+                    vm_.theme_editor_ui().name_editing = false;
+                    vm_.theme_editor_ui().seed_editing = false;
+                } else if (it->payload == "te_name_edit") {
+                    auto& te = vm_.theme_editor_ui();
+                    te.name_editing = !te.name_editing;
+                    if (te.name_editing) { te.name_buffer = te.draft.name; te.seed_editing = false; te.focused_token = -1; }
+                } else if (it->payload == "te_seed_edit") {
+                    auto& te = vm_.theme_editor_ui();
+                    te.seed_editing = !te.seed_editing;
+                    if (te.seed_editing) { te.seed_buffer = te.draft.colors.accent.to_hex(); te.name_editing = false; te.focused_token = -1; }
+                } else if (it->payload == "te_variant_dark" || it->payload == "te_variant_light") {
+                    auto& te = vm_.theme_editor_ui();
+                    te.simple_variant = (it->payload == "te_variant_light") ? "light" : "dark";
+                } else if (it->payload == "te_derive") {
+                    vm_.theme_editor_derive_simple();
+                } else if (it->payload == "te_token") {
+                    vm_.theme_editor_focus_token(static_cast<int>(it->index));
+                } else if (it->payload == "te_token_field") {
+                    // re-focus the hex field; the token selection already holds the buffer
+                    if (vm_.theme_editor_ui().focused_token < 0) vm_.theme_editor_ui().status = "Pick a token row first.";
+                } else if (it->payload == "te_refresh") {
+                    vm_.theme_editor_refresh_themes();
+                } else if (it->payload == "te_save") {
+                    vm_.theme_editor_save(/*apply=*/false);
+                } else if (it->payload == "te_save_apply") {
+                    vm_.theme_editor_save(/*apply=*/true);
+                    rebuild_text_formats();
                 }
                 return;
             }
@@ -3723,6 +4203,9 @@ void MainWindow::on_left_click(float px, float py, bool double_click, bool ctrl,
                 return;
             case HitZone::Kind::FileOpErrorRetry:
                 vm_.retry_failed_file_op();
+                return;
+            case HitZone::Kind::FileOpErrorRetryAdmin:
+                vm_.retry_failed_file_op_elevated();
                 return;
             case HitZone::Kind::FileOpErrorClose:
                 vm_.file_op_dialog().retry_sources.clear();
@@ -3761,9 +4244,14 @@ void MainWindow::on_left_click(float px, float py, bool double_click, bool ctrl,
 }
 
 void MainWindow::on_right_click(float px, float py) {
+    if (vm_.active_overlay() != vm::ActiveOverlay::None) {
+        // Modal up: right-clicks act on the modal (or nothing) — never open a context menu over it.
+        return;
+    }
     open_submenu_path_.clear();
     bool hit_row = false;
     for (auto it = hit_zones_.rbegin(); it != hit_zones_.rend(); ++it) {
+        if (zone_index_of(hit_zones_, it) < overlay_zone_base_) continue; // modal up: rows inert
         if (it->kind == HitZone::Kind::FileRow && it->contains(px, py)) {
             vm_.set_right_pane_focused(it->right_pane);
             if (vm_.focused_pane().selected_indices.count(it->index) == 0) {
@@ -3918,6 +4406,38 @@ void MainWindow::on_key_down(WPARAM vk, bool ctrl, bool shift, bool alt) {
         return;
     }
 
+    if (vm_.active_overlay() == vm::ActiveOverlay::ThemeEditor) {
+        auto& te = vm_.theme_editor_ui();
+        if (vk == VK_ESCAPE) {
+            if (te.name_editing || te.seed_editing || te.focused_token >= 0) {
+                te.name_editing = false; te.seed_editing = false; te.focused_token = -1;
+                return;
+            }
+            vm_.set_overlay(vm::ActiveOverlay::None);
+            return;
+        }
+        if (vk == VK_BACK) {
+            if (te.name_editing && !te.name_buffer.empty()) te.name_buffer.pop_back();
+            else if (te.seed_editing && !te.seed_buffer.empty()) te.seed_buffer.pop_back();
+            else if (te.focused_token >= 0 && !te.token_hex_buffer.empty()) te.token_hex_buffer.pop_back();
+            return;
+        }
+        if (vk == VK_RETURN) {
+            if (te.name_editing) { te.name_editing = false; }
+            else if (te.seed_editing) { vm_.theme_editor_derive_simple(); }
+            else if (te.focused_token >= 0) { vm_.theme_editor_apply_token_hex(); }
+            return;
+        }
+        if (vk == VK_TAB && te.focused_token >= 0) {
+            // Tab cycles tokens while the advanced hex field is focused — fast token sweeping.
+            const size_t n = vm::theme_token_table().size();
+            int next = (te.focused_token + (shift ? -1 : 1) + static_cast<int>(n)) % static_cast<int>(n);
+            vm_.theme_editor_focus_token(next);
+            return;
+        }
+        return;
+    }
+
     if (vm_.address_edit_mode()) {
         if (vk == VK_RETURN) vm_.navigate_to(vm_.address_buffer(), true);
         else if (vk == VK_BACK && !vm_.address_buffer().empty()) {
@@ -3992,9 +4512,10 @@ void MainWindow::on_key_down(WPARAM vk, bool ctrl, bool shift, bool alt) {
         auto& pane3 = vm_.focused_pane();
         if (pane3.items.empty()) return;
         // Approximate the row's screen position: body starts below tabs+toolbar; rows are row_height apart.
-        const float row_h = vm_.env().active_theme().metrics.row_height;
-        const float body_top = vm_.env().active_theme().metrics.titlebar_height + 44.0f;
-        const float sidebar_w = vm_.env().settings().show_sidebar ? static_cast<float>(vm_.env().settings().sidebar_width_px) : 0.0f;
+        const float row_h = vm_.env().active_theme().metrics.row_height * density_scale();
+        const float body_top = vm_.env().active_theme().metrics.titlebar_height + 44.0f * density_scale();
+        const bool sidebar_left = vm_.env().settings().sidebar_position != "right";
+        const float sidebar_w = (vm_.env().settings().show_sidebar && sidebar_left) ? static_cast<float>(vm_.env().settings().sidebar_width_px) : 0.0f;
         const float y = body_top + pane3.focused_index * row_h - pane3.scroll_y + row_h;
         const float x = sidebar_w + 40.0f;
         vm_.set_right_pane_focused(false);
@@ -4036,6 +4557,11 @@ void MainWindow::on_char_input(wchar_t ch) {
 
     if (vm_.active_overlay() == vm::ActiveOverlay::SettingsWindow && vm_.settings_ui().search_focused) {
         vm_.settings_ui().search_query += utf8;
+    } else if (vm_.active_overlay() == vm::ActiveOverlay::ThemeEditor) {
+        auto& te = vm_.theme_editor_ui();
+        if (te.name_editing) te.name_buffer += utf8;
+        else if (te.seed_editing) te.seed_buffer += utf8;
+        else if (te.focused_token >= 0) te.token_hex_buffer += utf8;
     } else if (vm_.active_overlay() == vm::ActiveOverlay::MultiRenameDialog) {
         auto& mr = vm_.multi_rename();
         if (mr.active_field == 0) mr.spec.find_pattern += utf8;

@@ -227,7 +227,7 @@ struct AppSettings {
     std::string startup_behavior      = "open-home"; // "open-home", "restore-tabs", "default-folder"
     bool restore_last_session         = true;
     bool dual_pane                    = false;
-    bool single_instance              = false;
+    bool single_instance              = true;        // default ON: forwarded folders reuse the running instance
     std::string default_start_folder  = "shell:Home";
     bool startup_splash               = false;
 

@@ -7,7 +7,12 @@
 
 #include <algorithm>
 #include <chrono>
+#include <fstream>
+#include <sstream>
+#include <filesystem>
+#include <system_error>
 #include <cstdio>
+#include <cctype>
 
 #if defined(_WIN32)
   #include <windows.h>
@@ -970,6 +975,7 @@ void MainViewModel::cmd_paste() {
         file_op_dialog_.retry_sources = files;
         file_op_dialog_.retry_dest = pane.current_path;
         file_op_dialog_.retry_is_move = is_cut;
+        file_op_dialog_.retry_op = is_cut ? "move" : "copy";
         overlay_ = ActiveOverlay::FileOpErrorDialog;
     } else {
         status_message_ = "Paste complete";
@@ -996,6 +1002,7 @@ void MainViewModel::cmd_delete_selection(bool permanent) {
         file_op_dialog_.retry_sources = sel;
         file_op_dialog_.retry_dest = focused_pane().current_path;
         file_op_dialog_.retry_is_move = false;
+        file_op_dialog_.retry_op = force_perm ? "delete_permanent" : "delete";
         overlay_ = ActiveOverlay::FileOpErrorDialog;
     } else {
         status_message_ = permanent ? "Deleted permanently" : "Moved to Recycle Bin";
@@ -1015,6 +1022,7 @@ void MainViewModel::confirm_pending_permanent_delete(bool accept) {
         file_op_dialog_.retry_sources = pending;
         file_op_dialog_.retry_dest = focused_pane().current_path;
         file_op_dialog_.retry_is_move = false;
+        file_op_dialog_.retry_op = "delete_permanent";
         overlay_ = ActiveOverlay::FileOpErrorDialog;
     } else {
         status_message_ = "Deleted permanently";
@@ -1022,14 +1030,106 @@ void MainViewModel::confirm_pending_permanent_delete(bool accept) {
     refresh_current();
 }
 
+void MainViewModel::retry_failed_file_op_elevated() {
+#if defined(_WIN32)
+    const auto& fo = file_op_dialog_;
+    if (fo.retry_sources.empty()) { overlay_ = ActiveOverlay::None; return; }
+    // §9 (v0.0.6): serialize the failed operation to a one-shot temp spec and rerun it through an
+    // ELEVATED helper (`expstrap.exe --file-op-elevated --spec=...`). The helper deletes the spec on
+    // exit and applies the operation with plain filesystem calls (no shell COM in a headless admin
+    // process). Elevated retries are NOT undoable — the undo stack cannot record another process.
+    const std::wstring tmp_dir = [] {
+        wchar_t buf[MAX_PATH + 1]{};
+        const DWORD n = GetTempPathW(MAX_PATH, buf);
+        return std::wstring(buf, n);
+    }();
+    wchar_t spec_name[64]{};
+    _snwprintf(spec_name, 64, L"expstrap-elev-%lu-%llu.json",
+               static_cast<unsigned long>(GetCurrentProcessId()),
+               static_cast<unsigned long long>(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const std::wstring spec_path = tmp_dir + spec_name;
+
+    core::JsonValue spec = core::JsonValue::Object{};
+    spec["operation"] = fo.retry_op == "delete_permanent" ? "delete_permanent" : fo.retry_op;
+    spec["destination"] = fo.retry_dest;
+    core::JsonValue::Array sources;
+    sources.reserve(fo.retry_sources.size());
+    for (const auto& src : fo.retry_sources) sources.emplace_back(src);
+    spec["sources"] = std::move(sources);
+
+    const std::string to_write = spec.dump(0);
+    {
+        std::ofstream ofs(std::filesystem::path(spec_path), std::ios::binary | std::ios::trunc);
+        if (!ofs) {
+            settings_ui_.banner_note = "Could not write the elevation spec — retry cancelled.";
+            return;
+        }
+        ofs << to_write;
+    }
+
+    const std::string exe_p = core::PathUtils::to_utf8(win::executable_directory() / "expstrap.exe");
+    const std::wstring wexe = win::utf8_to_wide(exe_p);
+    std::wstring params = L"--file-op-elevated --spec=\"";
+    params += spec_path;
+    params += L"\"";
+    SHELLEXECUTEINFOW sei{};
+    sei.cbSize = sizeof(sei);
+    sei.fMask  = SEE_MASK_NOCLOSEPROCESS;
+    sei.hwnd   = static_cast<HWND>(hwnd_);
+    sei.lpVerb = L"runas";
+    sei.lpFile = wexe.c_str();
+    sei.lpParameters = params.c_str();
+    sei.nShow  = SW_HIDE;
+    if (!ShellExecuteExW(&sei) || !sei.hProcess) {
+        std::error_code ec;
+        std::filesystem::remove(spec_path, ec);
+        file_op_dialog_.error_detail = "Elevation was declined — the operation was NOT retried. (UAC prompt cancelled or denied.)";
+        settings_ui_.banner_note = file_op_dialog_.error_detail;
+        return; // keep the dialog open so the user can try again
+    }
+    constexpr DWORD kElevTimeoutMs = 120000; // copying into admin-only locations can take a while
+    const DWORD wrc = WaitForSingleObject(sei.hProcess, kElevTimeoutMs);
+    if (wrc == WAIT_TIMEOUT) {
+        // Helper still running: do NOT touch the destination from here (it owns the operation).
+        CloseHandle(sei.hProcess);
+        file_op_dialog_.error_detail = "The elevated operation is still running — it will finish on its own. Close this dialog and refresh when done.";
+        return;
+    }
+    DWORD rc = 1;
+    if (!GetExitCodeProcess(sei.hProcess, &rc)) rc = 1;
+    CloseHandle(sei.hProcess);
+    // Helper deletes the spec itself; remove here too in case it died before cleanup.
+    {
+        std::error_code ec;
+        std::filesystem::remove(spec_path, ec);
+    }
+    if (rc == 0) {
+        status_message_ = "Retried with administrator rights — completed.";
+        overlay_ = ActiveOverlay::None;
+    } else {
+        file_op_dialog_.error_detail = "Elevated helper failed (code " + std::to_string(rc) +
+                                       "). The operation may be partially applied — check the destination folder.";
+        status_message_ = "Elevated retry failed";
+    }
+    refresh_current();
+#endif
+}
+
 void MainViewModel::retry_failed_file_op() {
     if (file_op_dialog_.retry_sources.empty()) {
         overlay_ = ActiveOverlay::None;
         return;
     }
-    const auto res = file_op_dialog_.retry_is_move
-        ? coordinator_.move_items(file_op_dialog_.retry_sources, file_op_dialog_.retry_dest, active_conflict_policy())
-        : coordinator_.copy_items(file_op_dialog_.retry_sources, file_op_dialog_.retry_dest, active_conflict_policy());
+    core::FileOpResult res;
+    if (file_op_dialog_.retry_op == "delete") {
+        res = coordinator_.delete_items(file_op_dialog_.retry_sources, /*recycle_bin=*/true);
+    } else if (file_op_dialog_.retry_op == "delete_permanent") {
+        res = coordinator_.delete_items(file_op_dialog_.retry_sources, /*recycle_bin=*/false);
+    } else if (file_op_dialog_.retry_op == "move" || file_op_dialog_.retry_is_move) {
+        res = coordinator_.move_items(file_op_dialog_.retry_sources, file_op_dialog_.retry_dest, active_conflict_policy());
+    } else {
+        res = coordinator_.copy_items(file_op_dialog_.retry_sources, file_op_dialog_.retry_dest, active_conflict_policy());
+    }
     if (res.success) {
         status_message_ = "Retry succeeded";
         overlay_ = ActiveOverlay::None;
@@ -1157,6 +1257,7 @@ void MainViewModel::handle_dropped_files(const std::vector<std::string>& paths, 
         file_op_dialog_.retry_sources = paths;
         file_op_dialog_.retry_dest = std::string(dest_folder);
         file_op_dialog_.retry_is_move = !force_copy;
+        file_op_dialog_.retry_op = force_copy ? "copy" : "move";
         overlay_ = ActiveOverlay::FileOpErrorDialog;
     } else {
         status_message_ = "Dropped " + std::to_string(paths.size()) + " item(s) into " + core::PathUtils::file_name(dest_folder);
@@ -1213,46 +1314,34 @@ void MainViewModel::run_search(std::string_view query_text) {
     });
 }
 
-// §1: instant in-memory incremental filter over the already-enumerated folder (no disk, no threads,
-// safe per keystroke). Recursive index search stays on the Search box (Enter).
-static void apply_type_to_search_filter(MainViewModel& vm, TabState& pane) {
-    const std::string q = core::UnicodeText::fold_case(pane.search_query_text);
-    std::vector<core::FileEntry> filtered;
-    filtered.reserve(pane.all_items.size());
-    for (const auto& e : pane.all_items) {
-        if (q.empty() || core::UnicodeText::fold_case(e.name).find(q) != std::string::npos) {
-            filtered.push_back(e);   // full copy; folder lists fit L1/L2 easily
-        }
-    }
-    pane.items = std::move(filtered);
-    pane.selected_indices.clear();
-    pane.focused_index = 0;
-    pane.anchor_index  = 0;
-    pane.scroll_y      = 0.0f;
-    (void)vm;
-}
-
+// §1 (v0.0.6): type-to-search now routes through the exact same three-tier recursive search as the
+// Search box (same tiers, same settings (default_search_scope / Everything / Windows index), same
+// result cap), so typing in a folder always matches what the search box would show — including
+// subfolders. Cancelling the previous search per keystroke is built into run_search().
 void MainViewModel::append_type_to_search_utf8(std::string_view utf8_chars) {
     if (!env_.settings().type_to_search) return;
     TabState& pane = focused_pane();
     if (pane.is_home()) return;
+    const std::string query = pane.search_query_text + std::string(utf8_chars);
+    if (query.empty()) return;
     pane.type_to_search_active = true;
-    pane.in_search_mode        = true;
-    pane.search_query_text    += utf8_chars;
-    apply_type_to_search_filter(*this, pane);
-    status_message_ = "Filtering: " + pane.search_query_text + "  (" + std::to_string(pane.items.size()) + " match)";
+    run_search(query);
+    pane.type_to_search_active = true; // run_search() flips in_search_mode but not our flag
 }
 
 void MainViewModel::backspace_type_to_search() {
     TabState& pane = focused_pane();
     if (!pane.type_to_search_active) return;
-    core::UnicodeText::pop_last_codepoint(pane.search_query_text);
-    if (pane.search_query_text.empty()) {
-        clear_search_bar();
+    std::string q = pane.search_query_text;
+    core::UnicodeText::pop_last_codepoint(q);
+    if (q.empty()) {
+        pane.type_to_search_active = false;
+        run_search(""); // reloads the directory listing
+        status_message_ = "Filter cleared";
         return;
     }
-    apply_type_to_search_filter(*this, pane);
-    status_message_ = "Filtering: " + pane.search_query_text + "  (" + std::to_string(pane.items.size()) + " match)";
+    run_search(q);
+    pane.type_to_search_active = true;
 }
 
 void MainViewModel::clear_search_bar() {
@@ -1260,13 +1349,7 @@ void MainViewModel::clear_search_bar() {
     pane.search_query_text.clear();
     pane.type_to_search_active = false;
     if (pane.in_search_mode) {
-        pane.in_search_mode = false;
-        pane.items = pane.all_items;
-        pane.selected_indices.clear();
-        pane.focused_index = 0;
-        pane.anchor_index  = 0;
-        pane.scroll_y      = 0.0f;
-        reapply_filter_and_sort(pane); // restores sort + quick-filter without touching the disk
+        run_search(""); // reloads the directory listing (items == all_items again)
         status_message_    = "Filter cleared";
     }
 }
@@ -1917,6 +2000,11 @@ void MainViewModel::apply_setting_value(std::string_view setting_id, std::string
     if (setting_id == "integration.file_dialogs_injection") {
         sync_file_dialog_injection();
     }
+    if (setting_id == "appearance.sidebar_system" || setting_id == "appearance.sidebar_network" ||
+        setting_id == "appearance.show_sidebar" || setting_id.rfind("appearance.sidebar_", 0) == 0) {
+        // Rebuild so System/Drives & Network groups appear/disappear without a restart.
+        rebuild_sidebar();
+    }
     if (light_repaint_cb_) light_repaint_cb_(); else if (repaint_cb_) repaint_cb_();
 }
 
@@ -1980,20 +2068,44 @@ void MainViewModel::toggle_system_ifeo_redirect(bool enable) {
     sei.lpParameters = wparam;
     sei.nShow        = SW_HIDE;
     if (ShellExecuteExW(&sei) && sei.hProcess) {
-        WaitForSingleObject(sei.hProcess, 5000);
+        // §9 (v0.0.6): 5s was shorter than a typical UAC response time. On WAIT_TIMEOUT the helper
+        // is still running (user is on the secure desktop) and the IFEO write has not happened yet —
+        // re-reading the registry here stamped system_ifeo_redirect=false and persisted it, which is
+        // exactly the "toggle reverts after UAC" bug. On timeout we now bail WITHOUT touching
+        // settings or the registry, and the banner explains the pending state.
+        constexpr DWORD kElevatedHelperTimeoutMs = 30000;
+        const DWORD wrc = WaitForSingleObject(sei.hProcess, kElevatedHelperTimeoutMs);
+        if (wrc == WAIT_TIMEOUT) {
+            CloseHandle(sei.hProcess); // handle close does not kill the helper; it will finish on its own
+            settings_ui_.banner_note = "Elevation is taking a while — the IFEO toggle will update once the helper finishes (reopen Integration to refresh).";
+            return; // do NOT refresh/save: the registry write is still pending
+        }
+        if (wrc == WAIT_FAILED) {
+            CloseHandle(sei.hProcess);
+            settings_ui_.banner_note = "Could not wait for the elevation helper; IFEO state unknown (reopen Integration to re-check).";
+            return;
+        }
         DWORD rc = 1;
-        GetExitCodeProcess(sei.hProcess, &rc);
+        if (!GetExitCodeProcess(sei.hProcess, &rc)) rc = 1;
         CloseHandle(sei.hProcess);
+        // Helper finished: adopt the registry's actual state into settings (query = source of truth).
         refresh_integration_status();
-        settings_ui_.banner_note = (rc == 0)
-            ? (enable ? "Enabled explorer.exe -> expstrap redirect (elevated)." : "Removed explorer.exe redirect.")
-            : "Administrator UAC prompt cancelled or denied.";
+        if (rc == 0) {
+            settings_ui_.banner_note = enable
+                ? "Enabled explorer.exe -> expstrap redirect (elevated)."
+                : "Removed explorer.exe redirect (elevated).";
+        } else {
+            settings_ui_.banner_note = enable
+                ? "Elevation helper failed — the IFEO redirect was NOT enabled."
+                : "Elevation helper failed — the IFEO redirect was NOT removed.";
+        }
         env_.save_settings();
         return;
     }
 #endif
     refresh_integration_status();
     settings_ui_.banner_note = "Administrator privileges required to modify explorer.exe IFEO.";
+    env_.save_settings(); // persist the registry-truth value (UAC declined) so the toggle doesn't flip on next launch
 }
 
 void MainViewModel::apply_integration_setting_change(std::string_view setting_id) {
@@ -2096,12 +2208,179 @@ void MainViewModel::open_duplicate_finder() {
     }).detach();
 }
 
+namespace {
+
+// Advanced-mode token table: label -> member pointer into ThemeColors. Order = display order.
+struct ThemeTokenField {
+    const char* label;
+    core::RgbaColor core::ThemeColors::* field;
+};
+const ThemeTokenField kThemeTokenFields[] = {
+    {"Background",      &core::ThemeColors::background},
+    {"Surface",         &core::ThemeColors::surface},
+    {"Surface (alt)",   &core::ThemeColors::surface_alt},
+    {"Chrome / caption",&core::ThemeColors::chrome_bg},
+    {"Chrome text",     &core::ThemeColors::chrome_text},
+    {"Sidebar",         &core::ThemeColors::sidebar},
+    {"Toolbar",         &core::ThemeColors::toolbar},
+    {"Input field bg",  &core::ThemeColors::input_bg},
+    {"Tab (active)",    &core::ThemeColors::tab_active},
+    {"Tab (inactive)",  &core::ThemeColors::tab_inactive},
+    {"Menu background", &core::ThemeColors::menu_bg},
+    {"Menu hover",      &core::ThemeColors::menu_hover},
+    {"Scrollbar",       &core::ThemeColors::scrollbar_thumb},
+    {"Badge background",&core::ThemeColors::badge_bg},
+    {"Tooltip",         &core::ThemeColors::tooltip_bg},
+    {"Accent",          &core::ThemeColors::accent},
+    {"Accent hover",    &core::ThemeColors::accent_hover},
+    {"Selection bg",    &core::ThemeColors::selection_bg},
+    {"Hover bg",        &core::ThemeColors::hover_bg},
+    {"Text (primary)",  &core::ThemeColors::text_primary},
+    {"Text (secondary)",&core::ThemeColors::text_secondary},
+    {"Text (muted)",    &core::ThemeColors::text_muted},
+    {"Border",          &core::ThemeColors::border},
+    {"Warning",         &core::ThemeColors::warning},
+    {"Danger",          &core::ThemeColors::danger},
+    {"Success",         &core::ThemeColors::success},
+};
+constexpr size_t kThemeTokenCount = sizeof(kThemeTokenFields) / sizeof(kThemeTokenFields[0]);
+
+std::string trim_copy(std::string v) {
+    const size_t a = v.find_first_not_of(" \t\r\n");
+    const size_t b = v.find_last_not_of(" \t\r\n");
+    return a == std::string::npos ? std::string() : v.substr(a, b - a + 1);
+}
+
+std::string slugify_theme_id(std::string_view name) {
+    std::string out;
+    out.reserve(name.size());
+    bool dash = false;
+    for (const unsigned char c : name) {
+        char ch = static_cast<char>(std::tolower(c));
+        if (std::isalnum(c) || c == '-') { out += ch; dash = false; }
+        else if (!dash && !out.empty()) { out += '-'; dash = true; }
+    }
+    while (!out.empty() && out.back() == '-') out.pop_back();
+    return out;
+}
+
+bool id_is_builtin(std::string_view id) {
+    for (const auto& t : core::ThemeDefinition::builtin_themes()) {
+        if (t.id == id) return true;
+    }
+    return false;
+}
+
+} // namespace
+
+const std::vector<ThemeTokenDisplay>& theme_token_table() {
+    static std::vector<ThemeTokenDisplay> table = [] {
+        std::vector<ThemeTokenDisplay> t;
+        t.reserve(kThemeTokenCount);
+        for (const auto& f : kThemeTokenFields) t.push_back({f.label});
+        return t;
+    }();
+    return table;
+}
+
+void MainViewModel::open_theme_editor(std::string_view base_id) {
+    env_.reload_themes(); // pick up hand-edited files in the themes folder every time the editor opens
+    auto& t = theme_editor_ui_;
+    const auto& active = env_.active_theme();
+    const core::ThemeDefinition* found = nullptr;
+    for (const auto& cand : env_.themes()) {
+        const bool match = base_id.empty() ? (cand.id == active.id) : (cand.id == base_id);
+        if (match) { found = &cand; break; }
+    }
+    t.draft = found ? *found : active;
+    t.advanced = false;
+    t.name_editing = false;
+    t.name_buffer = t.draft.name;
+    t.seed_editing = false;
+    t.seed_buffer = t.draft.colors.accent.to_hex();
+    t.simple_variant = t.draft.is_dark ? "dark" : "light";
+    t.focused_token = -1;
+    t.token_hex_buffer.clear();
+    t.status.clear();
+    overlay_ = ActiveOverlay::ThemeEditor;
+}
+
+void MainViewModel::theme_editor_derive_simple() {
+    auto& t = theme_editor_ui_;
+    core::RgbaColor seed{217, 119, 6, 255};
+    if (!core::RgbaColor::parse_hex(t.seed_buffer, seed)) {
+        t.status = "Invalid seed color — use #RRGGBB (e.g. #3B82F6).";
+        return;
+    }
+    const std::string name = trim_copy(t.name_buffer).empty() ? std::string("My Theme") : trim_copy(t.name_buffer);
+    t.draft = core::ThemeDefinition::generate_adaptive_theme(seed, t.simple_variant, t.draft.id, name);
+    t.seed_buffer = seed.to_hex();
+    t.status = "Palette derived from " + seed.to_hex() + " (" + t.simple_variant + "). Fine-tune in Advanced, then Save.";
+}
+
+void MainViewModel::theme_editor_apply_token_hex() {
+    auto& t = theme_editor_ui_;
+    if (t.focused_token < 0 || static_cast<size_t>(t.focused_token) >= kThemeTokenCount) return;
+    core::RgbaColor parsed{0, 0, 0, 255};
+    if (!core::RgbaColor::parse_hex(t.token_hex_buffer, parsed)) {
+        t.status = std::string("Invalid hex for ") + kThemeTokenFields[t.focused_token].label + " — expected #RRGGBB.";
+        return;
+    }
+    parsed.a = 255; // token alpha is 255 for all editable fields
+    t.draft.colors.*(kThemeTokenFields[t.focused_token].field) = parsed;
+    t.token_hex_buffer = parsed.to_hex();
+    t.status = std::string(kThemeTokenFields[t.focused_token].label) + " updated.";
+}
+
+void MainViewModel::theme_editor_focus_token(int token_index) {
+    auto& t = theme_editor_ui_;
+    if (token_index < 0 || static_cast<size_t>(token_index) >= kThemeTokenCount) {
+        t.focused_token = -1;
+        t.token_hex_buffer.clear();
+        return;
+    }
+    t.focused_token = token_index;
+    t.token_hex_buffer = (t.draft.colors.*(kThemeTokenFields[token_index].field)).to_hex();
+    t.name_editing = false;
+    t.seed_editing = false;
+}
+
+void MainViewModel::theme_editor_save(bool apply) {
+    auto& t = theme_editor_ui_;
+    std::string name = trim_copy(t.name_buffer);
+    if (name.empty()) name = trim_copy(t.draft.name);
+    if (name.empty()) name = "My Theme";
+    t.draft.name = name;
+    // Never clobber a built-in theme id: derive a custom id from the name.
+    if (t.draft.id.empty() || id_is_builtin(t.draft.id)) {
+        std::string id = slugify_theme_id(name);
+        if (id.empty()) id = "custom-theme";
+        if (id_is_builtin(id)) id = "my-" + id;
+        t.draft.id = id;
+    }
+    t.name_buffer = t.draft.name;
+    env_.register_or_update_theme(t.draft, /*persist_to_disk=*/true);
+    if (apply) {
+        env_.set_active_theme(t.draft.id);
+        env_.save_settings();
+    }
+    t.status = std::string("Saved \"") + t.draft.name + "\" to the themes folder" + (apply ? " and applied it." : ".");
+    status_message_ = t.status;
+}
+
+void MainViewModel::theme_editor_refresh_themes() {
+    env_.reload_themes();
+    theme_editor_ui_.status = "Themes folder refreshed (" + std::to_string(env_.themes().size()) + " themes loaded).";
+}
+
 bool MainViewModel::is_any_text_input_focused() const noexcept {
     return address_edit_mode_ ||
            focused_pane().is_renaming ||
            focused_pane().type_to_search_active ||
            settings_ui_.editing_text_setting ||
-           overlay_ == ActiveOverlay::CommandPalette;
+           overlay_ == ActiveOverlay::CommandPalette ||
+           (overlay_ == ActiveOverlay::ThemeEditor &&
+            (theme_editor_ui_.name_editing || theme_editor_ui_.seed_editing || theme_editor_ui_.focused_token >= 0));
 }
 
 std::vector<core::CommandItem> MainViewModel::collect_all_commands() const {

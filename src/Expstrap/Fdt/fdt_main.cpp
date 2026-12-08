@@ -31,6 +31,7 @@
 #include <cstring>
 #include <cwchar>
 #include <cstdlib>
+#include <iterator>
 
 HMODULE g_hModule = nullptr;
 
@@ -151,8 +152,10 @@ bool self_is_expstrap_process() {
 // ---------------------------------------------------------------------------
 
 enum class RunOutcome : int { LaunchFailed, Cancelled, Ok };
+struct CapturedFilter { const wchar_t* name; const wchar_t* spec; };
 RunOutcome run_picker_ex(bool is_save, HWND owner, const wchar_t* initial_dir, const wchar_t* filter_text,
-                         const wchar_t* default_name, const wchar_t* title, PickerResult& result) {
+                         const wchar_t* default_name, const wchar_t* title, const CapturedFilter* captured,
+                         int captured_count, int selected_index, PickerResult& result) {
     wchar_t exe[32768]{};
     if (!self_dir_expstrap_exe(exe, 32768)) return RunOutcome::LaunchFailed;
 
@@ -177,6 +180,41 @@ RunOutcome run_picker_ex(bool is_save, HWND owner, const wchar_t* initial_dir, c
     };
     append_arg(L"initial-dir", initial_dir);
     append_arg(L"filter", filter_text);
+
+    // Serialize the FULL filter list the host registered so the picker's chooser can offer every
+    // entry (not just the selected one):  Name\x1FSpec\x1EName2\x1FSpec2 ...  (specs may be multi-glob).
+    if (captured && captured_count > 0) {
+        wchar_t list[6000]{};
+        size_t off = 0;
+        const int max_items = captured_count < 16 ? captured_count : 16;
+        for (int i = 0; i < max_items && off < std::size(list) - 700; ++i) {
+            const wchar_t* name = captured[i].name ? captured[i].name : L"";
+            const wchar_t* spec = captured[i].spec ? captured[i].spec : L"*.*";
+            // Degrade command-line quotes and our own separators (0x1E record / 0x1F unit).
+            wchar_t entry[1024]{};
+            size_t eo = 0;
+            for (const wchar_t* q = name; *q && eo < std::size(entry) - 2; ++q) {
+                wchar_t ch = *q;
+                if (ch == L'"' || ch == 0x1E || ch == 0x1F || ch == L'\r' || ch == L'\n') ch = L'_';
+                entry[eo++] = ch;
+            }
+            entry[eo++] = 0x1F;
+            for (const wchar_t* q = spec; *q && eo < std::size(entry) - 1; ++q) {
+                wchar_t ch = *q;
+                if (ch == L'"' || ch == 0x1E || ch == 0x1F || ch == L'\r' || ch == L'\n') ch = L'_';
+                entry[eo++] = ch;
+            }
+            entry[eo] = L'\0';
+            const int written = _snwprintf(list + off, std::size(list) - off,
+                                           (i == 0 ? L"%ls" : L"\x1E%ls"), entry);
+            if (written < 0) break;
+            off += static_cast<size_t>(written);
+        }
+        if (list[0] != L'\0') append_arg(L"filter-list", list);
+        wchar_t idx[16]{};
+        _snwprintf(idx, std::size(idx), L"%d", selected_index >= 0 ? selected_index : 0);
+        append_arg(L"filter-index", idx);
+    }
     append_arg(L"default-name", default_name);
     append_arg(L"title", title);
 
@@ -469,11 +507,19 @@ HRESULT STDMETHODCALLTYPE Proxy_Show(IFileDialog* This, HWND hwndOwner) {
         _snwprintf(filter_w, 1024, L"%ls (%ls)", s->specs[idx].name, s->specs[idx].spec);
     }
     PickerResult r{};
+    CapturedFilter captured[kMaxSpecs]{};
+    const int cap_count = s->spec_count > 0 ? (s->spec_count < kMaxSpecs ? s->spec_count : kMaxSpecs) : 0;
+    for (int i = 0; i < cap_count; ++i) {
+        captured[i].name = s->specs[i].name;
+        captured[i].spec = s->specs[i].spec;
+    }
+    const int selected = (s->file_type_index > 0) ? static_cast<int>(s->file_type_index - 1) : 0;
     const RunOutcome oc = run_picker_ex(s->is_save, hwndOwner,
                                         s->initial_dir[0] ? s->initial_dir : nullptr,
                                         filter_w[0] ? filter_w : nullptr,
                                         s->file_name[0] ? s->file_name : nullptr,
                                         s->title[0] ? s->title : nullptr,
+                                        captured, cap_count, selected,
                                         r);
     if (oc == RunOutcome::LaunchFailed) {
         if (s->wants_no_native_fallback) return kHrFdtLaunchFailed;

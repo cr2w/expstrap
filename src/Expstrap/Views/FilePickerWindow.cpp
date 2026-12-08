@@ -11,6 +11,8 @@
 #include "Expstrap/Core/FileModel.hpp"
 #include "Expstrap/Core/PathUtils.hpp"
 #include "Expstrap/Core/UnicodeText.hpp"
+#include "Expstrap/Core/ThemeSchema.hpp"
+#include "Expstrap/Core/Json.hpp"
 
 #include <windows.h>
 #include <commctrl.h>
@@ -18,14 +20,20 @@
 #include <shlobj.h>
 #include <uiautomation.h>
 #include <oleauto.h>   // SysAllocString / SysFreeString
+#include <dwmapi.h>    // DWMWA_USE_IMMERSIVE_DARK_MODE
+#include <uxtheme.h>   // DarkMode_Explorer control theme (best effort)
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iterator>
 #include <memory>
 #include <numeric>
+#include <sstream>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -33,6 +41,122 @@
 namespace expstrap::views {
 
 namespace {
+
+// ============================================================================
+// Theming (v0.0.6): the picker is a separate process from the main window, so it
+// re-derives the palette from the user's data/settings.json + active theme JSON
+// (builtin palettes, expstrap/data/themes/*.json, or the Adaptive OKLCH engine).
+// Anything unreadable falls back to the built-in Ember dark palette.
+// ============================================================================
+
+struct PickerPalette {
+    core::RgbaColor background{28, 23, 20, 255};
+    core::RgbaColor surface{36, 30, 27, 255};
+    core::RgbaColor input_bg{22, 18, 16, 255};
+    core::RgbaColor text{242, 235, 227, 255};
+    core::RgbaColor text_secondary{184, 173, 162, 255};
+    core::RgbaColor text_muted{128, 118, 108, 255};
+    core::RgbaColor accent{217, 119, 6, 255};
+    core::RgbaColor accent_hover{245, 158, 11, 255};
+    core::RgbaColor border{56, 48, 43, 255};
+    core::RgbaColor selection{217, 119, 6, 96};
+    bool is_dark = true;
+};
+
+std::string picker_read_file(const std::filesystem::path& p) {
+    std::ifstream ifs(p, std::ios::binary);
+    if (!ifs) return {};
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    return oss.str();
+}
+
+std::filesystem::path picker_data_dir() {
+    std::error_code ec;
+    const auto portable = win::executable_directory() / "expstrap" / "data";
+    if (std::filesystem::exists(portable / "settings.json", ec)) return portable;
+#if defined(_WIN32)
+    if (const char* appdata = std::getenv("LOCALAPPDATA"); appdata && *appdata) {
+        const auto d = std::filesystem::path(appdata) / "expstrap" / "data";
+        if (std::filesystem::exists(d / "settings.json", ec)) return d;
+    }
+#else
+    if (const char* xdg = std::getenv("XDG_DATA_HOME"); xdg && *xdg) {
+        const auto d = std::filesystem::path(xdg) / "expstrap" / "data";
+        if (std::filesystem::exists(d / "settings.json", ec)) return d;
+    }
+#endif
+    return portable; // default location even if settings.json is missing (fresh portable install)
+}
+
+bool picker_system_prefers_light() noexcept {
+#if defined(_WIN32)
+    DWORD value = 0;
+    DWORD size  = sizeof(value);
+    const LSTATUS rc = RegGetValueW(HKEY_CURRENT_USER,
+                                    L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                                    L"AppsUseLightTheme",
+                                    RRF_RT_REG_DWORD, nullptr, &value, &size);
+    if (rc != ERROR_SUCCESS) return false;
+    return value != 0;
+#else
+    return false;
+#endif
+}
+
+PickerPalette pick_palette_from_theme(const core::ThemeDefinition& td) {
+    PickerPalette p;
+    p.background      = td.colors.background;
+    p.surface         = td.colors.surface;
+    p.input_bg        = td.colors.input_bg;
+    p.text            = td.colors.text_primary;
+    p.text_secondary  = td.colors.text_secondary;
+    p.text_muted      = td.colors.text_muted;
+    p.accent          = td.colors.accent;
+    p.accent_hover    = td.colors.accent_hover;
+    p.border          = td.colors.border;
+    p.selection       = td.colors.selection_bg;
+    p.selection.a     = 255;
+    p.is_dark         = td.is_dark;
+    return p;
+}
+
+PickerPalette load_picker_palette() {
+    PickerPalette fallback;
+    try {
+        const auto data_dir = picker_data_dir();
+        core::JsonValue root;
+        if (!core::JsonValue::parse(picker_read_file(data_dir / "settings.json"), root) || !root.is_object()) {
+            return fallback;
+        }
+        const std::string theme_id = root.get_string("themeId", "ember");
+        if (theme_id == "adaptive") {
+            std::string preset = root.get_string("adaptivePreset", "auto");
+            if (preset == "auto") preset = picker_system_prefers_light() ? "light" : "dark";
+            core::RgbaColor seed{217, 119, 6, 255};
+            core::RgbaColor::parse_hex(root.get_string("adaptiveSeedHex", "#D97706"), seed);
+            const auto td = core::ThemeDefinition::generate_adaptive_theme(seed, preset, "adaptive", "Adaptive");
+            return pick_palette_from_theme(td);
+        }
+        core::ThemeDefinition td;
+        bool have = core::ThemeDefinition::from_json_string(
+                        picker_read_file(data_dir / "themes" / (theme_id + ".json")), td);
+        if (!have) {
+            for (const auto& t : core::ThemeDefinition::builtin_themes()) {
+                if (t.id == theme_id) { td = t; have = true; break; }
+            }
+        }
+        if (have) return pick_palette_from_theme(td);
+    } catch (...) {
+        // best effort — never let theming kill the picker
+    }
+    return fallback;
+}
+
+COLORREF to_color_ref(const core::RgbaColor& c) {
+    return RGB(c.r, c.g, c.b);
+}
+
 
 constexpr wchar_t kClassName[] = L"expstrap-file-picker-wnd";
 
@@ -65,6 +189,10 @@ struct PickerState {
     HWND back_btn = nullptr, fwd_btn = nullptr, up_btn = nullptr, new_folder_btn = nullptr;
     HWND places_list = nullptr, list_view = nullptr;
     HWND name_edit = nullptr, filter_combo = nullptr;
+    PickerPalette pal;
+    HBRUSH bg_brush = nullptr, input_brush = nullptr;
+    HFONT ui_font = nullptr;
+
     HWND ok_btn = nullptr, cancel_btn = nullptr;
     HWND name_label = nullptr, filter_label = nullptr;
     HIMAGELIST image_list = nullptr;
@@ -646,15 +774,29 @@ void layout_children(HWND hwnd, PickerState* state) {
     MoveWindow(state->filter_combo, px(104), filt_y, std::max(px(60), cw - px(104) - px(216)), row_h, TRUE);
 }
 
+void apply_dark_control_theme(HWND ctrl) {
+    if (ctrl) SetWindowTheme(ctrl, L"DarkMode_Explorer", nullptr);
+}
+
 HWND make_ctl(HWND parent, const wchar_t* cls, const wchar_t* text, DWORD style, int id, int x, int y, int cx, int cy, HFONT font) {
     HWND h = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, x, y, cx, cy, parent,
                              reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), GetModuleHandleW(nullptr), nullptr);
+    apply_dark_control_theme(h);
     set_control_font(h, font);
     return h;
 }
 
 void create_children(HWND hwnd, PickerState* state) {
-    HFONT font = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+    // App font: theme family when the OS has it, otherwise Segoe UI.
+    HFONT font = state->ui_font;
+
+    const wchar_t* fam = L"Segoe UI";
+    // (Theme family choice is honored by the main window; the picker sticks to the system UI face.)
+    font = CreateFontW(-MulDiv(9, state->dpi_scale, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                       DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                       DEFAULT_PITCH | FF_DONTCARE, fam);
+    if (font) state->ui_font = font;
+    else font = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
 
     state->back_btn = make_ctl(hwnd, L"BUTTON", L"‹", BS_PUSHBUTTON, kIdBackBtn, 0, 0, 28, 24, font);
     state->fwd_btn  = make_ctl(hwnd, L"BUTTON", L"›", BS_PUSHBUTTON, kIdFwdBtn, 0, 0, 28, 24, font);
@@ -685,6 +827,10 @@ void create_children(HWND hwnd, PickerState* state) {
     // Small 16 px icon image list (system small icons)
     state->image_list = ImageList_Create(16, 16, ILC_COLOR32 | ILC_MASK, 8, 8);
     ListView_SetImageList(state->list_view, state->image_list, LVSIL_SMALL);
+    ListView_SetBkColor(state->list_view, to_color_ref(state->pal.input_bg));
+    ListView_SetTextBkColor(state->list_view, to_color_ref(state->pal.input_bg));
+    ListView_SetTextColor(state->list_view, to_color_ref(state->pal.text));
+    if (HWND header = ListView_GetHeader(state->list_view)) apply_dark_control_theme(header);
     // Placeholder icon: blank document
     {
         SHFILEINFOW sfi{};
@@ -706,20 +852,52 @@ void create_children(HWND hwnd, PickerState* state) {
     state->filter_label = make_ctl(hwnd, L"STATIC", L"Files of type:", 0, 0, 0, 0, 92, 16, font);
     state->filter_combo = make_ctl(hwnd, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, kIdFilterCombo, 0, 0, 300, 300, font);
 
-    // Populate filter choices: detected filter first (when it carries wildcards), then All Files.
+    // Populate filter choices. Preference order:
+    //   1. the FULL filter list captured from the host app's SetFileTypes() (Method 2 pipe) — every
+    //      entry the app passed, not just the selected one;
+    //   2. the single detected "Files of type" line (Method 1 HWND interception);
+    //   3. All files (*.*).
     state->filter_choices.clear();
     std::vector<std::wstring> filter_labels;
-    const std::string detected = state->opts.filter_text;
-    if (detected.find('*') != std::string::npos) {
-        state->filter_choices.push_back(shell::parse_filter_extensions(detected));
-        filter_labels.push_back(win::utf8_to_wide(detected));
+    bool entries_from_list = false;
+    if (!state->opts.filter_list.empty()) {
+        const std::string& ser = state->opts.filter_list;
+        size_t pos = 0;
+        while (pos < ser.size() && state->filter_choices.size() < 16) {
+            const size_t rec = ser.find('\x1E', pos);
+            const std::string item = ser.substr(pos, rec == std::string::npos ? std::string::npos : rec - pos);
+            if (!item.empty()) {
+                const size_t sep = item.find('\x1F');
+                std::string name = sep == std::string::npos ? item : item.substr(0, sep);
+                std::string spec = sep == std::string::npos ? std::string("*.*") : item.substr(sep + 1);
+                const std::string label = name.empty() ? (spec.empty() ? std::string("*.*") : spec)
+                                                       : name + " (" + spec + ")";
+                state->filter_choices.push_back(shell::parse_filter_extensions(spec));
+                filter_labels.push_back(win::utf8_to_wide(label));
+                entries_from_list = true;
+            }
+            if (rec == std::string::npos) break;
+            pos = rec + 1;
+        }
+    }
+    if (!entries_from_list) {
+        const std::string detected = state->opts.filter_text;
+        if (detected.find('*') != std::string::npos) {
+            state->filter_choices.push_back(shell::parse_filter_extensions(detected));
+            filter_labels.push_back(win::utf8_to_wide(detected));
+        }
     }
     state->filter_choices.push_back({});
     filter_labels.push_back(L"All files (*.*)");
     for (const auto& fl : filter_labels) {
         SendMessageW(state->filter_combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(fl.c_str()));
     }
-    SendMessageW(state->filter_combo, CB_SETCURSEL, 0, 0);
+    int preselect = 0;
+    if (entries_from_list && state->opts.filter_index >= 0
+        && state->opts.filter_index < static_cast<int>(state->filter_choices.size())) {
+        preselect = state->opts.filter_index;
+    }
+    SendMessageW(state->filter_combo, CB_SETCURSEL, static_cast<WPARAM>(preselect), 0);
 
     for (size_t i = 0; i < state->places.size(); ++i) {
         const std::wstring w = win::utf8_to_wide(state->places[i].first);
@@ -762,6 +940,28 @@ LRESULT CALLBACK picker_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_SIZE: layout_children(hwnd, state); return 0;
+        case WM_ERASEBKGND: {
+            if (!state) return 0;
+            HDC dc = reinterpret_cast<HDC>(wp);
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            FillRect(dc, &rc, state->bg_brush ? state->bg_brush : static_cast<HBRUSH>(GetStockObject(DKGRAY_BRUSH)));
+            return 1;
+        }
+        case WM_CTLCOLOREDIT:
+        case WM_CTLCOLORLISTBOX:
+        case WM_CTLCOLORBTN:
+        case WM_CTLCOLORSTATIC:
+        case WM_CTLCOLORSCROLLBAR:
+        case WM_CTLCOLORDLG: {
+            if (!state) return DefWindowProcW(hwnd, msg, wp, lp);
+            HDC dc = reinterpret_cast<HDC>(wp);
+            const bool inputish = (msg == WM_CTLCOLOREDIT || msg == WM_CTLCOLORLISTBOX);
+            SetTextColor(dc, to_color_ref(state->pal.text));
+            SetBkMode(dc, inputish ? OPAQUE : TRANSPARENT);
+            SetBkColor(dc, to_color_ref(inputish ? state->pal.input_bg : state->pal.background));
+            return reinterpret_cast<LRESULT>(inputish ? state->input_brush : state->bg_brush);
+        }
         case WM_COMMAND: {
             const int id = LOWORD(wp);
             if (id == kIdOkBtn) { confirm_ok(hwnd, state); return 0; }
@@ -799,9 +999,14 @@ LRESULT CALLBACK picker_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_DESTROY: {
-            if (state && state->image_list) {
-                ImageList_Destroy(state->image_list);
-                state->image_list = nullptr;
+            if (state) {
+                if (state->image_list) {
+                    ImageList_Destroy(state->image_list);
+                    state->image_list = nullptr;
+                }
+                if (state->bg_brush) { DeleteObject(state->bg_brush); state->bg_brush = nullptr; }
+                if (state->input_brush) { DeleteObject(state->input_brush); state->input_brush = nullptr; }
+                if (state->ui_font) { DeleteObject(state->ui_font); state->ui_font = nullptr; }
             }
             PostQuitMessage(0);
             return 0;
@@ -840,13 +1045,18 @@ int run_file_picker_window(const FilePickerOptions& opts) {
     state.current_dir_utf8 = start;
     state.current_dir = win::utf8_to_wide(start);
 
+    state.pal = load_picker_palette();
+    state.bg_brush = CreateSolidBrush(to_color_ref(state.pal.background));
+    state.input_brush = CreateSolidBrush(to_color_ref(state.pal.input_bg));
+
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
     wc.lpfnWndProc = &picker_wnd_proc;
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    wc.hIcon = static_cast<HICON>(LoadImageW(wc.hInstance, MAKEINTRESOURCEW(101), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR));
+    if (!wc.hIcon) wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
     wc.lpszClassName = kClassName;
     RegisterClassExW(&wc);
 
@@ -871,8 +1081,15 @@ int run_file_picker_window(const FilePickerOptions& opts) {
                                 origin_x, origin_y, width, height,
                                 owner, nullptr, GetModuleHandleW(nullptr), &state);
     if (!hwnd) {
+        if (state.bg_brush) DeleteObject(state.bg_brush);
+        if (state.input_brush) DeleteObject(state.input_brush);
         if (com_ok && com_hr != RPC_E_CHANGED_MODE) CoUninitialize();
         return 3;
+    }
+    {
+        const BOOL use_dark = state.pal.is_dark ? TRUE : FALSE;
+        DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &use_dark, sizeof(use_dark));
+        DwmSetWindowAttribute(hwnd, 19 /* DWMWA_USE_IMMERSIVE_DARK_MODE (20H1 and earlier) */, &use_dark, sizeof(use_dark));
     }
 
     // Places list was populated by create_children(); now load the initial directory.

@@ -4,7 +4,7 @@
 
 <h1 align="center">expstrap</h1>
 
-<p align="center">fast, lightweight, portable windows explorer replacement (`0.0.5`).</p>
+<p align="center">fast, lightweight, portable windows explorer replacement (`0.0.5.5`).</p>
 
 ## what it is
 
@@ -25,7 +25,7 @@
 
 ## run portable
 
-1. download `expstrap-0.0.5-win-x64.zip` or `expstrap-0.0.5-win-arm64.zip` from [releases](https://github.com/shipri/expstrap/releases).
+1. download `expstrap-0.0.5.5-win-x64.zip` or `expstrap-0.0.5.5-win-arm64.zip` from [releases](https://github.com/shipri/expstrap/releases).
 2. extract anywhere — no installer, no admin.
 3. double-click `expstrap.exe`.
 

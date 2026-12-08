@@ -108,6 +108,16 @@ public:
     explicit DropTarget(std::function<void(IDataObject*, const std::vector<std::string>&)> on_drop)
         : on_drop_(std::move(on_drop)), ref_(1) {}
 
+    /// Optional: called with SCREEN coordinates during DragEnter/DragOver (paths may be empty until
+    /// the data object is inspected), and `on_leave` on DragLeave/Drop. Used to paint a drop-target
+    /// highlight + item-count badge and to route the drop onto a hovered folder row.
+    void set_drag_hover_callbacks(
+        std::function<void(LONG, LONG, const std::vector<std::string>&)> on_over,
+        std::function<void()> on_leave) {
+        over_cb_ = std::move(on_over);
+        leave_cb_ = std::move(on_leave);
+    }
+
     // IUnknown
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
@@ -128,18 +138,21 @@ public:
 
     // IDropTarget
     HRESULT STDMETHODCALLTYPE DragEnter(IDataObject* data, DWORD key_state, POINTL ptl, DWORD* effect) override {
-        (void)key_state; (void)ptl;
+        (void)key_state;
         last_paths_ = extract_dropped_paths(data);
         const bool looks_filey = HasFiles(data);
         if (effect) *effect = looks_filey ? DROPEFFECT_COPY : DROPEFFECT_NONE;
+        if (over_cb_) over_cb_(ptl.x, ptl.y, last_paths_);
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE DragOver(DWORD key_state, POINTL ptl, DWORD* effect) override {
-        (void)key_state; (void)ptl;
+        (void)key_state;
         if (effect) *effect = DROPEFFECT_COPY;
+        if (over_cb_) over_cb_(ptl.x, ptl.y, last_paths_);
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE DragLeave() override {
+        if (leave_cb_) leave_cb_();
         last_paths_.clear();
         return S_OK;
     }
@@ -148,6 +161,7 @@ public:
         std::vector<std::string> paths = extract_dropped_paths(data);
         if (paths.empty()) paths = std::move(last_paths_);
         if (effect) *effect = DROPEFFECT_COPY;
+        if (leave_cb_) leave_cb_();
         if (on_drop_) on_drop_(data, paths);
         last_paths_.clear();
         return S_OK;
@@ -170,6 +184,8 @@ private:
     }
 
     std::function<void(IDataObject*, const std::vector<std::string>&)> on_drop_;
+    std::function<void(LONG, LONG, const std::vector<std::string>&)> over_cb_;
+    std::function<void()> leave_cb_;
     std::vector<std::string> last_paths_;
     ULONG ref_;
 };

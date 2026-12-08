@@ -23,6 +23,11 @@ struct FilePickerOptions {
     int origin_x = -1, origin_y = -1, width = 0, height = 0; // intercepted dialog rect (-1 = unset)
     std::string initial_dir;         // best-effort; empty = use profile/desktop fallback
     std::string filter_text;         // raw "Files of type" text, e.g. "PNG images (*.png)"
+    /// EXPERIMENTAL (Method 2): the FULL filter list captured from the host dialog's SetFileTypes() call,
+    /// serialized as `Name\x1FSpec\x1EName2\x1FSpec2` (UTF-8). Lets the picker offer every filter the
+    /// app registered, not just the one that happens to be selected. Empty = fall back to filter_text only.
+    std::string filter_list;
+    int filter_index = -1;           // 0-based index of the spec the host dialog originally selected (-1 = unknown)
     std::string default_name;        // prefill for the filename edit (Save dialogs)
     std::string title;               // intercepted dialog caption (used for window title)
     /// EXPERIMENTAL (Method 2): when non-zero, this is the inherited write-end handle of a pipe created by the

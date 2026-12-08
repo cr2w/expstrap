@@ -1122,7 +1122,12 @@ bool AppSettings::from_json_string(std::string_view text, AppSettings& out, std:
     s.language                        = root.get_string("language", "en-US");
     s.startup_behavior                = root.get_string("startupBehavior", "open-home");
     s.restore_last_session            = root.get_bool("restoreLastSession", true);
-    s.single_instance                 = root.get_bool("singleInstance", false);
+    s.single_instance                 = root.get_bool("singleInstance", true);
+    // One-time migration (v0.0.6): the old default-false persisted value performed no function in ≤0.0.5
+    // (nothing enforced it), so honor it as unset instead of opt-out. Afterwards the explicit toggle wins.
+    if (!root.contains("singleInstanceDefaultedOn")) {
+        s.single_instance = true;
+    }
     s.default_start_folder            = root.get_string("defaultStartFolder", "shell:Home");
     s.startup_splash                  = root.get_bool("startupSplash", false);
 
@@ -1281,6 +1286,7 @@ std::string AppSettings::to_json_string(int indent) const {
     root["startupBehavior"]            = startup_behavior;
     root["restoreLastSession"]         = restore_last_session;
     root["singleInstance"]             = single_instance;
+    root["singleInstanceDefaultedOn"]   = true;
     root["defaultStartFolder"]         = default_start_folder;
     root["startupSplash"]              = startup_splash;
 

@@ -19,6 +19,8 @@
 #include <string>
 #include <vector>
 
+#include "../Shell/FileDrop.hpp"
+
 #if defined(_WIN32)
   #include <windows.h>
   #include <d2d1.h>
@@ -92,6 +94,7 @@ struct HitZone {
         HomeTileRemove,
         HomeTilePin,
         FileOpErrorRetry,
+        FileOpErrorRetryAdmin,
         FileOpErrorClose,
         UntrustedRunOnce,
         UntrustedTrust,
@@ -145,6 +148,15 @@ public:
 private:
     vm::MainViewModel& vm_;
     std::vector<HitZone> hit_zones_;
+    /// Index into hit_zones_ where the active modal overlay's zones begin (render_active_overlay pushes
+    /// last). When a modal overlay is up, clicks/wheels may only dispatch to zones at/after this index.
+    size_t overlay_zone_base_ = 0;
+    /// Index of the folder row under an external OLE drag (kNoExternalDropRow when none). Drives the
+    /// drop-target highlight + routes drops onto that folder instead of the current directory.
+    static constexpr size_t kNoExternalDropRow = static_cast<size_t>(-1);
+    size_t external_drop_row_ = kNoExternalDropRow;
+    size_t row_index_under(float x, float y) const;
+    void reset_drop_indicator();
     PressFeedbackState press_feedback_{};
 
     float mouse_x_ = -1.0f;
@@ -188,7 +200,7 @@ private:
     size_t file_drag_index_ = static_cast<size_t>(-1);
 
     // OLE drop target for files dropped onto the window (§25: copy into the folder on screen)
-    void* drop_target_ = nullptr; // shell::DropTarget* (OLE IDropTarget, §25)
+    shell::DropTarget* drop_target_ = nullptr; // §25 drop target (registered on this window's OLE thread)
 
     // Window title path cache (settings show_full_path_in_title)
     std::string last_title_path_;
@@ -215,6 +227,8 @@ private:
     static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     LRESULT handle_message(UINT msg, WPARAM wp, LPARAM lp);
     LRESULT hit_test_custom_chrome(POINT screen_pt) const;
+    /// UI density multiplier from settings (appearance.density): compact 0.82 / cozy 1.0 / spacious 1.18.
+    float density_scale() const;
 
     bool ensure_device_resources();
     void discard_device_resources();

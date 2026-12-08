@@ -1,5 +1,5 @@
 /// @file Program.cpp
-/// @brief Entry point for `expstrap.exe` (`0.0.5`).
+/// @brief Entry point for `expstrap.exe` (`0.0.5.5`).
 ///        Installs atomic single-instance crash coordinator (`crash-YYYYMMDD-HHMMSS.log`, zero mojibake,
 ///        Open Folder & Restart actions), handles `--ifeo-shim` (`DEBUG_ONLY_THIS_PROCESS` bypass!),
 ///        `--apply-ifeo` / `--remove-ifeo` elevated helpers, initializes COM STA + portable data dir,
@@ -18,13 +18,19 @@
 #include "Expstrap/Core/Crash/CrashGuard.hpp"
 #include "Expstrap/Core/Integration/ExplorerReplacement.hpp"
 #include "Expstrap/Core/PathUtils.hpp"
+#include "Expstrap/Core/Json.hpp"
+#include "Expstrap/Core/FileOperations.hpp"
 
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <sstream>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #if defined(_WIN32)
@@ -158,6 +164,13 @@ BOOL WINAPI picker_hook_ctrl_handler(DWORD type) {
 }
 #endif
 
+// Process-lifetime holder for the single-instance mutex (released on exit), and the
+// cross-process "activate your window" message used by the handoff.
+#if defined(_WIN32)
+static HANDLE g_single_instance_mutex = nullptr;
+static constexpr UINT WM_EXPSTRAP_ACTIVATE_EXISTING = WM_APP + 45;
+#endif
+
 int app_main(const std::vector<std::string>& args, int cmd_show) {
     const auto boot_start = std::chrono::steady_clock::now();
 
@@ -179,6 +192,8 @@ int app_main(const std::vector<std::string>& args, int cmd_show) {
                 }
             } else if (a.rfind("--initial-dir=", 0) == 0) picker.initial_dir = a.substr(14);
             else if (a.rfind("--filter=", 0) == 0) picker.filter_text = a.substr(9);
+            else if (a.rfind("--filter-list=", 0) == 0) picker.filter_list = a.substr(14);
+            else if (a.rfind("--filter-index=", 0) == 0) picker.filter_index = std::atoi(a.c_str() + 15);
             else if (a.rfind("--default-name=", 0) == 0) picker.default_name = a.substr(15);
             else if (a.rfind("--title=", 0) == 0) picker.title = a.substr(8);
         }
@@ -200,6 +215,8 @@ int app_main(const std::vector<std::string>& args, int cmd_show) {
             else if (a.rfind("--parent-hwnd=", 0) == 0) picker.parent_hwnd = std::strtoull(a.c_str() + 14, nullptr, 10);
             else if (a.rfind("--initial-dir=", 0) == 0) picker.initial_dir = a.substr(14);
             else if (a.rfind("--filter=", 0) == 0) picker.filter_text = a.substr(9);
+            else if (a.rfind("--filter-list=", 0) == 0) picker.filter_list = a.substr(14);
+            else if (a.rfind("--filter-index=", 0) == 0) picker.filter_index = std::atoi(a.c_str() + 15);
             else if (a.rfind("--default-name=", 0) == 0) picker.default_name = a.substr(15);
             else if (a.rfind("--title=", 0) == 0) picker.title = a.substr(8);
         }
@@ -263,8 +280,78 @@ int app_main(const std::vector<std::string>& args, int cmd_show) {
             return run_headless_smoke_test();
         }
         if (a == "--version" || a == "-v") {
-            std::printf("expstrap 0.0.5\n");
+            std::printf("expstrap 0.0.5.5\n");
             return 0;
+        }
+        if (a == "--file-op-elevated") {
+            // §9 (v0.0.6): elevated helper for "Retry as administrator" on failed file operations.
+            // Reads a one-shot JSON spec (%TEMP%\expstrap-elev-*.json) with operation/sources/destination,
+            // performs the operation with the plain filesystem backend (no shell COM, no progress UI),
+            // deletes the spec, exits 0 on success and 1 on any failure.
+            std::string spec_path;
+            for (size_t j = i + 1; j < args.size(); ++j) {
+                const auto& b = args[j];
+                if (b.rfind("--spec=", 0) == 0) spec_path = b.substr(7);
+            }
+            if (spec_path.empty()) return 2;
+            std::string raw;
+            {
+                std::ifstream ifs(spec_path, std::ios::binary);
+                if (ifs) {
+                    std::ostringstream oss;
+                    oss << ifs.rdbuf();
+                    raw = oss.str();
+                }
+            }
+            expstrap::core::JsonValue spec;
+            int rc = 1;
+            if (expstrap::core::JsonValue::parse(raw, spec) && spec.is_object()) {
+                const std::string op = spec.get_string("operation", "copy");
+                const std::string dest = spec.get_string("destination", "");
+                std::vector<std::string> sources;
+                if (spec.contains("sources")) {
+                    for (const auto& item : spec.get("sources").as_array()) {
+                        if (item.is_string()) sources.push_back(item.as_string());
+                    }
+                }
+                if (!sources.empty()) {
+                    expstrap::core::StdFsFileOperationBackend backend;
+                    expstrap::core::FileOperationCoordinator coordinator(backend);
+                    expstrap::core::FileOpResult res;
+                    if (op == "delete") {
+                        // Recycle-bin delete can only be done through the shell — never silently
+                        // upgrade to permanent removal. (UAC elevation is the same user, so the bin works.)
+#if defined(_WIN32)
+                        std::wstring buf;
+                        for (const auto& src : sources) {
+                            buf += expstrap::win::utf8_to_wide(src);
+                            buf += L'\0';
+                        }
+                        buf += L'\0';
+                        SHFILEOPSTRUCTW sh{};
+                        sh.wFunc  = FO_DELETE;
+                        sh.pFrom  = buf.c_str();
+                        sh.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT;
+                        const int r = SHFileOperationW(&sh);
+                        rc = (r == 0 && !sh.fAnyOperationsAborted) ? 0 : 1;
+#else
+                        rc = 1;
+#endif
+                    } else if (op == "delete_permanent") {
+                        res = coordinator.delete_items(sources, /*recycle_bin=*/false, nullptr);
+                        rc = res.success ? 0 : 1;
+                    } else if (op == "move") {
+                        res = coordinator.move_items(sources, dest, expstrap::core::ConflictResolution::RenameWithSuffix, nullptr);
+                        rc = res.success ? 0 : 1;
+                    } else {
+                        res = coordinator.copy_items(sources, dest, expstrap::core::ConflictResolution::RenameWithSuffix, nullptr);
+                        rc = res.success ? 0 : 1;
+                    }
+                }
+            }
+            std::error_code ec;
+            std::filesystem::remove(spec_path, ec);
+            return rc;
         }
         if (a == "--apply-ifeo" || a == "--remove-ifeo") {
             const std::string self_exe = expstrap::core::PathUtils::to_utf8(
@@ -343,6 +430,52 @@ int app_main(const std::vector<std::string>& args, int cmd_show) {
 #endif
         });
         crash_coord.install_process_handlers();
+
+#if defined(_WIN32)
+    // §3.10: Single-instance handoff — when another expstrap is already running, forward the
+    // requested start folder to its main window and exit instead of spawning a duplicate
+    // (every IFEO-shimmed explorer.exe launch would otherwise stack a new tray icon).
+    {
+        std::string si_folder = ifeo_parsed_folder;
+        if (si_folder.empty()) {
+            for (size_t i = 1; i < args.size(); ++i) {
+                if (args[i] == "--ifeo-shim") break;
+                if (!args[i].empty() && args[i][0] != '-') { si_folder = args[i]; break; }
+            }
+        }
+        HANDLE mutex = nullptr;
+        if (env.settings().single_instance) {
+            mutex = CreateMutexW(nullptr, FALSE, L"Local\\ExpstrapSingleInstance");
+        }
+        if (mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+            // Another instance owns the tray — find its main window (it may still be starting up).
+            HWND target = nullptr;
+            for (int attempt = 0; attempt < 60 && !target; ++attempt) {
+                target = FindWindowW(L"ExpstrapMainWindowClass", nullptr);
+                if (!target) Sleep(50);
+            }
+            if (target) {
+                if (!si_folder.empty()) {
+                    const std::wstring w = expstrap::win::utf8_to_wide(si_folder);
+                    COPYDATASTRUCT cds{};
+                    cds.dwData = 0x45585346u; // 'EXSF'
+                    cds.cbData = static_cast<DWORD>((w.size() + 1) * sizeof(wchar_t));
+                    cds.lpData = const_cast<wchar_t*>(w.c_str());
+                    DWORD_PTR ignored = 0;
+                    SendMessageTimeoutW(target, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds),
+                                        SMTO_ABORTIFHUNG, 3000, &ignored);
+                } else {
+                    PostMessageW(target, WM_EXPSTRAP_ACTIVATE_EXISTING, 0, 0);
+                }
+                CloseHandle(mutex);
+                return 0; // never reached a full boot — the existing window owns the tray
+            }
+            CloseHandle(mutex);
+        }
+        // First instance (or the other one vanished mid-handoff): keep the mutex for the process lifetime.
+        if (mutex) g_single_instance_mutex = mutex;
+    }
+#endif
 
         std::string initial_folder = ifeo_parsed_folder;
         if (initial_folder.empty()) {

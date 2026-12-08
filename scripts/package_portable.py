@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Stages and packages the self-contained portable expstrap distribution (v0.0.5):
+Stages and packages the self-contained portable expstrap distribution (v0.0.5.5):
 
 expstrap-<version>-win-<arch>/
 ├─ expstrap.exe
@@ -133,7 +133,7 @@ SEEDED_CONTEXT_MENU = {
     ],
 }
 
-PORTABLE_README_TXT = """expstrap 0.0.5 (Portable Edition)
+PORTABLE_README_TXT = """expstrap 0.0.5.5 (Portable Edition)
 =======================================
 
 Quick Start:
@@ -197,7 +197,7 @@ def find_artifact(bin_dir: Path, filename: str) -> Path:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Package portable expstrap release archive.")
     parser.add_argument("--build-dir", required=True, help="CMake build directory containing bin/expstrap.exe")
-    parser.add_argument("--version", default="0.0.5", help="Release version (e.g. 0.0.5)")
+    parser.add_argument("--version", default="0.0.5.5", help="Release version (e.g. 0.0.5.5)")
     parser.add_argument("--arch", default="x64", help="Target architecture (x64 or arm64)")
     parser.add_argument("--out-dir", default="dist", help="Output directory for zip archives")
     parser.add_argument("--include-src", action="store_true", help="Also build expstrap-<version>-src.zip")
@@ -297,13 +297,17 @@ def main() -> int:
         "",
         "Fast, lightweight, zero-bloat Windows Explorer replacement. Portable-only: extract anywhere and run `expstrap.exe` — no installer, no admin rights, and zero mandatory registry writes.",
         "",
-        f"### Key Fixes & Highlights in `{args.version}`",
-        "- **Eliminated Rapid-Click / Non-ASCII Filename Crashes (`0xE06D7363`):** Replaced all narrow ANSI (`CP_ACP`) `std::filesystem::path` conversions across preview, file operations, ZIP/Archive VFS, Multi-Rename, plugins, and shell bridges with explicit UTF-8 <-> UTF-16 (`PathUtils::from_utf8` / `PathUtils::to_utf8`), added `35 ms` `WM_TIMER` preview debouncing during rapid click/keyboard selection storms, and guarded `MainWindow::wnd_proc` + `refresh_preview()` against unhandled C++ exceptions.",
-        "- **Fixed File, Folder, Drive, Grid & App Icons:** Upgraded `expstrap-thumbsvc` icon extraction to use Windows 11 `IShellItemImageFactory` (`SIIGBF_ICONONLY`) + 32-bit DIB `DrawIconEx` alpha rendering, separated per-path cache keys for `.exe`/`.lnk`/`.ico`/`.url`/drives from extension keys, added safe zero-I/O `SHGFI_USEFILEATTRIBUTES` fallback so transient worker timeouts never cache blank badges, rendered crisp Direct2D vector navigation glyphs, and embedded a multi-size `expstrap.ico` Win32 icon resource.",
-        "- **First-Class Explorer Replacement (`Win+E`, Folders & `explorer.exe`) in Settings (`Ctrl+,`):** Added a prominent **Explorer Replacement** section + General quick-jump hero card with live status, zero-admin native Windows 10/11 `HKCU` `OpenNewWindow` CLSID `Win+E` override (works even when `expstrap.exe` is closed!), `Directory` + `Folder` + `Drive` shell verbs, optional UAC-elevated `explorer.exe` IFEO `--ifeo-shim` (`DEBUG_ONLY_THIS_PROCESS` shell pass-through), and 1-click **Restore Windows Defaults**.",
-        "- **Out-of-Process Crash Isolation, Cascading Submenus, Multi-Rename (`Ctrl+Shift+R`) & 14 Themes:** Sandboxed thumbnail/codec worker (`expstrap-thumbsvc.exe`), `<30 ms` cascading shell/JSON context menus, regex batch rename with `Ctrl+Z` Undo, inline `.zip`/`.7z`/`.tar`/`.rar` + `sftp://`/`mtp://` VFS, and 14 hand-crafted JSON themes.",
-        "- **EXPERIMENTAL System-Wide Open/Save Dialog Replacement — two independent modes (`Ctrl+,` → Integration):** (1) `integration.file_dialogs` (Method 1): `SetWinEventHook`-based overlay, zero foreign-process code; (2) `integration.file_dialogs_injection` (NEW, Method 2): a global `WH_GETMESSAGE` hook loads `expstrap-fdt.dll` into GUI processes, answering `CoCreateInstance(CLSID_FileOpenDialog/FileSaveDialog)` and `comdlg32!GetOpenFileNameW/GetSaveFileNameW` with expstrap via IAT detours (no remote threads, no code relocation); scoped via `integration.file_dialog_scope` (`open-and-save`/`open-only`/`save-only`), fail-safe to native dialogs on any error, elevated apps never hooked (UIPI), works while expstrap runs (`expstrap --fdt-hook` for a headless hook). Both off by default; Windows 10 & 11 only.",
-        "- **Video / Audio / Font Quick View & Preview Pane Upgrade:** the legacy catch-all `AudioVideo` preview type is now dispatched as three distinct first-class types — `Video` (out-of-proc poster frame + codec/resolution metadata), `Audio` (48-bar amplitude waveform visualizer), and `Font` (pangram specimen incl. a Cyrillic sample, rendered in the pane and in Quick View) — honoring the `previewVideo` / `previewAudioWaveform` / `previewFonts` settings, and the Quick View footer scrub bar now activates for all media kinds.",
+        f"### Key Fixes & Highlights in `{args.version}` — PRE-RELEASE",
+        "- **Heads-up:** 0.0.5.5 is a pre-release published to validate the in-app updater end-to-end. It contains every pending post-0.0.5 change; Windows runtime behavior is not yet fully smoke-tested. v0.0.5 remains the recommended build for daily use.",
+        "- **Settings is density-aware now:** the Settings window honors `appearance.density` (compact / cozy / spacious) — rail rows, descriptor rows, and control insets scale with the preset instead of fixed 52px rows.",
+        "- **Toolbar filtering:** third toolbar button opens a funnel-glyph filter menu for the current view (all / folders / files + type filters).",
+        "- **Single instance:** launching `expstrap.exe` again (or `Win+E` / `explorer.exe` via the shim) forwards the folder to the running instance instead of spawning a duplicate tray icon.",
+        "- **Type-to-search matches the search box:** typing in the file list now runs the same three-tier recursive search (live walk / Everything / Windows index) with the same scope, caps, and settings as Ctrl+F.",
+        "- **Drag & drop from outside:** dropping external files shows a target badge/indicator; failed file operations offer **Retry as Administrator** (UAC, `SHFileOperationW` recycle-bin delete, 120s timeout, not undoable).",
+        "- **IFEO explorer.exe interception:** if the UAC prompt is declined or times out (30s), no settings/registry values are stamped — the toggle no longer reverts on the next launch.",
+        "- **In-app Theme Editor + Adaptive gallery:** Simple mode derives Light & Dark palettes from one seed color (OKLCH); Advanced mode edits every palette token in a grid; preview strip updates live; themes save into `expstrap/data/themes/`; Adaptive is a single submenu (Auto / Light / Dark from your seed).",
+        "- **Settings modal blocker fix:** overlay rows no longer leak hover/click through to the file list while Settings (or any overlay) is open.",
+        "- **Search results show the containing folder** as a dedicated location column.",
         "",
         "### SHA-256 Checksums",
         "```text",

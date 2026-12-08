@@ -411,7 +411,17 @@ bool FilePickerInterceptor::poll_hidden_watches() {
     std::lock_guard<std::mutex> lock(watch_mutex_);
     for (auto it = hidden_watches_.begin(); it != hidden_watches_.end();) {
         const HANDLE proc = static_cast<HANDLE>(it->second);
-        if (WaitForSingleObject(proc, 0) != WAIT_OBJECT_0) { ++it; continue; }
+        if (WaitForSingleObject(proc, 0) != WAIT_OBJECT_0) {
+            // Picker still open: keep the native dialog hidden even if the host app re-shows it
+            // (some hosts reposition/re-activate their dialog on timers). Otherwise the user sees
+            // both pickers stacked, which is exactly the bug we're fixing.
+            HWND dlg = static_cast<HWND>(it->first);
+            if (IsWindow(dlg) && IsWindowVisible(dlg)) {
+                ShowWindow(dlg, SW_HIDE);
+            }
+            ++it;
+            continue;
+        }
         DWORD code = 1;
         GetExitCodeProcess(proc, &code);
         HWND dlg = static_cast<HWND>(it->first);

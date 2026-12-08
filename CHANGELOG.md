@@ -5,6 +5,30 @@ All notable changes to `expstrap` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.5.5] - 2026-12-08
+
+**Pre-release** published to validate the in-app updater end-to-end. Contains every pending post-0.0.5 change; Windows runtime behavior is not fully smoke-tested — v0.0.5 remains the recommended build for daily use.
+
+### Added
+- **Single instance:** relaunching `expstrap.exe` (or `Win+E` / the `explorer.exe` shim) forwards the requested folder to the already-running instance via `WM_COPYDATA` instead of stacking a second tray icon.
+- **Toolbar filter menu:** the third toolbar button now opens a funnel-glyph filter menu for the active view.
+- **Retry as Administrator** on file-op failures (drag & drop, deletes, moves): UAC-elevated `SHFileOperationW` recycle-bin delete / coordinator copy & move (120 s wait, not undoable). External drops show a target badge with the destination folder.
+- **Type-to-search parity:** typing in the file list now routes through the same three-tier recursive search (live walk / Everything / Windows index) as the Search box — same scope, result cap, and settings.
+- **In-app Theme Editor:** Simple mode (one seed color → OKLCH-derived Light/Dark palettes) and Advanced mode (2-column grid of every palette token) with live status, Save / Save & Apply into `expstrap/data/themes/`, and themes-folder refresh (`Refresh Themes Folder`).
+- **Adaptive is a single submenu** (Auto / Light / Dark from your seed) — one Adaptive entry, no preset pairs.
+
+### Fixed
+- **Settings modal blocker:** overlay input gating so hover/clicks can't leak through Settings (or any overlay) into the file list behind it.
+- **IFEO UAC decline:** cancelling or timing out (30 s) on the Administrator prompt no longer stamps settings/registry values — the IFEO toggle no longer reverts on next launch.
+- **Settings is density-aware:** the Settings window honors `appearance.density` (compact / cozy / spacious) — rail rows, descriptor rows, and control insets scale with the preset.
+- **Search results location column:** results show the containing folder.
+
+### Changed
+- **Version strings & packaging:** `0.0.5.5` everywhere (CMake project, resources, `--version`, About descriptor, portable packaging, README).
+
+### Notes
+- Published as a **pre-release** but explicitly set as the **Latest release** so the in-app updater (`releases/latest`) offers it. Update from Settings → About or the startup toast.
+
 ## [0.0.5] - 2026-12-07
 
 "Finish the job." Update system, file-dialog reliability, first-run rework, and the 0.0.4 polish backlog. **Windows runtime is verified by CI build + portable packaging only — manual smoke test still owed** (file-dialog delivery and DirectUI InvokePattern paths in particular need real-world testing on Windows 10 & 11).

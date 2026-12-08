@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.0.5.5] - 2026-12-08
 
-**Pre-release** published to validate the in-app updater end-to-end. Contains every pending post-0.0.5 change; Windows runtime behavior is not fully smoke-tested — v0.0.5 remains the recommended build for daily use.
+Bundles every pending post-0.0.5 change; published as the **Latest** release (not flagged pre-release — GitHub reserves the Latest badge for non-prereleases) to validate the in-app updater end-to-end. Windows runtime behavior is not fully smoke-tested.
 
 ### Added
 - **Single instance:** relaunching `expstrap.exe` (or `Win+E` / the `explorer.exe` shim) forwards the requested folder to the already-running instance via `WM_COPYDATA` instead of stacking a second tray icon.
@@ -27,7 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Version strings & packaging:** `0.0.5.5` everywhere (CMake project, resources, `--version`, About descriptor, portable packaging, README).
 
 ### Notes
-- Published as a **pre-release** but explicitly set as the **Latest release** so the in-app updater (`releases/latest`) offers it. Update from Settings → About or the startup toast.
+- The **Latest release** pointer (`releases/latest`) was moved to `v0.0.5.5`, so the in-app updater offers the update from `v0.0.5`. Update from Settings → About or the startup toast.
 
 ## [0.0.5] - 2026-12-07
 

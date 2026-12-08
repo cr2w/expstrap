@@ -1306,9 +1306,12 @@ void MainWindow::render_nav_toolbar(float width, float y, float h) {
     const D2D1_RECT_F sr{sx, y + 6.0f, sx + search_w, y + h - 6.0f};
     draw_rect_themed(rt_, br, th, sr, th.metrics.button_radius, th.colors.background,
                      search_focused_ ? &th.colors.accent : &th.colors.border);
+    const std::string live_q = vm_.focused_pane().search_query_text;
     const std::string disp_search = search_focused_
-        ? ("? " + search_input_ + "|")
-        : (search_input_.empty() ? "Search (*.png size:>1mb)" : search_input_);
+        ? (search_input_ + "  |")
+        : (search_input_.empty()
+               ? (live_q.empty() ? std::string("Search (*.png size:>1mb)") : live_q)
+               : search_input_);
     draw_utf8_text(rt_, fmt_small_, br,
                    search_input_.empty() && !search_focused_ ? th.colors.text_muted : th.colors.text_primary,
                    disp_search, {sr.left + 8.0f, sr.top, sr.right - 6.0f, sr.bottom});
@@ -2918,7 +2921,9 @@ void MainWindow::on_middle_click(float px, float py) {
         if (it->kind == HitZone::Kind::FileRow) {
             vm_.set_right_pane_focused(it->right_pane);
             vm_.select_single(it->index, false, false);
-            vm_.open_quick_view_for_index(it->index, static_cast<int>(px), static_cast<int>(py));
+            if (vm_.env().settings().middle_click_quick_view) {
+                vm_.toggle_right_panel(); // §4: middle click toggles the right-side preview/info panel
+            }
             return;
         }
     }
@@ -3064,10 +3069,8 @@ void MainWindow::on_left_click(float px, float py, bool double_click, bool ctrl,
                     sui.open_choice_setting_id = (sui.open_choice_setting_id == it->payload) ? std::string() : it->payload;
                     return;
                 }
-                core::SettingsCatalog::cycle_or_toggle(vm_.env().settings(), it->payload);
+                vm_.apply_setting_mutation(it->payload);
                 vm_.thumbnails().set_out_of_proc_enabled(vm_.env().settings().run_shell_extensions_out_of_proc);
-                vm_.env().set_active_theme(vm_.env().settings().theme_id);
-                vm_.env().save_settings();
                 rebuild_text_formats();
                 update_tray_and_win_e_hook();
                 return;
@@ -3085,29 +3088,23 @@ void MainWindow::on_left_click(float px, float py, bool double_click, bool ctrl,
                     if (d.id == it->payload) { desc = &d; break; }
                 }
                 if (desc && it->index < desc->choices.size()) {
-                    core::SettingsCatalog::set_value(vm_.env().settings(), it->payload, desc->choices[it->index]);
+                    vm_.apply_setting_value(it->payload, desc->choices[it->index]);
                 }
                 vm_.settings_ui().open_choice_setting_id.clear();
                 vm_.thumbnails().set_out_of_proc_enabled(vm_.env().settings().run_shell_extensions_out_of_proc);
-                vm_.env().set_active_theme(vm_.env().settings().theme_id);
-                vm_.env().save_settings();
                 rebuild_text_formats();
                 update_tray_and_win_e_hook();
                 return;
             }
             case HitZone::Kind::SettingsToggleControl:
-                core::SettingsCatalog::cycle_or_toggle(vm_.env().settings(), it->payload);
+                vm_.apply_setting_mutation(it->payload);
                 vm_.thumbnails().set_out_of_proc_enabled(vm_.env().settings().run_shell_extensions_out_of_proc);
-                vm_.env().set_active_theme(vm_.env().settings().theme_id);
-                vm_.env().save_settings();
                 rebuild_text_formats();
                 update_tray_and_win_e_hook();
                 return;
             case HitZone::Kind::SettingsResetControl:
-                core::SettingsCatalog::reset_single_to_default(vm_.env().settings(), it->payload);
+                vm_.apply_setting_reset(it->payload);
                 vm_.thumbnails().set_out_of_proc_enabled(vm_.env().settings().run_shell_extensions_out_of_proc);
-                vm_.env().set_active_theme(vm_.env().settings().theme_id);
-                vm_.env().save_settings();
                 rebuild_text_formats();
                 update_tray_and_win_e_hook();
                 return;
@@ -3208,11 +3205,9 @@ void MainWindow::on_left_click(float px, float py, bool double_click, bool ctrl,
             case HitZone::Kind::SettingsButton:
                 vm_.open_settings(0);
                 return;
-            case HitZone::Kind::SidebarGroupToggle: {
-                auto& groups = const_cast<std::vector<vm::SidebarGroup>&>(vm_.sidebar_groups());
-                if (it->index < groups.size()) groups[it->index].collapsed = !groups[it->index].collapsed;
+            case HitZone::Kind::SidebarGroupToggle:
+                vm_.toggle_sidebar_group(it->index); // §11: persist to sidebar.json so it survives rebuilds
                 return;
-            }
             case HitZone::Kind::SidebarNode:
             case HitZone::Kind::HomeCard:
                 vm_.close_context_menu();
@@ -3479,7 +3474,7 @@ void MainWindow::on_key_down(WPARAM vk, bool ctrl, bool shift, bool alt) {
 
     if (search_focused_) {
         if (vk == VK_RETURN) { vm_.run_search(search_input_); search_focused_ = false; }
-        else if (vk == VK_BACK && !search_input_.empty()) search_input_.pop_back();
+        else if (vk == VK_BACK && !search_input_.empty()) { search_input_.pop_back(); vm_.run_search(search_input_); }
         return;
     }
 
@@ -3496,10 +3491,18 @@ void MainWindow::on_key_down(WPARAM vk, bool ctrl, bool shift, bool alt) {
         return;
     }
 
-    // §13: Space follows the configurable spacebar action (default: toggle the right info panel)
+    // §4: Space toggles the right-side panel — unless search is active, in which case it types a space.
     if (vk == VK_SPACE && !ctrl && !alt) {
-        if (vm_.quick_view().open) { vm_.close_quick_view(); return; }
-        vm_.handle_spacebar_shortcut();
+        const auto& pane0 = vm_.focused_pane();
+        const bool searching = search_focused_
+            || pane0.type_to_search_active
+            || !pane0.search_query_text.empty()
+            || vm_.settings_ui().search_focused
+            || vm_.address_edit_mode()
+            || vm_.focused_pane().is_renaming;
+        if (searching) return; // fall through: WM_CHAR will type the space
+        if (vm_.env().settings().spacebar_action == "off") return;
+        vm_.toggle_right_panel();
         return;
     }
 
@@ -3584,6 +3587,7 @@ void MainWindow::on_char_input(wchar_t ch) {
         vm_.update_autocomplete();
     } else if (search_focused_) {
         search_input_ += utf8;
+        vm_.run_search(search_input_); // §10: live results as you type, no Enter required
     } else if (vm_.focused_pane().is_renaming) {
         vm_.focused_pane().rename_buffer += utf8;
     } else if (vm_.active_overlay() == vm::ActiveOverlay::None && !vm_.is_context_menu_open()

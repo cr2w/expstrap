@@ -358,6 +358,7 @@ public:
     const std::vector<shell::DriveInfo>& drives() const noexcept { return drives_; }
     const std::vector<shell::QuickLink>& quick_links() const noexcept { return quick_links_; }
     void rebuild_sidebar();
+    void toggle_sidebar_group(size_t index);
     void toggle_sidebar_visibility();
 
     // Right Info / Preview Pane (§1.3 & §1.4: strict user-controlled state!)
@@ -386,6 +387,8 @@ public:
     const SettingsUiState& settings_ui() const noexcept { return settings_ui_; }
     void open_settings(size_t initial_section_idx = 0);
     void apply_setting_mutation(std::string_view setting_id);
+    void apply_setting_value(std::string_view setting_id, std::string_view choice_value);
+    void apply_setting_reset(std::string_view setting_id);
     void refresh_integration_status();
     void toggle_explorer_integration(bool enable);
     void apply_integration_setting_change(std::string_view setting_id);

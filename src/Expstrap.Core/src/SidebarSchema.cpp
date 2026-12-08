@@ -330,9 +330,16 @@ void SidebarConfig::toggle_group_collapsed(std::string_view group_id) {
     for (auto& g : groups) {
         if (g.id == group_id) {
             g.collapsed = !g.collapsed;
-            break;
+            return;
         }
     }
+    // §11: fallback (unconfigured) groups still get their collapse state persisted,
+    // otherwise the sidebar resets on the next rebuild.
+    SidebarGroupSpec created;
+    created.id        = std::string(group_id);
+    created.title     = std::string(group_id);
+    created.collapsed = true;
+    groups.push_back(std::move(created));
 }
 
 // ---------------------------------------------------------------------------

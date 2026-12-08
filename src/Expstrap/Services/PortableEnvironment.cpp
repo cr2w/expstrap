@@ -18,20 +18,64 @@ std::string read_file_utf8(const std::filesystem::path& p) {
     return oss.str();
 }
 
-void write_file_utf8(const std::filesystem::path& p, std::string_view content) {
+bool write_file_utf8(const std::filesystem::path& p, std::string_view content) {
     std::error_code ec;
     std::filesystem::create_directories(p.parent_path(), ec);
     std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
-    if (ofs) {
-        ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+    if (!ofs) return false;
+    ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+    ofs.flush();
+    return static_cast<bool>(ofs);
+}
+
+/// Pick a writable data-directory root: the portable exe dir if possible, otherwise
+/// per-user %LOCALAPPDATA%/expstrap (Program Files installs, read-only media, etc.).
+std::filesystem::path choose_data_dir(const std::filesystem::path& exe_dir) {
+    std::error_code ec;
+    const auto portable = exe_dir / "expstrap" / "data";
+    std::filesystem::create_directories(portable, ec);
+    if (!ec) {
+        const auto probe = portable / ".write_probe";
+        {
+            std::ofstream ofs(probe, std::ios::binary | std::ios::trunc);
+            if (ofs) {
+                ofs << "ok";
+                ofs.close();
+                if (ofs) {
+                    std::error_code rec;
+                    std::filesystem::remove(probe, rec);
+                    return portable;
+                }
+            }
+        }
     }
+#if defined(_WIN32)
+    if (const wchar_t* local = _wgetenv_s(L"LOCALAPPDATA")) {
+        // _wgetenv_s returns errno_t, use getenv-style below instead
+    }
+    const char* appdata = std::getenv("LOCALAPPDATA");
+    if (appdata && *appdata) {
+        return std::filesystem::path(appdata) / "expstrap" / "data";
+    }
+    const char* xdg = std::getenv("XDG_DATA_HOME");
+    if (xdg && *xdg) return std::filesystem::path(xdg) / "expstrap" / "data";
+    const char* home = std::getenv("HOME");
+    if (home && *home) return std::filesystem::path(home) / ".local" / "share" / "expstrap" / "data";
+    return portable;
+#else
+    const char* xdg = std::getenv("XDG_DATA_HOME");
+    if (xdg && *xdg) return std::filesystem::path(xdg) / "expstrap" / "data";
+    const char* home = std::getenv("HOME");
+    if (home && *home) return std::filesystem::path(home) / ".local" / "share" / "expstrap" / "data";
+    return portable;
+#endif
 }
 
 } // namespace
 
 PortableEnvironment::PortableEnvironment(std::filesystem::path base_exe_dir)
     : exe_dir_(base_exe_dir.empty() ? win::executable_directory() : std::move(base_exe_dir)),
-      data_dir_(exe_dir_ / "expstrap" / "data"),
+      data_dir_(choose_data_dir(exe_dir_)),
       themes_dir_(data_dir_ / "themes"),
       plugins_dir_(data_dir_ / "plugins"),
       logs_dir_(data_dir_ / "logs"),
@@ -214,7 +258,10 @@ void PortableEnvironment::save_settings() {
     logger_.set_enabled(settings_.logging_enabled);
     ops_logger_.set_enabled(settings_.logging_enabled);
     refresh_active_theme();
-    write_file_utf8(settings_path_, settings_.to_json_string(2) + "\n");
+    if (!write_file_utf8(settings_path_, settings_.to_json_string(2) + "\n")) {
+        logger_.log("ERROR", "Settings", "Could not write settings.json to " + settings_path_.string() +
+                                         " — changes will not persist. Check write permissions on the expstrap data folder.");
+    }
 }
 
 void PortableEnvironment::reload_context_menu() {

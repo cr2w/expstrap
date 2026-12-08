@@ -1368,6 +1368,22 @@ void MainViewModel::rebuild_sidebar() {
             sidebar_groups_.push_back(std::move(sys));
         }
     }
+
+    // §11: merge persisted collapse state onto whatever layout was built (fallback or configured),
+    // so the chevron survives rebuilds triggered by any other button/refresh.
+    for (auto& g : sidebar_groups_) {
+        for (const auto& sg : env_.sidebar().groups) {
+            if (sg.id == g.id) { g.collapsed = sg.collapsed; break; }
+        }
+    }
+}
+
+void MainViewModel::toggle_sidebar_group(size_t index) {
+    if (index >= sidebar_groups_.size()) return;
+    const std::string id = sidebar_groups_[index].id;
+    sidebar_groups_[index].collapsed = !sidebar_groups_[index].collapsed;
+    env_.sidebar().toggle_group_collapsed(id);
+    env_.save_sidebar();
 }
 
 void MainViewModel::toggle_sidebar_visibility() {
@@ -1736,6 +1752,35 @@ void MainViewModel::apply_setting_mutation(std::string_view setting_id) {
     }
     if (setting_id == "integration.file_dialogs_injection") {
         // EXPERIMENTAL §5 (Method 2): register/unregister the global WH_GETMESSAGE hook immediately.
+        sync_file_dialog_injection();
+    }
+    if (light_repaint_cb_) light_repaint_cb_(); else if (repaint_cb_) repaint_cb_();
+}
+
+void MainViewModel::apply_setting_reset(std::string_view setting_id) {
+    core::SettingsCatalog::reset_single_to_default(env_.settings(), setting_id);
+    env_.save_settings();
+    apply_integration_setting_change(setting_id);
+    if (setting_id == "appearance.icon_set" || setting_id == "appearance.theme") {
+        thumbnails_.advance_viewport_epoch();
+    }
+    if (light_repaint_cb_) light_repaint_cb_(); else if (repaint_cb_) repaint_cb_();
+}
+
+void MainViewModel::apply_setting_value(std::string_view setting_id, std::string_view choice_value) {
+    core::SettingsCatalog::set_value(env_.settings(), setting_id, choice_value);
+    env_.save_settings();
+    apply_integration_setting_change(setting_id);
+    if (setting_id == "appearance.icon_set" || setting_id == "appearance.theme" || setting_id == "appearance.adaptive_preset") {
+        thumbnails_.advance_viewport_epoch();
+    }
+    if (setting_id == "fileops.use_windows_dialogs") {
+        shell_ops_.set_use_windows_dialogs(env_.settings().use_windows_file_dialogs);
+    }
+    if (setting_id == "integration.file_dialogs" || setting_id == "integration.file_dialog_scope") {
+        sync_file_picker_interceptor();
+    }
+    if (setting_id == "integration.file_dialogs_injection") {
         sync_file_dialog_injection();
     }
     if (light_repaint_cb_) light_repaint_cb_(); else if (repaint_cb_) repaint_cb_();

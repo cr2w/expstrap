@@ -4609,9 +4609,10 @@ void MainWindow::render_active_overlay(float win_w, float win_h) {
             const D2D1_RECT_F up_b{bx, ry + 2.0f, bx + 26.0f, ry + 32.0f};
             const D2D1_RECT_F dn_b{bx + 30.0f, ry + 2.0f, bx + 56.0f, ry + 32.0f};
             const D2D1_RECT_F del_b{bx + 60.0f, ry + 2.0f, bx + 86.0f, ry + 32.0f};
+            const core::RgbaColor danger_tint{200, 80, 80, 255};
             draw_rect_themed(rt_, br, th, up_b, 4.0f, th.colors.surface_alt, &th.colors.border);
             draw_rect_themed(rt_, br, th, dn_b, 4.0f, th.colors.surface_alt, &th.colors.border);
-            draw_rect_themed(rt_, br, th, del_b, 4.0f, th.colors.surface_alt, &core::RgbaColor{200, 80, 80, 255});
+            draw_rect_themed(rt_, br, th, del_b, 4.0f, th.colors.surface_alt, &danger_tint);
             br->SetColor(to_d2d(th.colors.text_primary));
             const float ucy = (up_b.top + up_b.bottom) * 0.5f, dcx = (dn_b.left + dn_b.right) * 0.5f;
             rt_->DrawLine({up_b.left + 6.0f, ucy + 3.0f}, {(up_b.left + up_b.right) * 0.5f, ucy - 4.0f}, br, 1.8f);

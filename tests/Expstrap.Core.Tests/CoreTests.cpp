@@ -645,7 +645,12 @@ void test_settings_matrix_adaptive_theme_and_security() {
 
         AppSettings mutated = defaults;
         const std::string before = SettingsCatalog::format_value(mutated, desc.id);
-        SettingsCatalog::cycle_or_toggle(mutated, desc.id);
+        if (desc.kind == SettingControlKind::Text) {
+            // Free-text controls cannot "cycle" — mutate directly instead (round-trip below still applies).
+            SettingsCatalog::set_value(mutated, desc.id, "#E8B33D");
+        } else {
+            SettingsCatalog::cycle_or_toggle(mutated, desc.id);
+        }
         const std::string after = SettingsCatalog::format_value(mutated, desc.id);
         CHECK_TRUE(after != before);
 

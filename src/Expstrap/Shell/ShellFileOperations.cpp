@@ -59,27 +59,33 @@ public:
     HRESULT STDMETHODCALLTYPE PreMoveItem(DWORD, IShellItem* psiItem, IShellItem*, LPCWSTR) override {
         return report_item(psiItem);
     }
-    HRESULT STDMETHODCALLTYPE PostMoveItem(DWORD, IShellItem*, IShellItem*, LPCWSTR, HRESULT hrMove, IShellItem* psiNewlyCreated) override {
-        if (SUCCEEDED(hrMove) && psiNewlyCreated) record_item(psiNewlyCreated);
+    HRESULT STDMETHODCALLTYPE PostMoveItem(DWORD, IShellItem* psiItem, IShellItem*, LPCWSTR, HRESULT hrMove, IShellItem* psiNewlyCreated) override {
+        if (FAILED(hrMove)) record_failure(psiItem, hrMove);
+        else if (psiNewlyCreated) record_item(psiNewlyCreated);
         return S_OK;
     }
 
     HRESULT STDMETHODCALLTYPE PreCopyItem(DWORD, IShellItem* psiItem, IShellItem*, LPCWSTR) override {
         return report_item(psiItem);
     }
-    HRESULT STDMETHODCALLTYPE PostCopyItem(DWORD, IShellItem*, IShellItem*, LPCWSTR, HRESULT hrCopy, IShellItem* psiNewlyCreated) override {
-        if (SUCCEEDED(hrCopy) && psiNewlyCreated) record_item(psiNewlyCreated);
+    HRESULT STDMETHODCALLTYPE PostCopyItem(DWORD, IShellItem* psiItem, IShellItem*, LPCWSTR, HRESULT hrCopy, IShellItem* psiNewlyCreated) override {
+        if (FAILED(hrCopy)) record_failure(psiItem, hrCopy);
+        else if (psiNewlyCreated) record_item(psiNewlyCreated);
         return S_OK;
     }
 
     HRESULT STDMETHODCALLTYPE PreDeleteItem(DWORD, IShellItem* psiItem) override {
         return report_item(psiItem);
     }
-    HRESULT STDMETHODCALLTYPE PostDeleteItem(DWORD, IShellItem*, HRESULT, IShellItem*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PostDeleteItem(DWORD, IShellItem* psiItem, HRESULT hrDelete, IShellItem*) override {
+        if (FAILED(hrDelete)) record_failure(psiItem, hrDelete);
+        return S_OK;
+    }
 
     HRESULT STDMETHODCALLTYPE PreNewItem(DWORD, IShellItem*, LPCWSTR) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE PostNewItem(DWORD, IShellItem*, LPCWSTR, LPCWSTR, DWORD, HRESULT hrNew, IShellItem* psiNewItem) override {
-        if (SUCCEEDED(hrNew) && psiNewItem) record_item(psiNewItem);
+    HRESULT STDMETHODCALLTYPE PostNewItem(DWORD, IShellItem* psiItem, LPCWSTR, LPCWSTR, DWORD, HRESULT hrNew, IShellItem* psiNewItem) override {
+        if (FAILED(hrNew)) record_failure(psiItem, hrNew);
+        else if (psiNewItem) record_item(psiNewItem);
         return S_OK;
     }
 
@@ -104,7 +110,9 @@ public:
     HRESULT STDMETHODCALLTYPE PauseTimer() override { return S_OK; }
     HRESULT STDMETHODCALLTYPE ResumeTimer() override { return S_OK; }
 
+    struct ItemFailure { std::string leaf; long hr; };
     bool was_cancelled() const noexcept { return cancelled_; }
+    const std::vector<ItemFailure>& failures() const noexcept { return item_failures_; }
 
 private:
     std::atomic<ULONG> ref_count_{1};
@@ -115,6 +123,7 @@ private:
     UINT total_work_ = 0;
     UINT done_work_  = 0;
     bool cancelled_  = false;
+    std::vector<ItemFailure> item_failures_;
 
     HRESULT report_item(IShellItem* psi) {
         if (psi) {
@@ -134,6 +143,18 @@ private:
         return S_OK;
     }
 
+    void record_failure(IShellItem* psiItem, long hr) {
+        std::string leaf;
+        if (psiItem) {
+            PWSTR name = nullptr;
+            if (SUCCEEDED(psiItem->GetDisplayName(SIGDN_NORMALDISPLAY, &name)) && name) {
+                leaf = win::wide_to_utf8(name);
+                CoTaskMemFree(name);
+            }
+        }
+        item_failures_.push_back({leaf, hr});
+    }
+
     void record_item(IShellItem* psi) {
         PWSTR fpath = nullptr;
         if (SUCCEEDED(psi->GetDisplayName(SIGDN_FILESYSPATH, &fpath)) && fpath) {
@@ -142,6 +163,24 @@ private:
         }
     }
 };
+
+bool is_generic_hresult(long hr) noexcept {
+    const unsigned long u = static_cast<unsigned long>(hr);
+    return u == 0x80004005ul   // E_FAIL
+        || u == 0x8000FFFFul   // E_UNEXPECTED
+        || u == 0x8007139Ful;  // HRESULT_FROM_WIN32(ERROR_INVALID_FUNCTION) rarely carries cause either
+}
+
+std::string describe_failure_from_sink(const std::vector<ProgressSink::ItemFailure>& failures) {
+    if (failures.empty()) return {};
+    const auto& f = failures.front();
+    std::string msg = f.leaf.empty() ? Win32ShellFileOperation::describe_hresult_human(f.hr)
+                                     : f.leaf + ": " + Win32ShellFileOperation::describe_hresult_human(f.hr);
+    if (failures.size() > 1) {
+        msg += " (+" + std::to_string(failures.size() - 1) + " more item(s) failed the same operation)";
+    }
+    return msg;
+}
 
 IShellItem* create_shell_item(std::string_view utf8_path) {
     const std::string norm = core::PathUtils::normalize_windows_path(utf8_path);
@@ -188,6 +227,13 @@ std::string Win32ShellFileOperation::describe_hresult_human(long hr) {
     else if (uhr == 0x800700CEul) reason = "The file path or name exceeds filesystem limits.";
     else if (uhr == 0x80070002ul || uhr == 0x80070003ul) reason = "The source file or folder no longer exists.";
     else if (uhr == 0x80070050ul || uhr == 0x800700B7ul) reason = "An item with the same name already exists at the destination.";
+    else if (uhr == 0x80070091ul) reason = "The directory is not empty.";
+    else if (uhr == 0x80070035ul) reason = "The network path was not found.";
+    else if (uhr == 0x8007003Bul) reason = "A network error occurred while accessing the path.";
+    else if (uhr == 0x80070052ul) reason = "The directory is full — no space left on the device.";
+    else if (uhr == 0x80070015ul) reason = "The device is not ready.";
+    else if (uhr == 0x800700C1ul) reason = "This file is not a valid program or command.";
+    else if (uhr == 0x8007007Eul) reason = "A required system file is missing or could not be loaded.";
     else {
 #if defined(_WIN32)
         wchar_t msg[512]{};
@@ -244,7 +290,15 @@ core::FileOpResult Win32ShellFileOperation::copy_items(
         res.aborted = aborted || sink->was_cancelled();
         res.success = SUCCEEDED(hr) && !res.aborted;
         if (!res.success && !res.aborted) {
-            res.error_message = describe_hresult_human(hr);
+            const std::string exact = describe_failure_from_sink(sink->failures());
+            if (!exact.empty()) {
+                res.error_message = exact;
+            } else if (is_generic_hresult(hr)) {
+                res.error_reason_unknown = true;
+                res.error_message = "The Windows shell reported a generic failure with no per-item detail. " + describe_hresult_human(hr);
+            } else {
+                res.error_message = describe_hresult_human(hr);
+            }
         }
         if (ops_logger_) {
             ops_logger_->log_file_op("copy", sources, destination_dir, res.success ? 0u : static_cast<uint32_t>(hr), res.error_message);
@@ -300,7 +354,15 @@ core::FileOpResult Win32ShellFileOperation::move_items(
         res.aborted = aborted || sink->was_cancelled();
         res.success = SUCCEEDED(hr) && !res.aborted;
         if (!res.success && !res.aborted) {
-            res.error_message = describe_hresult_human(hr);
+            const std::string exact = describe_failure_from_sink(sink->failures());
+            if (!exact.empty()) {
+                res.error_message = exact;
+            } else if (is_generic_hresult(hr)) {
+                res.error_reason_unknown = true;
+                res.error_message = "The Windows shell reported a generic failure with no per-item detail. " + describe_hresult_human(hr);
+            } else {
+                res.error_message = describe_hresult_human(hr);
+            }
         }
         if (ops_logger_) {
             ops_logger_->log_file_op("move", sources, destination_dir, res.success ? 0u : static_cast<uint32_t>(hr), res.error_message);
@@ -349,7 +411,15 @@ core::FileOpResult Win32ShellFileOperation::delete_items(
         res.aborted = aborted || sink->was_cancelled();
         res.success = SUCCEEDED(hr) && !res.aborted;
         if (!res.success && !res.aborted) {
-            res.error_message = describe_hresult_human(hr);
+            const std::string exact = describe_failure_from_sink(sink->failures());
+            if (!exact.empty()) {
+                res.error_message = exact;
+            } else if (is_generic_hresult(hr)) {
+                res.error_reason_unknown = true;
+                res.error_message = "The Windows shell reported a generic failure with no per-item detail. " + describe_hresult_human(hr);
+            } else {
+                res.error_message = describe_hresult_human(hr);
+            }
         }
         if (ops_logger_) {
             ops_logger_->log_file_op(recycle_bin ? "recycle" : "delete", targets, "", res.success ? 0u : static_cast<uint32_t>(hr), res.error_message);
@@ -387,6 +457,12 @@ core::FileOpResult Win32ShellFileOperation::rename_item(
         }
         const HRESULT hr = pfo->PerformOperations();
         res.success = SUCCEEDED(hr);
+        if (!res.success) {
+            const std::string exact = describe_failure_from_sink(sink->failures());
+            if (!exact.empty())                    res.error_message = exact;
+            else if (is_generic_hresult(hr))       { res.error_reason_unknown = true; res.error_message = "The Windows shell reported a generic failure with no per-item detail. " + describe_hresult_human(hr); }
+            else                                   res.error_message = describe_hresult_human(hr);
+        }
 
         pfo->Unadvise(cookie);
         sink->Release();
@@ -554,6 +630,31 @@ std::vector<std::string> Win32ShellFileOperation::clipboard_get_files(void* owne
     (void)owner_hwnd;
 #endif
     return out;
+}
+
+bool Win32ShellFileOperation::clipboard_get_text(void* owner_hwnd, std::string& out_text) {
+    out_text.clear();
+#if defined(_WIN32)
+    if (!OpenClipboard(static_cast<HWND>(owner_hwnd))) return false;
+    const HANDLE h = GetClipboardData(CF_UNICODETEXT);
+    if (!h) { CloseClipboard(); return false; }
+    bool ok = false;
+    if (auto* src = static_cast<const wchar_t*>(GlobalLock(h))) {
+        const size_t wlen = std::wcslen(src);
+        if (wlen > 0) {
+            out_text = win::wide_to_utf8(std::wstring_view(src, wlen));
+            // Collapse embedded newlines: this feeds single-line text fields (rename, search, address).
+            for (auto& ch : out_text) { if (ch == '\n' || ch == '\r') ch = ' '; }
+            ok = true;
+        }
+        GlobalUnlock(h);
+    }
+    CloseClipboard();
+    return ok;
+#else
+    (void)owner_hwnd;
+    return false;
+#endif
 }
 
 bool Win32ShellFileOperation::clipboard_set_text(void* owner_hwnd, std::string_view text) {

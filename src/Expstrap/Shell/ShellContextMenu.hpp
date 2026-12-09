@@ -100,7 +100,8 @@ public:
         const core::MenuTargetContext& ctx,
         const core::ContextMenuConfig& custom_cfg,
         bool include_native_shell_extensions,
-        const std::vector<UnifiedMenuItem>& plugin_items = {});
+        const std::vector<UnifiedMenuItem>& plugin_items = {},
+        bool pin_target_is_pinned = false);   // §18: label reflects pinned state for folders
 
     /// @summary Invoke a native `IContextMenu` item from the most recently queried menu.
     bool invoke_native_command(void* owner_hwnd, uint32_t cmd_offset, int screen_x, int screen_y);

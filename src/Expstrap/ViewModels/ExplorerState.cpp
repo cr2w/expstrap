@@ -847,6 +847,46 @@ void MainViewModel::clear_tag_on_selection() {
     status_message_ = "Cleared tags on " + std::to_string(paths.size()) + " item(s)";
 }
 
+namespace {
+// UTF-8 aware single-line editing helpers (Russian-safe: never split a multi-byte sequence).
+size_t rename_cp_len(unsigned char c) {
+    if (c < 0x80) return 1;
+    if ((c & 0xE0) == 0xC0) return 2;
+    if ((c & 0xF0) == 0xE0) return 3;
+    if ((c & 0xF8) == 0xF0) return 4;
+    return 1;
+}
+size_t rename_prev_boundary(const std::string& s, size_t pos) {
+    if (pos == 0) return 0;
+    size_t i = pos - 1;
+    while (i > 0 && (static_cast<unsigned char>(s[i]) & 0xC0) == 0x80) --i;
+    return i;
+}
+size_t rename_next_boundary(const std::string& s, size_t pos) {
+    if (pos >= s.size()) return s.size();
+    return std::min(s.size(), pos + rename_cp_len(static_cast<unsigned char>(s[pos])));
+}
+bool rename_sel_active(const vm::TabState& p) {
+    return p.rename_sel_anchor != SIZE_MAX && p.rename_sel_anchor != p.rename_cursor;
+}
+void rename_delete_range(vm::TabState& p, size_t a, size_t b) {
+    if (a > b) std::swap(a, b);
+    a = std::min(a, p.rename_buffer.size());
+    b = std::min(b, p.rename_buffer.size());
+    p.rename_buffer.erase(a, b - a);
+    p.rename_cursor = a;
+    p.rename_sel_anchor = SIZE_MAX;
+}
+void rename_delete_selection_impl(vm::TabState& p) {
+    if (!rename_sel_active(p)) return;
+    rename_delete_range(p, p.rename_sel_anchor, p.rename_cursor);
+}
+void rename_collapse_selection(vm::TabState& p, size_t edge) {
+    p.rename_cursor = edge;
+    p.rename_sel_anchor = SIZE_MAX;
+}
+} // namespace
+
 void MainViewModel::begin_inline_rename() {
     TabState& pane = focused_pane();
     if (pane.selected_indices.empty()) return;
@@ -855,23 +895,141 @@ void MainViewModel::begin_inline_rename() {
     pane.is_renaming   = true;
     pane.rename_index  = idx;
     pane.rename_buffer = pane.items[idx].name;
+    // Explorer-style: select the stem (name without the trailing extension), skipping dotfiles.
+    size_t stem_end = pane.rename_buffer.size();
+    const size_t dot = pane.rename_buffer.find_last_of('.');
+    if (dot != std::string::npos && dot > 0) stem_end = dot;
+    pane.rename_sel_anchor = 0;
+    pane.rename_cursor     = stem_end;
 }
 
 void MainViewModel::commit_inline_rename() {
     TabState& pane = focused_pane();
-    if (!pane.is_renaming || pane.rename_index >= pane.items.size()) return;
+    if (!pane.is_renaming || pane.rename_index >= pane.items.size()) { pane.is_renaming = false; return; }
     const std::string target = pane.items[pane.rename_index].full_path;
     const std::string new_name = pane.rename_buffer;
     pane.is_renaming = false;
-    if (!new_name.empty() && new_name != core::PathUtils::file_name(target)) {
+    pane.rename_sel_anchor = SIZE_MAX;
+    pane.rename_cursor = 0;
+    // Reject names the shell can't use (defense in depth; live filtering already strips them).
+    static const char* kIllegal = "\\/:*?\"<>|";
+    if (!new_name.empty() && new_name.find_first_of(kIllegal) == std::string::npos
+        && new_name != core::PathUtils::file_name(target)) {
         const auto res = coordinator_.rename_item(target, new_name);
         status_message_ = res.success ? ("Renamed to " + new_name) : ("Rename failed: " + res.error_message);
         refresh_current();
+    } else if (new_name.empty()) {
+        status_message_ = "Rename cancelled (empty name)";
     }
 }
 
 void MainViewModel::cancel_inline_rename() {
-    focused_pane().is_renaming = false;
+    TabState& pane = focused_pane();
+    pane.is_renaming = false;
+    pane.rename_sel_anchor = SIZE_MAX;
+    pane.rename_cursor = 0;
+}
+
+void MainViewModel::rename_text_input(std::string_view utf8) {
+    TabState& pane = focused_pane();
+    if (!pane.is_renaming) return;
+    rename_delete_selection_impl(pane);
+    // Strip characters the Windows file system forbids.
+    static const std::string kIllegal = "\\/:*?\"<>|";
+    std::string filtered;
+    filtered.reserve(utf8.size());
+    for (char ch : utf8) {
+        if (kIllegal.find(ch) == std::string::npos && static_cast<unsigned char>(ch) >= 0x20) filtered.push_back(ch);
+    }
+    if (filtered.empty()) return;
+    size_t at = std::min(pane.rename_cursor, pane.rename_buffer.size());
+    pane.rename_buffer.insert(at, filtered);
+    pane.rename_cursor = at + filtered.size();
+    pane.rename_sel_anchor = SIZE_MAX;
+}
+
+void MainViewModel::rename_backspace() {
+    TabState& pane = focused_pane();
+    if (!pane.is_renaming) return;
+    if (rename_sel_active(pane)) { rename_delete_selection_impl(pane); return; }
+    if (pane.rename_cursor == 0) return;
+    const size_t prev = rename_prev_boundary(pane.rename_buffer, pane.rename_cursor);
+    rename_delete_range(pane, prev, pane.rename_cursor);
+}
+
+void MainViewModel::rename_delete_forward() {
+    TabState& pane = focused_pane();
+    if (!pane.is_renaming) return;
+    if (rename_sel_active(pane)) { rename_delete_selection_impl(pane); return; }
+    if (pane.rename_cursor >= pane.rename_buffer.size()) return;
+    const size_t next = rename_next_boundary(pane.rename_buffer, pane.rename_cursor);
+    rename_delete_range(pane, pane.rename_cursor, next);
+}
+
+void MainViewModel::rename_move_cursor(bool move_left, bool extend_selection) {
+    TabState& pane = focused_pane();
+    if (!pane.is_renaming) return;
+    size_t cur = pane.rename_cursor;
+    if (!extend_selection && rename_sel_active(pane)) {
+        // Collapse to the edge in the direction of the arrow, like every text box.
+        const size_t lo = std::min(pane.rename_sel_anchor, pane.rename_cursor);
+        const size_t hi = std::max(pane.rename_sel_anchor, pane.rename_cursor);
+        rename_collapse_selection(pane, move_left ? lo : hi);
+        return;
+    }
+    cur = move_left ? rename_prev_boundary(pane.rename_buffer, cur)
+                    : rename_next_boundary(pane.rename_buffer, cur);
+    if (extend_selection) {
+        if (pane.rename_sel_anchor == SIZE_MAX) pane.rename_sel_anchor = pane.rename_cursor;
+        pane.rename_cursor = cur;
+    } else {
+        rename_collapse_selection(pane, cur);
+    }
+}
+
+void MainViewModel::rename_home_end(bool to_start, bool extend_selection) {
+    TabState& pane = focused_pane();
+    if (!pane.is_renaming) return;
+    const size_t target = to_start ? 0 : pane.rename_buffer.size();
+    if (extend_selection) {
+        if (pane.rename_sel_anchor == SIZE_MAX) pane.rename_sel_anchor = pane.rename_cursor;
+        pane.rename_cursor = target;
+    } else {
+        rename_collapse_selection(pane, target);
+    }
+}
+
+void MainViewModel::rename_select_all() {
+    TabState& pane = focused_pane();
+    if (!pane.is_renaming) return;
+    pane.rename_sel_anchor = 0;
+    pane.rename_cursor = pane.rename_buffer.size();
+}
+
+void MainViewModel::rename_set_cursor(size_t byte_offset, bool extend_selection) {
+    TabState& pane = focused_pane();
+    if (!pane.is_renaming) return;
+    const size_t target = std::min(byte_offset, pane.rename_buffer.size());
+    if (extend_selection) {
+        if (pane.rename_sel_anchor == SIZE_MAX) pane.rename_sel_anchor = pane.rename_cursor;
+        pane.rename_cursor = target;
+    } else {
+        rename_collapse_selection(pane, target);
+    }
+}
+
+std::string MainViewModel::rename_selected_text() const {
+    const TabState& pane = focused_pane();
+    if (!rename_sel_active(pane)) return {};
+    const size_t a = std::min(pane.rename_sel_anchor, pane.rename_cursor);
+    const size_t b = std::max(pane.rename_sel_anchor, pane.rename_cursor);
+    return pane.rename_buffer.substr(a, b - a);
+}
+
+void MainViewModel::rename_delete_selection() {
+    TabState& pane = focused_pane();
+    if (!pane.is_renaming) return;
+    rename_delete_selection_impl(pane);
 }
 
 void MainViewModel::toggle_sort_column(std::string_view col_id) {
@@ -969,13 +1127,23 @@ void MainViewModel::cmd_paste() {
                   return !file_op_dialog_.cancel_requested.load();
               });
     file_op_dialog_.active = false;
-    if (!res.success) {
+    if (!res.success && !res.aborted) {
         file_op_dialog_.error_title = "Paste failed";
         file_op_dialog_.error_detail = res.error_message;
         file_op_dialog_.retry_sources = files;
         file_op_dialog_.retry_dest = pane.current_path;
         file_op_dialog_.retry_is_move = is_cut;
         file_op_dialog_.retry_op = is_cut ? "move" : "copy";
+        if (!res.produced_paths.empty()) {
+            file_op_dialog_.error_detail += "\n\n" + std::to_string(res.produced_paths.size()) +
+                " item(s) were already completed before the failure; expstrap did not retry them automatically to avoid duplicates.";
+        } else if (res.error_reason_unknown) {
+            // §9 (v0.0.6): unexplained failure — be explicit, then hand off to the Windows GUI.
+            const std::string outcome = handoff_unknown_file_op_to_windows_gui();
+            file_op_dialog_.error_title = "expstrap could not explain this failure";
+            file_op_dialog_.error_detail = res.error_message +
+                "\n\nexpstrap treats this operation as unstable here. " + outcome;
+        }
         overlay_ = ActiveOverlay::FileOpErrorDialog;
     } else {
         status_message_ = "Paste complete";
@@ -996,13 +1164,22 @@ void MainViewModel::cmd_delete_selection(bool permanent) {
         return;
     }
     const auto res = coordinator_.delete_items(sel, !force_perm);
-    if (!res.success) {
+    if (!res.success && !res.aborted) {
         file_op_dialog_.error_title = "Delete failed";
         file_op_dialog_.error_detail = res.error_message;
         file_op_dialog_.retry_sources = sel;
         file_op_dialog_.retry_dest = focused_pane().current_path;
         file_op_dialog_.retry_is_move = false;
         file_op_dialog_.retry_op = force_perm ? "delete_permanent" : "delete";
+        if (!res.produced_paths.empty()) {
+            file_op_dialog_.error_detail += "\n\n" + std::to_string(res.produced_paths.size()) +
+                " item(s) were already removed before the failure.";
+        } else if (res.error_reason_unknown) {
+            const std::string outcome = handoff_unknown_file_op_to_windows_gui();
+            file_op_dialog_.error_title = "expstrap could not explain this failure";
+            file_op_dialog_.error_detail = res.error_message +
+                "\n\nexpstrap treats this operation as unstable here. " + outcome;
+        }
         overlay_ = ActiveOverlay::FileOpErrorDialog;
     } else {
         status_message_ = permanent ? "Deleted permanently" : "Moved to Recycle Bin";
@@ -1016,18 +1193,57 @@ void MainViewModel::confirm_pending_permanent_delete(bool accept) {
     overlay_ = ActiveOverlay::None;
     if (!accept || pending.empty()) return;
     const auto res = coordinator_.delete_items(pending, false);
-    if (!res.success) {
+    if (!res.success && !res.aborted) {
         file_op_dialog_.error_title = "Delete failed";
         file_op_dialog_.error_detail = res.error_message;
         file_op_dialog_.retry_sources = pending;
         file_op_dialog_.retry_dest = focused_pane().current_path;
         file_op_dialog_.retry_is_move = false;
         file_op_dialog_.retry_op = "delete_permanent";
+        if (!res.produced_paths.empty()) {
+            file_op_dialog_.error_detail += "\n\n" + std::to_string(res.produced_paths.size()) +
+                " item(s) were already removed before the failure.";
+        } else if (res.error_reason_unknown) {
+            const std::string outcome = handoff_unknown_file_op_to_windows_gui();
+            file_op_dialog_.error_title = "expstrap could not explain this failure";
+            file_op_dialog_.error_detail = res.error_message +
+                "\n\nexpstrap treats this operation as unstable here. " + outcome;
+        }
         overlay_ = ActiveOverlay::FileOpErrorDialog;
     } else {
         status_message_ = "Deleted permanently";
     }
     refresh_current();
+}
+
+std::string MainViewModel::handoff_unknown_file_op_to_windows_gui() {
+#if defined(_WIN32)
+    const auto& fo = file_op_dialog_;
+    if (fo.retry_sources.empty()) return {};
+    // Safety: if some items already completed, re-running would duplicate them (FOF_RENAMEONCOLLISION
+    // would create "file - Copy" twins). Hand off only when nothing was produced.
+    // NOTE: with FOF_EARLYFAILURE (our default) the shell fails fast before touching anything,
+    // so an empty produced-paths + generic hr almost always means "nothing was done".
+    shell::Win32ShellFileOperation gui_ops(hwnd_);
+    gui_ops.set_use_windows_dialogs(true);
+    gui_ops.set_ops_logger(&env_.ops_logger());
+    core::FileOpResult r2;
+    if (fo.retry_op == "delete") {
+        r2 = gui_ops.delete_items(fo.retry_sources, /*recycle_bin=*/true, nullptr);
+    } else if (fo.retry_op == "delete_permanent") {
+        r2 = gui_ops.delete_items(fo.retry_sources, /*recycle_bin=*/false, nullptr);
+    } else if (fo.retry_op == "move") {
+        r2 = gui_ops.move_items(fo.retry_sources, fo.retry_dest, active_conflict_policy(), nullptr);
+    } else { // copy (and unknown kinds default to copy, which is the least surprising gesture)
+        r2 = gui_ops.copy_items(fo.retry_sources, fo.retry_dest, active_conflict_policy(), nullptr);
+    }
+    return r2.success
+        ? std::string("The default Windows UI completed the operation.")
+        : std::string("The default Windows UI was used, but the operation still failed: ") +
+            (r2.error_message.empty() ? std::string("no details reported by Windows.") : r2.error_message);
+#else
+    return "Windows GUI handoff is not available on this platform.";
+#endif
 }
 
 void MainViewModel::retry_failed_file_op_elevated() {
@@ -1251,13 +1467,22 @@ void MainViewModel::handle_dropped_files(const std::vector<std::string>& paths, 
     const auto res = force_copy
         ? coordinator_.copy_items(paths, dest_folder, active_conflict_policy())
         : coordinator_.move_items(paths, dest_folder, active_conflict_policy());
-    if (!res.success) {
+    if (!res.success && !res.aborted) {
         file_op_dialog_.error_title = "Drop failed";
         file_op_dialog_.error_detail = res.error_message;
         file_op_dialog_.retry_sources = paths;
         file_op_dialog_.retry_dest = std::string(dest_folder);
         file_op_dialog_.retry_is_move = !force_copy;
         file_op_dialog_.retry_op = force_copy ? "copy" : "move";
+        if (!res.produced_paths.empty()) {
+            file_op_dialog_.error_detail += "\n\n" + std::to_string(res.produced_paths.size()) +
+                " item(s) were already transferred before the failure; expstrap did not retry them automatically.";
+        } else if (res.error_reason_unknown) {
+            const std::string outcome = handoff_unknown_file_op_to_windows_gui();
+            file_op_dialog_.error_title = "expstrap could not explain this failure";
+            file_op_dialog_.error_detail = res.error_message +
+                "\n\nexpstrap treats this operation as unstable here. " + outcome;
+        }
         overlay_ = ActiveOverlay::FileOpErrorDialog;
     } else {
         status_message_ = "Dropped " + std::to_string(paths.size()) + " item(s) into " + core::PathUtils::file_name(dest_folder);
@@ -1322,6 +1547,9 @@ void MainViewModel::append_type_to_search_utf8(std::string_view utf8_chars) {
     if (!env_.settings().type_to_search) return;
     TabState& pane = focused_pane();
     if (pane.is_home()) return;
+    // Space is Quick View / Info-pane (keybindings) territory — it never *starts* a search.
+    // (Mid-query spaces are fine: "my docs" still works.)
+    if (pane.search_query_text.empty() && utf8_chars == " ") return;
     const std::string query = pane.search_query_text + std::string(utf8_chars);
     if (query.empty()) return;
     pane.type_to_search_active = true;
@@ -1511,8 +1739,9 @@ void MainViewModel::start_update_check(bool user_initiated) {
     if (user_initiated) status_message_ = "Checking for updates...";
     if (light_repaint_cb_) light_repaint_cb_();
 
-    std::thread([this, user_initiated]() {
-        const shell::ReleaseInfo rel = shell::fetch_latest_release(EXPSTRAP_VERSION);
+    const std::string channel = env_.settings().update_channel;   // "stable" | "prerelease"
+    std::thread([this, user_initiated, channel]() {
+        const shell::ReleaseInfo rel = shell::fetch_latest_release(EXPSTRAP_VERSION, channel);
         if (rel.fetched) {
             const int cmp = shell::compare_versions(rel.version, EXPSTRAP_VERSION);
             if (cmp > 0) {
@@ -1533,16 +1762,18 @@ void MainViewModel::start_update_check(bool user_initiated) {
                     update_ui_.asset_name = asset->name;
                     update_ui_.asset_size = asset->size;
                 }
+                update_ui_.available_is_prerelease = rel.is_prerelease;
                 status_message_ = "Update available: " + rel.tag;
                 // One-time notification (skip when the user already dismissed this tag)
                 if (env_.settings().update_snoozed_version != rel.tag) {
-                    update_ui_.toast_text    = "Update available: " + rel.tag;
+                    update_ui_.toast_text    = rel.is_prerelease ? ("Pre-release available: " + rel.tag) : ("Update available: " + rel.tag);
                     update_ui_.toast_visible = true;
                     update_ui_.toast_tag     = rel.tag;
                 }
             } else {
                 std::lock_guard<std::mutex> lk(search_mutex_);
                 update_ui_.phase = UpdateUiState::Phase::UpToDate;
+                update_ui_.available_is_prerelease = false;
                 if (user_initiated) status_message_ = "expstrap is up to date (" EXPSTRAP_VERSION ").";
             }
         } else {
@@ -1553,6 +1784,24 @@ void MainViewModel::start_update_check(bool user_initiated) {
         }
         if (light_repaint_cb_) light_repaint_cb_(); else if (repaint_cb_) repaint_cb_();
     }).detach();
+}
+
+std::string MainViewModel::quick_view_text_selected_text() const {
+    const auto& qv = quick_view_;
+    const auto& lines = qv.data.text_lines;
+    if (qv.text_sel_anchor == SIZE_MAX || qv.text_sel_cursor == SIZE_MAX) return {};
+    const size_t a = std::min(qv.text_sel_anchor, qv.text_sel_cursor);
+    const size_t b = std::max(qv.text_sel_anchor, qv.text_sel_cursor);
+    if (b <= a) return {};
+    // Offsets match the renderer exactly: line i occupies [off, off + len), joined with single '\n'.
+    std::string joined;
+    joined.reserve(qv.data.text_body.size() + lines.size());
+    for (size_t i = 0; i < lines.size(); ++i) {
+        if (i) joined += '\n';
+        joined += lines[i];
+    }
+    if (a >= joined.size()) return {};
+    return joined.substr(a, std::min(b, joined.size()) - a);
 }
 
 void MainViewModel::show_update_toast_for(const std::string& tag) {
@@ -1699,18 +1948,33 @@ core::MenuTargetContext MainViewModel::build_menu_context(bool force_background)
     return ctx;
 }
 
+bool MainViewModel::expand_context_menu_submenu(const std::vector<size_t>& path) {
+    std::vector<shell::UnifiedMenuItem>* items = &context_menu_model_.items;
+    shell::UnifiedMenuItem* found = nullptr;
+    for (size_t d = 0; d < path.size(); ++d) {
+        if (path[d] >= items->size()) return false;
+        found = &(*items)[path[d]];
+        items = &found->children;
+    }
+    if (!found) return false;
+    return menu_extractor_.expand_lazy_submenu(*found);
+}
+
 void MainViewModel::open_context_menu_at(int client_x, int client_y, bool background_only) {
     last_menu_ctx_ = build_menu_context(background_only);
     const auto plug_items = plugin_host_.query_menu_items(last_menu_ctx_, 15);
     // §5: build the menu from the ORIGINAL shell context menu (IContextMenu::QueryContextMenu,
     // exactly what Explorer shows — 7-Zip & co. included) harvested into our skinned popup.
     // Lazy submenu expansion on hover keeps it fast; built-ins/custom JSON items are appended.
+    const bool pin_target_is_pinned =
+        !last_menu_ctx_.selected_paths.empty() && env_.is_pinned(last_menu_ctx_.selected_paths.front());
     context_menu_model_ = menu_extractor_.build_menu(
         hwnd_,
         last_menu_ctx_,
         env_.context_menu(),
         env_.settings().enable_native_shell_menu,
-        plug_items);
+        plug_items,
+        pin_target_is_pinned);
     context_menu_x_    = client_x;
     context_menu_y_    = client_y;
     context_menu_open_ = true;
@@ -1858,6 +2122,8 @@ void MainViewModel::open_quick_view_for_path(std::string_view file_path, int anc
         quick_view_.media_muted       = false;
         quick_view_.codec_notice.clear();
         quick_view_.text_scroll_line  = 0;
+        quick_view_.text_sel_anchor   = SIZE_MAX;
+        quick_view_.text_sel_cursor   = SIZE_MAX;
         if (anchor_x >= 0 && anchor_y >= 0) {
             quick_view_.pos_x = std::max(32.0f, static_cast<float>(anchor_x) - 180.0f);
             quick_view_.pos_y = std::max(56.0f, static_cast<float>(anchor_y) - 90.0f);
@@ -1954,7 +2220,9 @@ void MainViewModel::apply_setting_mutation(std::string_view setting_id) {
     env_.save_settings();
     apply_integration_setting_change(setting_id);
     // Live-apply appearance/behavior toggles that need no restart.
-    if (setting_id == "appearance.icon_set" || setting_id == "appearance.theme") {
+    if (setting_id == "appearance.icon_set" || setting_id == "appearance.theme" ||
+        setting_id == "appearance.icon_recolor" || setting_id == "appearance.icon_color_src" ||
+        setting_id == "appearance.icon_color_hex") {
         thumbnails_.advance_viewport_epoch();
     }
     if (setting_id == "fileops.use_windows_dialogs") {
@@ -1978,7 +2246,9 @@ void MainViewModel::apply_setting_reset(std::string_view setting_id) {
     core::SettingsCatalog::reset_single_to_default(env_.settings(), setting_id);
     env_.save_settings();
     apply_integration_setting_change(setting_id);
-    if (setting_id == "appearance.icon_set" || setting_id == "appearance.theme") {
+    if (setting_id == "appearance.icon_set" || setting_id == "appearance.theme" ||
+        setting_id == "appearance.icon_recolor" || setting_id == "appearance.icon_color_src" ||
+        setting_id == "appearance.icon_color_hex") {
         thumbnails_.advance_viewport_epoch();
     }
     if (light_repaint_cb_) light_repaint_cb_(); else if (repaint_cb_) repaint_cb_();
@@ -1988,7 +2258,8 @@ void MainViewModel::apply_setting_value(std::string_view setting_id, std::string
     core::SettingsCatalog::set_value(env_.settings(), setting_id, choice_value);
     env_.save_settings();
     apply_integration_setting_change(setting_id);
-    if (setting_id == "appearance.icon_set" || setting_id == "appearance.theme" || setting_id == "appearance.adaptive_preset" || setting_id == "appearance.adaptive_seed") {
+    if (setting_id == "appearance.icon_set" || setting_id == "appearance.theme" || setting_id == "appearance.adaptive_preset" || setting_id == "appearance.adaptive_seed" ||
+        setting_id == "appearance.icon_recolor" || setting_id == "appearance.icon_color_src" || setting_id == "appearance.icon_color_hex") {
         thumbnails_.advance_viewport_epoch();
     }
     if (setting_id == "fileops.use_windows_dialogs") {
@@ -2281,6 +2552,11 @@ const std::vector<ThemeTokenDisplay>& theme_token_table() {
         return t;
     }();
     return table;
+}
+
+std::string theme_token_hex(const core::ThemeDefinition& theme, size_t index) {
+    if (index >= kThemeTokenCount) return {};
+    return (theme.colors.*(kThemeTokenFields[index].field)).to_hex();
 }
 
 void MainViewModel::open_theme_editor(std::string_view base_id) {

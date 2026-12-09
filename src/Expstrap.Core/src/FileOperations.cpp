@@ -1160,6 +1160,9 @@ bool AppSettings::from_json_string(std::string_view text, AppSettings& out, std:
     s.accent_color_override           = root.get_string("accentColorOverride", "");
     s.adaptive_seed_hex               = root.get_string("adaptiveSeedHex", "#D97706");
     s.adaptive_preset                 = root.get_string("adaptivePreset", "auto");
+    s.icon_recolor_enabled            = root.get_bool("iconRecolorEnabled", false);
+    s.icon_recolor_source             = root.get_string("iconRecolorSource", "theme");
+    s.icon_recolor_hex                = root.get_string("iconRecolorHex", "");
 
     s.folders_first                   = root.get_bool("foldersFirst", true);
     s.show_hidden_files               = root.get_bool("showHiddenFiles", false);
@@ -1181,6 +1184,8 @@ bool AppSettings::from_json_string(std::string_view text, AppSettings& out, std:
     s.default_conflict_policy         = root.get_string("defaultConflictPolicy", "keep-both");
     s.auto_check_updates              = root.get_bool("autoCheckUpdates", true);
     s.update_snoozed_version          = root.get_string("updateSnoozedVersion", "");
+    s.update_channel                  = root.get_string("updateChannel", "stable");
+    if (s.update_channel != "stable" && s.update_channel != "prerelease") s.update_channel = "stable";
     s.use_windows_file_dialogs        = root.get_bool("useWindowsFileDialogs", false);
     s.copy_on_drag_same_drive         = root.get_bool("copyOnDragSameDrive", false);
     s.undo_history_limit              = static_cast<int>(root.get_int64("undoHistoryLimit", 50));
@@ -1319,6 +1324,9 @@ std::string AppSettings::to_json_string(int indent) const {
     root["accentColorOverride"]        = accent_color_override;
     root["adaptiveSeedHex"]            = adaptive_seed_hex;
     root["adaptivePreset"]             = adaptive_preset;
+    root["iconRecolorEnabled"]          = icon_recolor_enabled;
+    root["iconRecolorSource"]           = icon_recolor_source;
+    root["iconRecolorHex"]              = icon_recolor_hex;
 
     root["foldersFirst"]               = folders_first;
     root["showHiddenFiles"]            = show_hidden_files;
@@ -1340,6 +1348,7 @@ std::string AppSettings::to_json_string(int indent) const {
     root["defaultConflictPolicy"]      = default_conflict_policy;
     root["autoCheckUpdates"]          = auto_check_updates;
     root["updateSnoozedVersion"]      = update_snoozed_version;
+    root["updateChannel"]            = update_channel;
     root["useWindowsFileDialogs"]      = use_windows_file_dialogs;
     root["copyOnDragSameDrive"]        = copy_on_drag_same_drive;
     root["undoHistoryLimit"]           = static_cast<int64_t>(undo_history_limit);

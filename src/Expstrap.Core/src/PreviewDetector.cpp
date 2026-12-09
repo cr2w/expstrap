@@ -15,6 +15,7 @@
 #endif
 #include "Expstrap/Core/FileModel.hpp"
 #include "Expstrap/Core/PathUtils.hpp"
+#include "Expstrap/Core/UnicodeText.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -329,6 +330,79 @@ std::vector<LrcTimestampLine> PreviewInspector::parse_lrc_lyrics(std::string_vie
     return out;
 }
 
+namespace {
+void split_text_lines(PreviewData& out) {
+    out.text_lines.clear();
+    if (out.text_body.empty()) return;
+    const std::string& b = out.text_body;
+    size_t pos = 0;
+    while (pos <= b.size()) {
+        const size_t nl = b.find('\n', pos);
+        std::string line = (nl == std::string::npos) ? b.substr(pos) : b.substr(pos, nl - pos);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        out.text_lines.push_back(std::move(line));
+        if (nl == std::string::npos) break;
+        pos = nl + 1;
+    }
+}
+
+void build_folder_tree_lines(const std::filesystem::path& path, PreviewData& out) {
+    struct Ent { std::string name; bool is_dir; uint64_t size; };
+    const auto sort_ents = [](std::vector<Ent>& v) {
+        std::sort(v.begin(), v.end(), [](const Ent& a, const Ent& b) {
+            if (a.is_dir != b.is_dir) return a.is_dir;
+            return UnicodeText::natural_compare_ci(a.name, b.name) < 0;
+        });
+    };
+    auto enum_dir = [&](const std::filesystem::path& dir, std::vector<Ent>& dst) {
+        std::error_code ec2;
+        for (const auto& entry : std::filesystem::directory_iterator(dir, std::filesystem::directory_options::skip_permission_denied, ec2)) {
+            Ent e;
+            e.name   = PathUtils::to_utf8(entry.path().filename());
+            e.is_dir = entry.is_directory(ec2);
+            e.size   = e.is_dir ? 0 : static_cast<uint64_t>(entry.file_size(ec2));
+            dst.push_back(std::move(e));
+        }
+        sort_ents(dst);
+    };
+
+    const size_t kMaxLines = 80;
+    std::vector<Ent> top;
+    enum_dir(path, top);
+    if (top.empty()) {
+        out.archive_entries.push_back("(empty folder)");
+        return;
+    }
+    size_t shown = 0;
+    for (const auto& e : top) {
+        if (shown >= kMaxLines) {
+            out.archive_entries.push_back("…");
+            break;
+        }
+        if (e.is_dir) {
+            out.archive_entries.push_back("[dir] " + e.name + "/");
+            ++shown;
+            std::vector<Ent> kids;
+            enum_dir(path / PathUtils::from_utf8(e.name), kids);
+            size_t cshown = 0;
+            for (const auto& k : kids) {
+                if (cshown >= 6 || shown >= kMaxLines) break;
+                if (k.is_dir) out.archive_entries.push_back("       [dir] " + k.name + "/");
+                else          out.archive_entries.push_back("       " + k.name + "  (" + FileEntry::format_bytes(k.size) + ")");
+                ++cshown; ++shown;
+            }
+            if (kids.size() > cshown) {
+                out.archive_entries.push_back("       … +" + std::to_string(kids.size() - cshown) + " more");
+                ++shown;
+            }
+        } else {
+            out.archive_entries.push_back(e.name + "  (" + FileEntry::format_bytes(e.size) + ")");
+            ++shown;
+        }
+    }
+}
+} // namespace
+
 PreviewData PreviewInspector::inspect_path(const std::filesystem::path& path, size_t max_text_bytes) {
     PreviewData out;
     std::error_code ec;
@@ -354,6 +428,7 @@ PreviewData PreviewInspector::inspect_path(const std::filesystem::path& path, si
         out.metadata_kv.push_back({"Folders", std::to_string(out.folder_dirs)});
         out.metadata_kv.push_back({"Files", std::to_string(out.folder_files)});
         out.metadata_kv.push_back({"Immediate Size", FileEntry::format_bytes(out.total_bytes)});
+        build_folder_tree_lines(path, out);   // §16 (v0.0.6): Quick View shows the tree inside the folder
         return out;
     }
 
@@ -385,6 +460,7 @@ PreviewData PreviewInspector::inspect_path(const std::filesystem::path& path, si
         out.encoding_label = enc;
         out.lrc_lines = parse_lrc_lyrics(decoded);
         out.text_body = std::move(decoded);
+        split_text_lines(out);
         out.metadata_kv.push_back({"Format", "Synchronized Lyrics (.lrc)"});
         out.metadata_kv.push_back({"Encoding", out.encoding_label});
         out.metadata_kv.push_back({"Synced Lines", std::to_string(out.lrc_lines.size())});
@@ -649,6 +725,7 @@ PreviewData PreviewInspector::inspect_path(const std::filesystem::path& path, si
             out.type = PreviewType::Text;
             out.encoding_label = enc;
             out.text_body = std::move(decoded);
+            split_text_lines(out);
             out.metadata_kv.push_back({"Encoding", out.encoding_label});
             out.metadata_kv.push_back({"Size", FileEntry::format_bytes(out.total_bytes)});
             return out;

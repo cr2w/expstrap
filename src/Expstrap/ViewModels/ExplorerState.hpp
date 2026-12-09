@@ -66,10 +66,12 @@ struct TabState {
     double last_search_ms = 0.0;
     double last_enum_ms = 0.0;
 
-    // Inline F2 rename state
+    // Inline F2 rename state (real single-line editor: caret, selection, click-to-position)
     bool is_renaming = false;
     size_t rename_index = 0;
     std::string rename_buffer;
+    size_t rename_cursor     = 0;        // byte offset of the caret inside rename_buffer
+    size_t rename_sel_anchor = SIZE_MAX; // selection anchor (byte offset); SIZE_MAX = no selection
 
     std::string effective_title() const { return custom_title.empty() ? title : custom_title; }
     bool is_home() const noexcept { return current_path.empty() || current_path == "shell:Home"; }
@@ -130,6 +132,9 @@ struct QuickViewState {
     float video_scrub_ratio = 0.0f;
     std::string codec_notice; // Non-empty when codec is unsupported cleanly (§1.1)
     int text_scroll_line = 0;
+    // §17 (v0.0.6): text selection inside the Quick View (byte offsets into the lines joined by '\n')
+    size_t text_sel_anchor = SIZE_MAX;
+    size_t text_sel_cursor = SIZE_MAX;
 };
 
 struct FileOpDialogState {
@@ -189,6 +194,7 @@ struct DropIndicatorState {
     std::string target_folder;
     size_t item_count = 0;
     bool is_virtual_archive = false;
+    bool is_pin_target = false;   // §18 (v0.0.6): drop onto the Pinned sidebar group pins folders
     int hover_x = 0;
     int hover_y = 0;
 };
@@ -224,6 +230,7 @@ struct UpdateUiState {
     std::string asset_url;        // portable zip direct download
     std::string asset_name;
     int64_t     asset_size = 0;
+    bool        available_is_prerelease = false;  // §8 (v0.0.6): the fetched release is an unstable pre-release
     std::string error;            // set when phase == Failed
     float       progress = 0.0f;  // [0,1] while Downloading
     bool        check_started = false;
@@ -241,6 +248,8 @@ struct ThemeTokenDisplay {
     const char* label;
 };
 const std::vector<ThemeTokenDisplay>& theme_token_table();
+/// §8 (v0.0.6): hex (#RRGGBB(AA)) of token `index` inside `theme` — used by the editor's swatch grid.
+std::string theme_token_hex(const core::ThemeDefinition& theme, size_t index);
 
 struct ThemeEditorUiState {
     bool advanced = false;
@@ -343,10 +352,19 @@ public:
     void apply_tag_to_selection(std::string_view label, std::string_view color_hex);
     void clear_tag_on_selection();
 
-    // Inline rename (F2)
+    // Inline rename (F2) — Explorer-grade single-line editing
     void begin_inline_rename();
     void commit_inline_rename();
     void cancel_inline_rename();
+    void rename_text_input(std::string_view utf8);
+    void rename_backspace();
+    void rename_delete_forward();
+    void rename_move_cursor(bool move_left, bool extend_selection);
+    void rename_home_end(bool to_start, bool extend_selection);
+    void rename_select_all();
+    void rename_set_cursor(size_t byte_offset, bool extend_selection);
+    std::string rename_selected_text() const;
+    void rename_delete_selection();
 
     // Sort & Columns
     void toggle_sort_column(std::string_view col_id);
@@ -374,6 +392,10 @@ public:
     void retry_failed_file_op();
     /// Rerun the failed operation through an elevated helper (UAC, `--file-op-elevated`).
     void retry_failed_file_op_elevated();
+    /// §9 (v0.0.6): when the shell can't attribute a failure (generic E_FAIL & friends), tell the user
+    /// and hand the operation off to the default Windows GUI. Never runs when items already landed
+    /// (partial success) — that would duplicate files. Returns a human-readable outcome.
+    std::string handoff_unknown_file_op_to_windows_gui();
 
     const core::FileOperationCoordinator& coordinator() const noexcept { return coordinator_; }
     FileOpDialogState& file_op_dialog() noexcept { return file_op_dialog_; }
@@ -427,6 +449,10 @@ public:
     void close_quick_view() noexcept;
 
     // Multi-Rename Dialog (`Ctrl+Shift+R`, §3.1)
+    std::string quick_view_text_selected_text() const;   // §17 (v0.0.6): Quick View text selection
+    /// §7 (v0.0.6): expand a lazy native submenu (7-Zip, Send To, …) in place.
+    /// `path` = [depth0_index, depth1_index, …]; no-op for items without a pending lazy submenu.
+    bool expand_context_menu_submenu(const std::vector<size_t>& path);
     MultiRenameState& multi_rename() noexcept { return multi_rename_; }
     const MultiRenameState& multi_rename() const noexcept { return multi_rename_; }
     void open_multi_rename();

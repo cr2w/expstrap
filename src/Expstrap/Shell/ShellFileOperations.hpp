@@ -55,6 +55,9 @@ public:
     /// @summary Copy UTF-8 text to the Windows clipboard (`CF_UNICODETEXT`).
     static bool clipboard_set_text(void* owner_hwnd, std::string_view text);
 
+    /// @summary Read UTF-8 text from the Windows clipboard (`CF_UNICODETEXT`); empty on failure.
+    static bool clipboard_get_text(void* owner_hwnd, std::string& out_text);
+
     /// @summary Start native OLE drag-and-drop (`SHCreateShellItemArray` -> `IDataObject` + `CF_HDROP` -> `SHDoDragDrop`) for external & internal targets.
     static bool begin_shell_drag_drop(const std::vector<std::string>& paths);
 

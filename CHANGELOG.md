@@ -5,6 +5,45 @@ All notable changes to `expstrap` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.6] - 2026-12-07
+
+The 18-point feedback batch (plus the context-menu submenu regression fix). Rename editor, type-to-search, drag & drop, filter persistence, sorting, Theme Editor remake with icon recoloring, exact file-op errors, native shell verbs in the menu, Quick View upgrades, pinned-folder shortcuts, and the updater temp-dir cleanup. Windows runtime behavior is not fully smoke-tested — items marked “implemented” ship without manual verification.
+
+### Added
+- **Inline rename editor v2:** proper one-time rename flow — a small in-place input with real caret movement, mouse-drag text selection, double-click word select, codepoint-safe Backspace (Cyrillic/CJK safe), and no more “deletes half a letter”.
+- **Type-to-search rule:** plain Space no longer starts search (Space opens Quick View as documented); any other character — letters, digits, symbols — begins incremental search.
+- **Visible drag & drop:** reworked drag visuals (ghost tile + drop-target highlight + target-folder badge) and dwell-to-navigate — hovering a folder row (or Home card) for ~750 ms while dragging descends into it.
+- **Per-folder filter persistence:** the active filter is remembered per folder and restored on re-entry (`behavior.remember_filter`).
+- **Sort menu:** the bar-chart button opens a file-sorting dropdown with matching icons; optional toggleable column headers.
+- **Recolorable icons (Appearance):** new toggle to paint file/folder/archive/drive/sidebar glyphs with one color — either derived from the active theme accent or a custom hex (inline free-text editor). New settings: `appearance.icon_recolor`, `appearance.icon_color_src`, `appearance.icon_color_hex`.
+- **Themes folder refresh button (Appearance + Theme Editor):** picks up user-imported `*.json` themes dropped into `expstrap/data/themes/` without restarting.
+- **Inline free-text setting editor (§1.5):** Text-kind settings (e.g. Custom Icon Color) are now genuinely editable — click the field, type, Enter commits, Esc cancels, click-away commits. (Previously the control was inert — a dead click.)
+- **In-App Theme Editor remake:** segmented Simple/Advanced control, quick-pick OKLCH seed swatches (one click derives the full palette), per-token color swatches in Advanced mode, richer live-preview mini chrome (traffic dots, selected/hover rows, swatch strip), accent brand stripe.
+- **Quick View — folders:** the preview pane renders a real file tree of the folder's contents.
+- **Quick View — text files:** right pane is scrollable; text is selectable and copyable (Ctrl+C).
+- **Pin your own folders:** drag a folder onto the Pinned sidebar group, or right-click → Pin to Quick Access (folders only).
+- **Context menu — native verbs surfaced:** when the out-of-process extractor can't provide a verb, expstrap merges the user's registered shell verbs (Run as administrator, 7-Zip, Open as administrator, …) instead of shadowing them. Exact command lines are shown before activation when a verb looks untrusted.
+- **File-operation failure reasons (§9):** every failure now carries the real underlying reason from the shell/COM/Win32 layer; when the reason is genuinely unknown, expstrap says the app is unstable for that operation and offers to hand the operation off to the default Windows GUI (IFileOperation) instead of failing silently.
+- **Update channels (About tab):** the in-app updater is now split into **Stable** (GitHub `releases/latest` — never a pre-release) and **Pre-release** (newest non-draft release, unstable builds included). The About tab shows both as a segmented control with a warning line on the pre-release channel; switching re-checks immediately and persists (`updateChannel` in settings.json).
+
+### Fixed
+- **Context-menu submenus (7-Zip, Send To) never opened:** lazy submenus were harvested but `expand_lazy_submenu` was never called — submenus now expand on hover dwell and before click-through decisions.
+- **Cancelled drag / drop-back created “Copy of …”:** same-folder drops are now a no-op.
+- **Scrollbar couldn't be dragged:** the right-side scrollbar thumb now supports press-and-drag (mouse capture until release).
+- **Update flow temp litter:** after an in-app update completes, the temp download folder is cleaned up.
+- **Backspace split multi-byte UTF-8** in the search box, settings search, palette, address bar, multi-rename fields, and the Theme Editor (name/seed/token) — all now codepoint-safe.
+- **Theme Editor status/save clobbering:** refresh in the editor now reports the loaded theme count; Save never overwrites built-in theme ids.
+- **Settings audit:** fixed the Text-kind control dead-click; `appearance.icon_color_hex` and siblings now round-trip (catalog ↔ AppSettings ↔ JSON) and reset cleanly.
+- **Theme Gallery count** is no longer hardcoded (shows the actual number of loaded themes).
+
+### Changed
+- **Version strings & packaging:** `0.0.6` everywhere (CMake project, resources, `--version`, About descriptor, portable packaging, README, CI fallback).
+- **Appearance section:** card layout polish, refresh-themes action, inline text editing for free-text settings.
+
+### Notes
+- **Real screenshots** for the README are pending (no capture environment in the build sandbox) — README body remake ships with the next release once captures are available.
+- Windows runtime is not fully smoke-tested; file-op error handoff (§9), submenu expansion (§19) and drag & drop visuals (§5) in particular need a real-machine pass.
+
 ## [0.0.5.5] - 2026-12-08
 
 Bundles every pending post-0.0.5 change; published as the **Latest** release (not flagged pre-release — GitHub reserves the Latest badge for non-prereleases) to validate the in-app updater end-to-end. Windows runtime behavior is not fully smoke-tested.

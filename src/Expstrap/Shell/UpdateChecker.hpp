@@ -31,6 +31,7 @@ namespace expstrap::shell {
 
 constexpr const char* kRepoSlug       = "shipri/expstrap";
 constexpr const char* kReleasesLatest = "https://api.github.com/repos/shipri/expstrap/releases/latest";
+constexpr const char* kReleasesList   = "https://api.github.com/repos/shipri/expstrap/releases?per_page=20";
 constexpr const char* kReleasesPage   = "https://github.com/shipri/expstrap/releases/latest";
 
 struct ReleaseAsset {
@@ -47,11 +48,16 @@ struct ReleaseInfo {
     std::string name;             // release title
     std::string html_url;
     std::string notes;            // first ~400 chars of release body
+    bool        is_prerelease = false;   // "prerelease" flag from the GitHub release object
     std::vector<ReleaseAsset> assets;
 };
 
 /// Compare two dotted versions ("0.0.5" vs "0.0.6"). Returns negative/0/positive.
 inline int compare_versions(std::string_view a, std::string_view b) {
+    // Ignore pre-release suffixes ("0.0.6-unstable" == "0.0.6", "0.0.7-rc.1" == "0.0.7") — good enough
+    // for "is the newest release newer than the running build", which is all this updater needs.
+    a = a.substr(0, a.find('-'));
+    b = b.substr(0, b.find('-'));
     auto next = [](std::string_view& v) -> long long {
         size_t i = v.find('.');
         const std::string part = std::string(v.substr(0, i));
@@ -219,33 +225,21 @@ inline bool winhttp_download(std::string_view url, const std::filesystem::path& 
 
 #endif // _WIN32
 
-/// Fetch the latest GitHub release for this repository (blocking; call from a worker thread).
-inline ReleaseInfo fetch_latest_release(std::string_view current_version) {
-    ReleaseInfo info;
-#if !defined(_WIN32)
-    (void)current_version;
-    info.error = "Update checks are only available on Windows builds.";
-    return info;
-#else
-    std::string err;
-    const std::string body = detail::winhttp_get(kReleasesLatest, err, "expstrap-update-check");
-    if (!err.empty()) { info.error = err; return info; }
-    core::JsonValue root;
-    std::string jerr;
-    if (!core::JsonValue::parse(body, root, &jerr) || !root.is_object()) {
-        info.error = "Could not parse GitHub response";
-        return info;
-    }
-    info.tag      = root.get_string("tag_name");
-    info.name     = root.get_string("name");
-    info.html_url = root.get_string("html_url");
-    info.notes    = root.get_string("body");
+namespace detail {
+/// Fill `info` from one GitHub release JSON object. Returns false when the object is unusable.
+inline bool parse_release_object(const core::JsonValue& obj, ReleaseInfo& info) {
+    if (!obj.is_object()) return false;
+    info.tag           = obj.get_string("tag_name");
+    info.name          = obj.get_string("name");
+    info.html_url      = obj.get_string("html_url");
+    info.notes         = obj.get_string("body");
+    info.is_prerelease = obj.get_bool("prerelease", false);
     if (info.notes.size() > 500) info.notes.resize(500);
-    info.version  = info.tag;
+    info.version       = info.tag;
     if (!info.version.empty() && (info.version.front() == 'v' || info.version.front() == 'V')) {
         info.version.erase(info.version.begin());
     }
-    const core::JsonValue& assets = root.get("assets");
+    const core::JsonValue& assets = obj.get("assets");
     if (assets.is_array()) {
         for (const auto& a : assets.as_array()) {
             ReleaseAsset ra;
@@ -255,7 +249,53 @@ inline ReleaseInfo fetch_latest_release(std::string_view current_version) {
             if (!ra.name.empty() && !ra.url.empty()) info.assets.push_back(std::move(ra));
         }
     }
-    if (info.tag.empty()) { info.error = "GitHub response had no tag_name"; return info; }
+    return !info.tag.empty();
+}
+} // namespace detail
+
+/// Fetch the newest GitHub release for this repository (blocking; call from a worker thread).
+/// `channel`: "stable" (default) reads `releases/latest` — GitHub's Latest, never a pre-release.
+///            "prerelease" reads the full release list and returns the newest non-draft release,
+///            which may be a pre-release (or a Latest stable build if that is newer).
+inline ReleaseInfo fetch_latest_release(std::string_view current_version, std::string_view channel = "stable") {
+    ReleaseInfo info;
+#if !defined(_WIN32)
+    (void)current_version; (void)channel;
+    info.error = "Update checks are only available on Windows builds.";
+    return info;
+#else
+    std::string err;
+    if (channel == "prerelease") {
+        const std::string body = detail::winhttp_get(kReleasesList, err, "expstrap-update-check");
+        if (!err.empty()) { info.error = err; return info; }
+        core::JsonValue root;
+        std::string jerr;
+        if (!core::JsonValue::parse(body, root, &jerr) || !root.is_array()) {
+            info.error = "Could not parse GitHub response";
+            return info;
+        }
+        // GitHub returns releases newest-first; the first non-draft entry wins (may be a pre-release).
+        for (const auto& entry : root.as_array()) {
+            if (entry.get_bool("draft", false)) continue;
+            ReleaseInfo cand;
+            if (detail::parse_release_object(entry, cand)) {
+                info = std::move(cand);
+                info.fetched = true;
+                return info;
+            }
+        }
+        info.error = "No published releases found";
+        return info;
+    }
+    const std::string body = detail::winhttp_get(kReleasesLatest, err, "expstrap-update-check");
+    if (!err.empty()) { info.error = err; return info; }
+    core::JsonValue root;
+    std::string jerr;
+    if (!core::JsonValue::parse(body, root, &jerr) || !root.is_object()) {
+        info.error = "Could not parse GitHub response";
+        return info;
+    }
+    if (!detail::parse_release_object(root, info)) { info.error = "GitHub response had no tag_name"; return info; }
     info.fetched = true;
     return info;
 #endif
@@ -301,6 +341,8 @@ inline bool launch_self_updater(const std::filesystem::path& downloaded_zip, std
     const std::string zb = downloaded_zip.string();
     const std::string ed = exe_dir.string();
     std::ostringstream cmd;
+    // §13 (v0.0.6): leave no update residue behind — zip, extracted payload, and this script are
+    // all deleted after the swap succeeds (the script still self-deletes last).
     cmd << "@echo off\r\n"
         << "setlocal\r\n"
         << "set \"ZIP=" << zb << "\"\r\n"
@@ -309,6 +351,9 @@ inline bool launch_self_updater(const std::filesystem::path& downloaded_zip, std
         << "ping -n 2 127.0.0.1 >nul\r\n"
         << "powershell -NoProfile -ExecutionPolicy Bypass -Command \"Expand-Archive -Force -LiteralPath $env:ZIP -DestinationPath $env:EXTRACT\"\r\n"
         << "for /r \"%EXTRACT%\" %%f in (expstrap.exe expstrap-thumbsvc.exe expstrap-fdt.dll) do copy /y \"%%f\" \"%EXEDIR%\\%%~nxf\" >nul\r\n"
+        << "if not exist \"%EXEDIR%\\expstrap.exe\" (echo Update failed: payload not found & pause & endlocal & exit /b 1)\r\n"
+        << "rmdir /s /q \"%EXTRACT%\" >nul 2>&1\r\n"
+        << "del /q \"%ZIP%\" >nul 2>&1\r\n"
         << "start \"\" \"%EXEDIR%\\expstrap.exe\"\r\n"
         << "endlocal\r\n"
         << "del \"%~f0\"\r\n";

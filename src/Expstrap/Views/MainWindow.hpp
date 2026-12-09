@@ -16,6 +16,7 @@
 
 #include <chrono>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -115,7 +116,13 @@ struct HitZone {
         PreviewPlayPause,
         PreviewVolDown,
         PreviewVolUp,
-        OpenArchiveBtn
+        OpenArchiveBtn,
+        SortMenuBtn,
+        SortMenuOption,
+        ColumnToggleOption,
+        FolderSizesMenuOption,
+        ScrollThumb,
+        ScrollTrackBtn
     };
 
     Kind kind = Kind::None;
@@ -187,6 +194,21 @@ private:
 
     // File drag-out gesture (left-button drag from a selected file row; §24)
     bool filter_dropdown_open_ = false;
+    bool sort_menu_open_ = false;
+    // §12 (v0.0.6): grabbable scrollbar state
+    bool scrollbar_drag_ = false;
+    size_t scrollbar_drag_pane_ = 0;   // 0 = primary tab (left), 1 = secondary pane (right)
+    float scrollbar_grab_off_ = 0.0f;
+    struct ScrollMetrics { float list_y = 0.0f, list_h = 0.0f, total_h = 0.0f, thumb_h = 0.0f, max_scroll = 0.0f, thumb_x = 0.0f; };
+    ScrollMetrics scroll_metrics_[2]{};
+    // §2 (v0.0.6): inline rename editor geometry (for click-to-caret positioning)
+    struct RenameCellRect { float left = 0.0f, top = 0.0f, right = 0.0f, bottom = 0.0f; };
+    RenameCellRect rename_cell_rect_{};
+    struct QVTextStage { float left = 0.0f, top = 0.0f, right = 0.0f, bottom = 0.0f; };
+    QVTextStage qv_text_stage_{};
+    bool qv_text_selecting_ = false;
+    struct SortBtnRect { float left = 0.0f, top = 0.0f, right = 0.0f, bottom = 0.0f; };
+    SortBtnRect sort_btn_rect_{};
     bool view_dropdown_open_ = false;
     struct ViewBtnRect { float left = 0.0f, top = 0.0f, right = 0.0f, bottom = 0.0f; };
     ViewBtnRect view_btn_rect_{};
@@ -247,6 +269,14 @@ private:
     void render_pane(vm::TabState& pane, bool is_right_pane, float x, float y, float w, float h);
     void render_preview_pane(float x, float y, float w, float h);
     void render_quick_view_popup(float win_w, float win_h);
+    std::optional<size_t> qv_text_hit_at(float mx, float my);         // §17 (v0.0.6): text position under the cursor in the Quick View text preview
+    core::RgbaColor file_icon_tint(const core::RgbaColor& fallback) const;  // §8 (v0.0.6): icon recolor (theme-derived or custom hex), honouring the on/off toggle
+    size_t pinned_sidebar_group_index() const;               // §18 (v0.0.6): index of the "pinned" sidebar group (SIZE_MAX when absent)
+    bool sidebar_pin_drop_at(float cx, float cy) const; // §18: is (cx,cy) over the Pinned sidebar header/rows?
+    void dwell_navigate_tick();                  // §5 (v0.0.6): auto-enter a folder row while dragging over it
+    int dwell_row_ = -1;                              // file-list row dwelled over during an OLE drag
+    std::chrono::steady_clock::time_point dwell_since_{};
+    bool dwell_fired_ = false;
     void render_status_bar(float width, float y, float h);
     void render_context_menu(float win_w, float win_h);
     void render_active_overlay(float win_w, float win_h);
@@ -259,6 +289,7 @@ private:
     void update_window_title();
     void render_view_dropdown(float win_w, float win_h);
     void render_filter_dropdown(float win_w, float win_h);
+    void render_sort_menu(float win_w, float win_h);
 
     void on_left_click(float px, float py, bool double_click, bool ctrl, bool shift);
     void on_middle_click(float px, float py);

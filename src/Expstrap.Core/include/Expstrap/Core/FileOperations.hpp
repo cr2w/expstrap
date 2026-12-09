@@ -43,6 +43,10 @@ struct FileOpResult {
     bool aborted = false;
     std::string error_message;
     std::vector<std::string> produced_paths;
+    // §9 (v0.0.6): true when the backend could NOT attribute the failure to a concrete cause
+    // (e.g. the shell returned a generic 0x80004005 E_FAIL with no per-item detail). Callers use
+    // this to tell the user the operation is unreliable here and hand off to the Windows GUI.
+    bool error_reason_unknown = false;
 };
 
 class IFileOperationBackend {
@@ -261,6 +265,9 @@ struct AppSettings {
     std::string accent_color_override = "";
     std::string adaptive_seed_hex     = "#D97706";   // §3.3 OKLCH adaptive theme seed color
     std::string adaptive_preset       = "auto";      // "auto" (follow OS), "dark", "light", "high-contrast"
+    bool        icon_recolor_enabled  = false;      // §8 (v0.0.6): paint all styled icons with one color
+    std::string icon_recolor_source   = "theme";    // "theme" (derived from active theme accent) | "custom"
+    std::string icon_recolor_hex      = "";         // custom icon color; empty = fall back to theme accent
 
     // 3. Behavior
     bool folders_first                = true;
@@ -352,6 +359,7 @@ struct AppSettings {
     // 11. Advanced & Crash Diagnostics
     bool auto_check_updates           = true;  // §3: one-time GitHub release check on app open
     std::string update_snoozed_version;          // tag the user dismissed the toast for (e.g. "v0.0.5")
+    std::string update_channel = "stable";   // §8 (v0.0.6): "stable" (releases/latest) | "prerelease" (includes pre-release builds)
     bool logging_enabled              = true;
     std::string log_level             = "INFO"; // "DEBUG", "INFO", "WARN", "ERROR"
     bool customize_mode_overlay       = false;

@@ -8,9 +8,12 @@
 #include "Expstrap/Core/UnicodeText.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
+#include <system_error>
 
 #if defined(_WIN32)
   #include <windowsx.h>
@@ -32,6 +35,7 @@ constexpr UINT_PTR TIMER_SUBMENU_HOVER = 0xE571;
 constexpr UINT_PTR TIMER_PREVIEW_DEBOUNCE = 0xE572;
 constexpr UINT_PTR TIMER_FS_DEBOUNCE      = 0xE573;
 constexpr UINT_PTR TIMER_QUICKVIEW_MEDIA   = 0xE574;
+constexpr UINT_PTR TIMER_DWELL            = 0xE575;
 constexpr int  HOTKEY_GLOBAL_SUMMON   = 0xE570;
 
 // Optional low-level Win+E hook (ONLY installed when user explicitly enables Settings -> Integration -> Intercept Win+E!)
@@ -484,10 +488,19 @@ void MainWindow::draw_vector_icon(
     // §2.4 Visual Mandate: ZERO emoji as primary icons — crisp geometric vector strokes!
     br->SetColor(to_d2d(col));
     const float sw = 1.4f;
-    if (icon_id == "folder" || icon_id == "folder-plus") {
-        rt_->DrawRectangle({x + 1, y + 4, x + sz - 1, y + sz - 2}, br, sw);
-        rt_->DrawLine({x + 1, y + 4}, {x + 6, y + 4}, br, sw);
-        rt_->DrawLine({x + 1, y + 2}, {x + 5, y + 2}, br, sw);
+    if (icon_id == "folder" || icon_id == "folder-plus" || icon_id == "folder-open") {
+        if (icon_id == "folder-open") {
+            rt_->DrawLine({x + 1, y + sz - 3}, {x + sz - 1, y + sz - 3}, br, sw);   // tray line
+            rt_->DrawLine({x + 1, y + 4}, {x + 6, y + 4}, br, sw);                  // tab
+            rt_->DrawLine({x + 1, y + 4}, {x + 1, y + sz - 6}, br, sw);             // spine
+            rt_->DrawLine({x + 1, y + sz - 6}, {x + 4, y + sz - 8}, br, sw);
+            rt_->DrawLine({x + sz - 1, y + sz - 6}, {x + sz - 4, y + sz - 8}, br, sw);
+            rt_->DrawLine({x + 5, y + 7}, {x + 9, y + 4}, br, sw);
+        } else {
+            rt_->DrawRectangle({x + 1, y + 4, x + sz - 1, y + sz - 2}, br, sw);
+            rt_->DrawLine({x + 1, y + 4}, {x + 6, y + 4}, br, sw);
+            rt_->DrawLine({x + 1, y + 2}, {x + 5, y + 2}, br, sw);
+        }
     } else if (icon_id == "drive") {
         rt_->DrawRoundedRectangle({{x + 1, y + 4, x + sz - 1, y + sz - 3}, 2.0f, 2.0f}, br, sw);
         rt_->FillEllipse(D2D1::Ellipse({x + sz - 4.0f, y + sz - 6.0f}, 1.3f, 1.3f), br);
@@ -594,6 +607,17 @@ void MainWindow::draw_vector_icon(
     } else if (icon_id == "dual_pane") {
         rt_->DrawRectangle({x + 1.5f, y + 2.5f, x + sz - 1.5f, y + sz - 2.5f}, br, sw);
         rt_->DrawLine({x + sz * 0.5f, y + 2.5f}, {x + sz * 0.5f, y + sz - 2.5f}, br, sw);
+    } else if (icon_id == "sort") {
+        // A over Z with a descending arrow — classic sort glyph
+        rt_->DrawLine({x + sz * 0.18f, y + sz * 0.22f}, {x + sz * 0.44f, y + sz * 0.22f}, br, sw);
+        rt_->DrawLine({x + sz * 0.18f, y + sz * 0.22f}, {x + sz * 0.31f, y + sz * 0.46f}, br, sw);
+        rt_->DrawLine({x + sz * 0.44f, y + sz * 0.22f}, {x + sz * 0.31f, y + sz * 0.46f}, br, sw);
+        rt_->DrawLine({x + sz * 0.52f, y + sz * 0.46f}, {x + sz * 0.74f, y + sz * 0.46f}, br, sw);
+        rt_->DrawLine({x + sz * 0.52f, y + sz * 0.60f}, {x + sz * 0.70f, y + sz * 0.60f}, br, sw);
+        rt_->DrawLine({x + sz * 0.52f, y + sz * 0.74f}, {x + sz * 0.64f, y + sz * 0.74f}, br, sw);
+        rt_->DrawLine({x + sz * 0.84f, y + sz * 0.18f}, {x + sz * 0.84f, y + sz * 0.80f}, br, sw);
+        rt_->DrawLine({x + sz * 0.76f, y + sz * 0.70f}, {x + sz * 0.84f, y + sz * 0.80f}, br, sw);
+        rt_->DrawLine({x + sz * 0.92f, y + sz * 0.70f}, {x + sz * 0.84f, y + sz * 0.80f}, br, sw);
     } else if (icon_id == "sizes") {
         // Ascending bar chart = size column emphasis
         const float bw = sz * 0.14f;
@@ -756,6 +780,17 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
         case WM_MOUSEMOVE: {
             mouse_x_ = static_cast<float>(GET_X_LPARAM(lp));
             mouse_y_ = static_cast<float>(GET_Y_LPARAM(lp));
+            // §12 (v0.0.6): live scrollbar thumb drag
+            if (scrollbar_drag_) {
+                const size_t pi = scrollbar_drag_pane_;
+                const auto& m = scroll_metrics_[pi];
+                auto& spane = (pi == 1) ? vm_.right_pane() : vm_.active_tab();
+                const float span = std::max(1.0f, m.list_h - m.thumb_h);
+                const float t = std::clamp((mouse_y_ - m.list_y - scrollbar_grab_off_) / span, 0.0f, 1.0f);
+                spane.scroll_y = t * std::max(0.0f, m.max_scroll);
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
             // §24: initiate OLE drag-out when the user drags a selected file row
             if (file_drag_maybe_ && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) {
                 const float dx = mouse_x_ - static_cast<float>(file_drag_start_.x);
@@ -778,6 +813,15 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
             } else if (file_drag_maybe_) {
                 file_drag_maybe_ = false;
             }
+            if (qv_text_selecting_ && vm_.quick_view().open && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) {
+                if (auto hit = qv_text_hit_at(mouse_x_, mouse_y_)) {
+                    vm_.quick_view().text_sel_cursor = *hit;
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                    return 0;
+                }
+            } else {
+                qv_text_selecting_ = false;
+            }
             if (dragging_quick_view_ && vm_.quick_view().open) {
                 vm_.quick_view().pos_x = std::max(8.0f, mouse_x_ - qv_drag_off_x_);
                 vm_.quick_view().pos_y = std::max(40.0f, mouse_y_ - qv_drag_off_y_);
@@ -791,6 +835,13 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
                             pending_hover_idx_   = it->index;
                             hover_enter_time_    = std::chrono::steady_clock::now();
                             SetTimer(hwnd_, TIMER_SUBMENU_HOVER, 150, nullptr);
+                            // §7 (v0.0.6): lazily expand native shell submenus (7-Zip, Send To, …) NOW so
+                            // the branch can open after the hover intent elapses (or on click).
+                            const size_t d = static_cast<size_t>(it->menu_depth);
+                            std::vector<size_t> path(open_submenu_path_.begin(),
+                                                    open_submenu_path_.begin() + std::min(d, open_submenu_path_.size()));
+                            path.push_back(it->index);
+                            vm_.expand_context_menu_submenu(path);
                         }
                         break;
                     }
@@ -829,6 +880,10 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
                 InvalidateRect(hwnd_, nullptr, FALSE);
                 return 0;
             }
+            if (wp == TIMER_DWELL) {
+                dwell_navigate_tick();
+                return 0;
+            }
             if (wp == TIMER_SUBMENU_HOVER) {
                 KillTimer(hwnd_, TIMER_SUBMENU_HOVER);
                 if (vm_.is_context_menu_open() && pending_hover_depth_ >= 0) {
@@ -850,8 +905,10 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_LBUTTONUP: {
+            qv_text_selecting_ = false;
             dragging_quick_view_ = false;
             file_drag_maybe_ = false;
+            scrollbar_drag_ = false;   // §12: release the scrollbar thumb
             press_feedback_.active = false;   // §21: release the global press highlight
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
@@ -864,6 +921,12 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
                     mouse_y_ >= qv.pos_y && mouse_y_ <= qv.pos_y + qv.height) {
                     if (qv.data.type == core::PreviewType::Image) {
                         qv.image_zoom = std::clamp(qv.image_zoom + (delta > 0 ? 0.15f : -0.15f), 0.25f, 5.0f);
+                    } else if (qv.data.type == core::PreviewType::Text || qv.data.type == core::PreviewType::LyricsLrc) {
+                        const size_t max_line = qv.data.text_lines.empty() ? 0 : qv.data.text_lines.size() - 1;
+                        qv.text_scroll_line = std::clamp(qv.text_scroll_line + (delta > 0 ? -3 : 3), 0, static_cast<int>(max_line));
+                    } else if (qv.data.type == core::PreviewType::Folder) {
+                        const size_t max_line = qv.data.archive_entries.empty() ? 0 : qv.data.archive_entries.size() - 1;
+                        qv.text_scroll_line = std::clamp(qv.text_scroll_line + (delta > 0 ? -2 : 2), 0, static_cast<int>(max_line));
                     } else {
                         qv.text_scroll_line = std::max(0, qv.text_scroll_line + (delta > 0 ? -3 : 3));
                     }
@@ -895,6 +958,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_LBUTTONDOWN: {
             SetFocus(hwnd_);
+            qv_text_selecting_ = false;
             {   // §21: capture the pressed control for visible press feedback (drawn on top, cleared on release)
                 const float mx = static_cast<float>(GET_X_LPARAM(lp));
                 const float my = static_cast<float>(GET_Y_LPARAM(lp));
@@ -953,6 +1017,28 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
             // §25: OLE IDropTarget — accepts HDROP **and** CIDA (7-Zip/shell PIDL arrays)
             OleInitialize(nullptr); // IDropTarget registration requires OLE on this thread
             drop_target_ = new shell::DropTarget([this](IDataObject* data, const std::vector<std::string>& paths) {
+                // §18 (v0.0.6): released over the Pinned sidebar group -> pin folders, never copy.
+                if (vm_.drop_indicator().is_pin_target) {
+                    size_t pinned = 0, skipped = 0;
+                    for (const auto& p : paths) {
+                        std::error_code ec;
+                        const bool is_dir = std::filesystem::is_directory(core::PathUtils::from_utf8(p), ec) && !ec;
+                        if (!is_dir) { ++skipped; continue; }
+                        if (vm_.env().is_pinned(p)) { ++skipped; continue; }
+                        vm_.env().toggle_pinned_folder(p);
+                        ++pinned;
+                    }
+                    if (pinned > 0) {
+                        vm_.rebuild_sidebar();
+                        vm_.set_status_message(pinned == 1 ? "Pinned 1 folder to Quick Access"
+                                                           : "Pinned " + std::to_string(pinned) + " folders to Quick Access");
+                    } else if (skipped > 0) {
+                        vm_.set_status_message("Nothing to pin (only folders can be pinned)");
+                    }
+                    reset_drop_indicator();
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                    return;
+                }
                 if (vm_.focused_pane().is_home()) { reset_drop_indicator(); return; }
                 // §9 (v0.0.6): dropping onto a *folder row* copies INTO that folder; otherwise the
                 // current directory. (The drop-target highlight already told the user which applies.)
@@ -960,6 +1046,18 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
                 if (external_drop_row_ < vm_.focused_pane().items.size()) {
                     const auto& e = vm_.focused_pane().items[external_drop_row_];
                     if (e.is_directory) dest = e.full_path;
+                }
+                // §11 (v0.0.6): if every dragged path already lives in the destination folder this
+                // is a drag-back/cancel — do nothing instead of copying "file - Copy.ext".
+                {
+                    bool all_same = !paths.empty() && !dest.empty();
+                    if (all_same) {
+                        for (const auto& p : paths) {
+                            const std::string parent = core::PathUtils::parent_path(p);
+                            if (core::UnicodeText::fold_case(parent) != core::UnicodeText::fold_case(dest)) { all_same = false; break; }
+                        }
+                    }
+                    if (all_same) { reset_drop_indicator(); return; }
                 }
                 // §25: shell copy engine understands CF_HDROP + CIDA PIDL arrays (7-Zip & Explorer).
                 const bool ok = shell::Win32ShellFileOperation::copy_dropped_data_object(hwnd_, data, dest);
@@ -976,8 +1074,52 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
                     POINT client{sx, sy};
                     ScreenToClient(hwnd_, &client);
                     const bool home = vm_.focused_pane().is_home();
+                    // §18 (v0.0.6): dragging folders over the Pinned sidebar group pins them on release.
+                    if (sidebar_pin_drop_at(static_cast<float>(client.x), static_cast<float>(client.y))) {
+                        external_drop_row_ = kNoExternalDropRow;
+                        auto& di = vm_.drop_indicator();
+                        di.active = true;
+                        di.is_pin_target = true;
+                        di.item_count = paths.size();
+                        di.hover_x = client.x;
+                        di.hover_y = client.y;
+                        di.target_folder.clear();
+                        InvalidateRect(hwnd_, nullptr, FALSE);
+                        return;
+                    }
                     external_drop_row_ = home ? kNoExternalDropRow
                                        : row_index_under(static_cast<float>(client.x), static_cast<float>(client.y));
+                    // §5 (v0.0.6): dwell ~750 ms over a folder row auto-navigates into it (like Explorer).
+                    {
+                        const bool over_folder = external_drop_row_ != kNoExternalDropRow
+                            && static_cast<size_t>(external_drop_row_) < vm_.focused_pane().items.size()
+                            && vm_.focused_pane().items[static_cast<size_t>(external_drop_row_)].is_directory;
+                        const int hover_row = over_folder ? static_cast<int>(external_drop_row_) : -1;
+                        if (hover_row != dwell_row_) {
+                            dwell_row_ = hover_row;
+                            dwell_since_ = std::chrono::steady_clock::now();
+                            dwell_fired_ = false;
+                            if (dwell_row_ >= 0) SetTimer(hwnd_, TIMER_DWELL, 100, nullptr);
+                            else KillTimer(hwnd_, TIMER_DWELL);
+                        }
+                    }
+                    // §11 (v0.0.6): same-folder drops are a no-op (like Explorer) — releasing a
+                    // dragged item back onto its own folder must NOT create "… - Copy" duplicates.
+                    {
+                        std::string would_dest = home ? std::string() : vm_.focused_pane().current_path;
+                        if (external_drop_row_ < vm_.focused_pane().items.size()) {
+                            const auto& e0 = vm_.focused_pane().items[external_drop_row_];
+                            if (e0.is_directory) would_dest = e0.full_path;
+                        }
+                        bool all_same = !paths.empty() && !would_dest.empty();
+                        if (all_same) {
+                            for (const auto& p : paths) {
+                                const std::string parent = core::PathUtils::parent_path(p);
+                                if (core::UnicodeText::fold_case(parent) != core::UnicodeText::fold_case(would_dest)) { all_same = false; break; }
+                            }
+                        }
+                        if (all_same) { external_drop_row_ = kNoExternalDropRow; }
+                    }
                     std::string dest = home ? std::string() : vm_.focused_pane().current_path;
                     if (external_drop_row_ < vm_.focused_pane().items.size()) {
                         const auto& e = vm_.focused_pane().items[external_drop_row_];
@@ -1155,6 +1297,58 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd_, msg, wp, lp);
 }
 
+namespace {
+// §17 (v0.0.6): UTF-8/codepoint helpers for the Quick View text editor (Russian-safe).
+inline size_t qv_cp_len(unsigned char c) {
+    if (c < 0x80) return 1;
+    if ((c & 0xE0) == 0xC0) return 2;
+    if ((c & 0xF0) == 0xE0) return 3;
+    if ((c & 0xF8) == 0xF0) return 4;
+    return 1;
+}
+inline size_t qv_cp_count(std::string_view s) {  // number of codepoints (display columns in a mono font)
+    size_t n = 0, i = 0;
+    while (i < s.size()) { i += qv_cp_len(static_cast<unsigned char>(s[i])); ++n; }
+    return n;
+}
+inline size_t qv_cp_to_byte(std::string_view s, size_t cp_index) {  // byte offset of the cp_index-th codepoint
+    size_t i = 0, n = 0;
+    while (i < s.size() && n < cp_index) { i += qv_cp_len(static_cast<unsigned char>(s[i])); ++n; }
+    return i;
+}
+// Byte offset of line `line_index` in the joined text (lines joined by single '\n').
+inline size_t qv_line_offset(const std::vector<std::string>& lines, size_t line_index) {
+    size_t off = 0;
+    for (size_t i = 0; i < line_index && i < lines.size(); ++i) off += lines[i].size() + 1;
+    return off;
+}
+} // namespace
+
+std::optional<size_t> MainWindow::qv_text_hit_at(float mx, float my) {
+    const auto& qv = vm_.quick_view();
+    if (!qv.open) return std::nullopt;
+    const auto& lines = qv.data.text_lines;
+    if (lines.empty()) return std::nullopt;
+    const D2D1_RECT_F stage{qv_text_stage_.left, qv_text_stage_.top, qv_text_stage_.right, qv_text_stage_.bottom};
+    if (mx < stage.left || mx > stage.right || my < stage.top || my > stage.bottom) return std::nullopt;
+    const float char_w = std::max(1.0f, measure_text_width(fmt_mono_, "0"));
+    const float line_h = 17.0f;
+    const float ty0 = stage.top + 8.0f;
+    const size_t vis = static_cast<size_t>(std::max(1.0f, (stage.bottom - 8.0f - ty0) / line_h));
+    const size_t total = lines.size();
+    const size_t max_start = total > vis ? total - vis : 0;
+    const size_t start = std::min<size_t>(static_cast<size_t>(std::max(0, qv.text_scroll_line)), max_start);
+    const size_t li = start + static_cast<size_t>(std::floor((my - ty0) / line_h));
+    if (li >= total) return std::nullopt;
+    const float col_f = (mx - (stage.left + 10.0f)) / char_w;
+    size_t cp = col_f <= 0.0f ? 0 : static_cast<size_t>(std::floor(col_f + 0.5f));
+    const size_t line_cps = qv_cp_count(lines[li]);
+    if (cp > line_cps) cp = line_cps;
+    const size_t line_off = qv_line_offset(lines, li);
+    return line_off + qv_cp_to_byte(lines[li], cp);
+}
+
+
 // In search mode every result should say WHERE it lives. If the user's column set has no visible
 // "path" column, synthesize a temporary "Location" column right after Name (render-only; the user's
 // saved column layout is untouched).
@@ -1186,9 +1380,84 @@ float MainWindow::density_scale() const {
     return 1.0f;
 }
 
+void MainWindow::dwell_navigate_tick() {
+    if (!vm_.drop_indicator().active || dwell_fired_ || dwell_row_ < 0) {
+        if (!vm_.drop_indicator().active) KillTimer(hwnd_, TIMER_DWELL);
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now - dwell_since_ < std::chrono::milliseconds(750)) return;
+    const auto& pane = vm_.focused_pane();
+    if (static_cast<size_t>(dwell_row_) >= pane.items.size()) { dwell_row_ = -1; return; }
+    const auto& e = pane.items[static_cast<size_t>(dwell_row_)];
+    if (!e.is_directory) { dwell_row_ = -1; return; }
+    dwell_fired_ = true;   // one navigation per dwell; re-arm when the hovered row changes
+    external_drop_row_ = kNoExternalDropRow;
+    reset_drop_indicator();
+    KillTimer(hwnd_, TIMER_DWELL);
+    vm_.navigate_to(e.full_path, /*new_tab=*/false);
+    vm_.set_status_message("Opened " + e.name + " (drop-into navigation)");
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+size_t MainWindow::pinned_sidebar_group_index() const {
+    const auto& groups = vm_.sidebar_groups();
+    for (size_t i = 0; i < groups.size(); ++i) {
+        if (groups[i].id == "pinned") return i;
+    }
+    return static_cast<size_t>(-1);
+}
+
+bool MainWindow::sidebar_pin_drop_at(float cx, float cy) const {
+    const size_t pin_gi = pinned_sidebar_group_index();
+    if (pin_gi == static_cast<size_t>(-1)) return false;
+    for (const auto& zone : hit_zones_) {
+        if (!zone.contains(cx, cy)) continue;
+        if (zone.kind == HitZone::Kind::SidebarGroupToggle && static_cast<size_t>(zone.index) == pin_gi) return true;
+        if (zone.kind == HitZone::Kind::SidebarNode) {
+            // A sidebar node belongs to the Pinned group iff its target equals one of the pinned folders.
+            for (const auto& pf : vm_.env().settings().pinned_folders) {
+                if (core::UnicodeText::fold_case(pf) == core::UnicodeText::fold_case(zone.payload)) return true;
+            }
+            for (const auto& g : vm_.env().sidebar().groups) {
+                if (g.id != "pinned") continue;
+                for (const auto& it : g.items) {
+                    if (core::UnicodeText::fold_case(it.path) == core::UnicodeText::fold_case(zone.payload)) return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+static constexpr std::array<const char*, 8> kThemeSeedPresets = {
+    "#D97706", "#3B82F6", "#10B981", "#E11D48", "#8B5CF6", "#0D9488", "#F59E0B", "#64748B"
+};
+
+static void utf8_pop_back(std::string& s) {
+    // §4-style fix (v0.0.6): never split a multi-byte UTF-8 codepoint on Backspace.
+    while (!s.empty() && (static_cast<unsigned char>(s.back()) & 0xC0) == 0x80) s.pop_back();
+    if (!s.empty()) s.pop_back();
+}
+
+core::RgbaColor MainWindow::file_icon_tint(const core::RgbaColor& fallback) const {
+    const auto& s = vm_.env().settings();
+    if (!s.icon_recolor_enabled) return fallback;
+    if (s.icon_recolor_source == "custom") {
+        core::RgbaColor c;
+        if (!s.icon_recolor_hex.empty() && core::RgbaColor::parse_hex(s.icon_recolor_hex, c)) return c;
+    }
+    return vm_.env().active_theme().colors.accent;
+}
+
 void MainWindow::reset_drop_indicator() {
     external_drop_row_ = kNoExternalDropRow;
-    vm_.drop_indicator().active = false;
+    auto& di = vm_.drop_indicator();
+    di.active = false;
+    di.is_pin_target = false;
+    dwell_row_ = -1;
+    dwell_fired_ = false;
+    KillTimer(hwnd_, TIMER_DWELL);
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
@@ -1294,6 +1563,7 @@ void MainWindow::render_frame() {
     }
     render_view_dropdown(sz.width, sz.height);
     render_filter_dropdown(sz.width, sz.height);
+    render_sort_menu(sz.width, sz.height);
     if (vm_.is_context_menu_open()) {
         render_context_menu(sz.width, sz.height);
     }
@@ -1328,22 +1598,72 @@ void MainWindow::render_frame() {
             }
             drow_br->Release();
         }
-        // Badge: target folder leaf + item count.
-        std::string badge = "Drop to copy " + std::to_string(di.item_count) + (di.item_count == 1 ? " item into " : " items into ");
-        const std::string leaf = core::PathUtils::file_name(di.target_folder.empty() ? vm_.focused_pane().current_path : di.target_folder);
-        badge += leaf.empty() ? std::string("here") : leaf;
-        const std::string badge_w_text = badge;
-        const float bw = std::min(360.0f, measure_text_width(fmt_small_, badge_w_text) + 28.0f);
-        const float bx = std::clamp(static_cast<float>(di.hover_x) + 16.0f, 6.0f, std::max(6.0f, sz.width - bw - 6.0f));
-        const float by = std::clamp(static_cast<float>(di.hover_y) + 18.0f, 6.0f, std::max(6.0f, sz.height - 34.0f));
-        const D2D1_RECT_F badge_r{bx, by, bx + bw, by + 28.0f};
-        ID2D1SolidColorBrush* b_br = nullptr;
-        if (rt_->CreateSolidColorBrush(to_d2d(th.colors.surface), &b_br) == S_OK && b_br) {
-            draw_rect_themed(rt_, b_br, th, badge_r, 4.0f, th.colors.surface, &th.colors.accent);
-            draw_vector_icon(b_br, "folder", badge_r.left + 7.0f, badge_r.top + 6.0f, 15.0f, th.colors.accent);
-            draw_utf8_text(rt_, fmt_small_, b_br, th.colors.text_primary, badge_w_text,
-                           {badge_r.left + 27.0f, badge_r.top, badge_r.right - 6.0f, badge_r.bottom});
-            b_br->Release();
+        // §18: glow the Pinned sidebar group header while hovering it with folders.
+        if (di.is_pin_target) {
+            const size_t pin_gi = pinned_sidebar_group_index();
+            ID2D1SolidColorBrush* glow = nullptr;
+            if (pin_gi != static_cast<size_t>(-1) && rt_->CreateSolidColorBrush(to_d2d(th.colors.accent), &glow) == S_OK && glow) {
+                for (const auto& zone : hit_zones_) {
+                    if (zone.kind != HitZone::Kind::SidebarGroupToggle || static_cast<size_t>(zone.index) != pin_gi) continue;
+                    const D2D1_RECT_F gr{zone.x + 2.0f, zone.y - 1.0f, zone.x + zone.w - 2.0f, zone.y + zone.h + 1.0f};
+                    rt_->DrawRectangle(gr, glow, 1.6f);
+                    break;
+                }
+                glow->Release();
+            }
+        }
+        // §5 (v0.0.6): ghost card following the cursor — big action line, muted target line,
+        // accent icon chip, and a dwell progress bar that fills while hovering a folder row.
+        std::string line1, line2, icon = "folder";
+        if (di.is_pin_target) {
+            line1 = "Pin " + std::to_string(di.item_count) + (di.item_count == 1 ? " item" : " items") + " to Quick Access";
+            line2 = "Release to pin the folder(s)";
+            icon  = "pin";
+        } else {
+            const std::string target = di.target_folder.empty() ? vm_.focused_pane().current_path : di.target_folder;
+            const std::string target_leaf = core::PathUtils::file_name(target);
+            line1 = "Copy " + std::to_string(di.item_count) + (di.item_count == 1 ? " item" : " items") +
+                    (target_leaf.empty() ? std::string(" here") : std::string(" into ") + target_leaf);
+            line2 = target.empty() ? std::string("here") : target;
+            icon  = dwell_row_ >= 0 ? "folder-open" : "folder";
+            if (dwell_row_ >= 0 && !dwell_fired_) {
+                const auto held_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - dwell_since_).count();
+                if (held_ms >= 620) { line1 = std::string("Open ") + target_leaf + "\u2026"; }
+            }
+        }
+        if (line2.size() > 46) line2 = "\u2026" + line2.substr(line2.size() - 45);
+        const float card_w = std::min(340.0f, std::max(measure_text_width(fmt_bold_, line1), measure_text_width(fmt_small_, line2)) + 58.0f);
+        const float card_h = 52.0f;
+        const float bx = std::clamp(static_cast<float>(di.hover_x) + 18.0f, 6.0f, std::max(6.0f, sz.width - card_w - 6.0f));
+        const float by = std::clamp(static_cast<float>(di.hover_y) + 20.0f, 6.0f, std::max(6.0f, sz.height - card_h - 6.0f));
+        const D2D1_RECT_F card{bx, by, bx + card_w, by + card_h};
+        ID2D1SolidColorBrush* c_br = nullptr;
+        if (rt_->CreateSolidColorBrush(to_d2d(th.colors.surface), &c_br) == S_OK && c_br) {
+            draw_rect_themed(rt_, c_br, th, card, 7.0f, th.colors.surface, &th.colors.accent);
+            // accent icon chip
+            const D2D1_RECT_F chip{card.left + 8.0f, card.top + 9.0f, card.left + 42.0f, card.top + 43.0f};
+            c_br->SetColor(to_d2d(th.colors.accent));
+            rt_->FillRectangle(chip, c_br);
+            draw_vector_icon(c_br, icon, chip.left + 4.5f, chip.top + 4.5f, 25.0f, th.colors.background);
+            // two-line label
+            draw_utf8_text(rt_, fmt_bold_, c_br, th.colors.text_primary, line1,
+                           {card.left + 52.0f, card.top + 6.0f, card.right - 8.0f, card.top + 24.0f});
+            draw_utf8_text(rt_, fmt_small_, c_br, th.colors.text_muted, line2,
+                           {card.left + 52.0f, card.top + 24.0f, card.right - 8.0f, card.top + 44.0f});
+            // dwell progress bar along the bottom edge while hovering a folder row
+            if (dwell_row_ >= 0 && !dwell_fired_) {
+                const auto held = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - dwell_since_).count();
+                const float frac = std::clamp(static_cast<float>(held) / 750.0f, 0.0f, 1.0f);
+                if (frac > 0.03f) {
+                    c_br->SetColor(to_d2d(th.colors.accent));
+                    const D2D1_RECT_F bar{card.left + 3.0f, card.bottom - 4.5f,
+                                          card.left + 3.0f + (card.right - card.left - 6.0f) * frac, card.bottom - 1.5f};
+                    rt_->FillRectangle(bar, c_br);
+                }
+            }
+            c_br->Release();
         }
     }
 
@@ -1650,7 +1970,17 @@ void MainWindow::render_nav_toolbar(float width, float y, float h) {
     }
     draw_icon_btn("dual_pane",    HitZone::Kind::DualPaneButton, vm_.is_dual_pane());
     draw_icon_btn("filter",       HitZone::Kind::FilterDropdownBtn, filter_dropdown_open_);
-    draw_icon_btn("sizes",        HitZone::Kind::SizesToggleBtn, focused_now.folder_sizes_view);
+    {
+        const float ux0 = ux;
+        const D2D1_RECT_F rr{ux0, y + 6.0f, ux0 + 34.0f, y + h - 6.0f};
+        const bool hov = (mouse_x_ >= rr.left && mouse_x_ <= rr.right && mouse_y_ >= rr.top && mouse_y_ <= rr.bottom);
+        const core::RgbaColor fill = sort_menu_open_ ? th.colors.selection_bg : (hov ? th.colors.hover_bg : th.colors.surface);
+        draw_rect_themed(rt_, br, th, rr, th.metrics.button_radius, fill, sort_menu_open_ ? &th.colors.accent : &th.colors.border);
+        draw_vector_icon(br, "sort", rr.left + 9.0f, rr.top + (rr.bottom - rr.top - 16.0f) * 0.5f, 16.0f, th.colors.text_primary);
+        hit_zones_.push_back({HitZone::Kind::SortMenuBtn, rr.left, rr.top, 34.0f, rr.bottom - rr.top, 0, {}, false, 0});
+        sort_btn_rect_ = SortBtnRect{rr.left, rr.top, rr.right, rr.bottom};
+        ux = ux0 + 38.0f;
+    }
     draw_icon_btn("panel_right",  HitZone::Kind::PanelToggleBtn, vm_.env().settings().show_preview_pane);
     draw_icon_btn("gear",         HitZone::Kind::SettingsButton, false);
 
@@ -1692,7 +2022,7 @@ void MainWindow::render_sidebar(float x, float y, float w, float h) {
             }
 
             draw_vector_icon(br, node.icon, nr.left + 8.0f, nr.top + 6.0f, 14.0f,
-                             active ? th.colors.accent : th.colors.text_secondary);
+                             file_icon_tint(active ? th.colors.accent : th.colors.text_secondary));
             draw_utf8_text(rt_, active ? fmt_bold_ : fmt_body_, br, th.colors.text_primary,
                            node.label, {nr.left + 28.0f, nr.top + 2.0f, nr.right - 8.0f, nr.top + 24.0f});
 
@@ -1743,7 +2073,7 @@ void MainWindow::render_home_view(float x, float y, float w, float h) {
         }
         const D2D1_RECT_F card{cx, cy, cx + cw, cy + ch};
         draw_rect_themed(rt_, br, th, card, th.metrics.corner_radius, th.colors.surface, &th.colors.border);
-        draw_vector_icon(br, q.icon, card.left + 12.0f, card.top + 11.0f, 15.0f, th.colors.accent);
+        draw_vector_icon(br, q.icon, card.left + 12.0f, card.top + 11.0f, 15.0f, file_icon_tint(th.colors.accent));
         draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, q.label, {card.left + 33.0f, card.top + 6.0f, card.right - 8.0f, card.top + 30.0f});
         draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, q.is_cloud ? "Cloud Folder" : "Known Folder",
                        {card.left + 33.0f, card.top + 28.0f, card.right - 8.0f, card.bottom - 4.0f});
@@ -1792,7 +2122,7 @@ void MainWindow::render_home_view(float x, float y, float w, float h) {
             const auto& rf = vm_.env().settings().recent_folders[i];
             const D2D1_RECT_F rr{x + 24.0f, cy, x + w - 24.0f, cy + 26.0f};
             draw_rect_themed(rt_, br, th, rr, 4.0f, th.colors.surface);
-            draw_vector_icon(br, "folder", rr.left + 10.0f, rr.top + 5.0f, 15.0f, th.colors.accent);
+            draw_vector_icon(br, "folder", rr.left + 10.0f, rr.top + 5.0f, 15.0f, file_icon_tint(th.colors.accent));
             draw_utf8_text(rt_, fmt_body_, br, th.colors.text_primary, rf, {rr.left + 32.0f, rr.top, rr.right - 12.0f, rr.bottom});
             hit_zones_.push_back({HitZone::Kind::HomeCard, rr.left, rr.top, rr.right - rr.left, 26.0f, i, rf, false, 0});
             cy += 30.0f;
@@ -1898,12 +2228,12 @@ void MainWindow::render_pane(vm::TabState& pane, bool is_right_pane, float x, fl
                 draw_bgra_bitmap(thumb_bmp, {rrect.left + (rw - 56.0f) * 0.5f, rrect.top + 6.0f, rrect.left + (rw + 56.0f) * 0.5f, rrect.top + 62.0f});
             } else {
                 shell::RgbaIconBitmap large_ico;
-                if (vm_.thumbnails().get_icon_fast_or_async(entry.full_path, entry.is_directory, true, vm_.env().settings().icon_set, th.colors.accent, large_ico) && large_ico.width > 0) {
+                if (vm_.thumbnails().get_icon_fast_or_async(entry.full_path, entry.is_directory, true, vm_.env().settings().icon_set, file_icon_tint(th.colors.accent), large_ico, vm_.env().settings().icon_recolor_enabled) && large_ico.width > 0) {
                     draw_bgra_bitmap(large_ico, {rrect.left + (rw - 44.0f) * 0.5f, rrect.top + 10.0f, rrect.left + (rw + 44.0f) * 0.5f, rrect.top + 54.0f});
                 } else {
                     draw_vector_icon(br, entry.is_directory ? "folder" : "file",
                                      rrect.left + (rw - 30.0f) * 0.5f, rrect.top + 16.0f, 30.0f,
-                                     entry.is_directory ? th.colors.accent : th.colors.text_secondary);
+                                     file_icon_tint(entry.is_directory ? th.colors.accent : th.colors.text_secondary));
                 }
             }
 
@@ -1929,13 +2259,13 @@ void MainWindow::render_pane(vm::TabState& pane, bool is_right_pane, float x, fl
         } else {
             // Details / List view: real cached BGRA shell icon + overlays (`SHGFI_ADDOVERLAYS`) — zero emoji!
             shell::RgbaIconBitmap ico;
-            if (vm_.thumbnails().get_icon_fast_or_async(entry.full_path, entry.is_directory, false, vm_.env().settings().icon_set, th.colors.accent, ico) && ico.width > 0) {
+            if (vm_.thumbnails().get_icon_fast_or_async(entry.full_path, entry.is_directory, false, vm_.env().settings().icon_set, file_icon_tint(th.colors.accent), ico, vm_.env().settings().icon_recolor_enabled) && ico.width > 0) {
                 const float iy = rrect.top + (row_h - 16.0f) * 0.5f;
                 draw_bgra_bitmap(ico, {x + 12.0f, iy, x + 28.0f, iy + 16.0f});
             } else {
                 draw_vector_icon(br, entry.is_directory ? "folder" : "file",
                                  x + 12.0f, rrect.top + (row_h - 15.0f) * 0.5f, 15.0f,
-                                 entry.is_directory ? th.colors.accent : th.colors.text_secondary);
+                                 file_icon_tint(entry.is_directory ? th.colors.accent : th.colors.text_secondary));
             }
 
             const auto eff_cols2 = effective_columns(pane);
@@ -1944,6 +2274,7 @@ void MainWindow::render_pane(vm::TabState& pane, bool is_right_pane, float x, fl
                 if (!col.visible) continue;
                 std::string cell;
                 float text_pad = 0.0f;
+                const bool renaming_this = (col.id == "name") && pane.is_renaming && pane.rename_index == idx;
                 if (col.id == "name") {
                     text_pad = 22.0f;
                     std::string dn = entry.name;
@@ -1951,9 +2282,7 @@ void MainWindow::render_pane(vm::TabState& pane, bool is_right_pane, float x, fl
                         const size_t dot = dn.find_last_of('.');
                         if (dot != std::string::npos && dot > 0) dn = dn.substr(0, dot);
                     }
-                    cell = (pane.is_renaming && pane.rename_index == idx)
-                        ? (pane.rename_buffer + "|")
-                        : dn;
+                    cell = dn;
                 } else if (col.id == "size") cell = entry.formatted_size();
                 else if (col.id == "type") cell = entry.type_label;
                 else if (col.id == "modified") cell = entry.formatted_modified();
@@ -1972,10 +2301,35 @@ void MainWindow::render_pane(vm::TabState& pane, bool is_right_pane, float x, fl
                     cell = vm_.plugin_host().compute_column_cell(col.id, entry.full_path, entry.is_directory);
                 }
 
-                draw_utf8_text(
-                    rt_, (col.id == "name") ? fmt_body_ : fmt_small_, br,
-                    (col.id == "name") ? th.colors.text_primary : th.colors.text_secondary,
-                    cell, {col_x + text_pad, rrect.top, col_x + col.width - 8.0f, rrect.bottom});
+                if (renaming_this) {
+                    // §2 (v0.0.6): real single-line editor — selection highlight + caret, codepoint-safe.
+                    const float tx0 = col_x + text_pad, tx1 = col_x + col.width - 8.0f;
+                    const float ty0 = rrect.top + 2.0f, ty1 = rrect.bottom - 2.0f;
+                    draw_rect_themed(rt_, br, th, {tx0 - 4.0f, ty0, tx1, ty1}, 3.0f, th.colors.surface_alt, &th.colors.accent);
+                    const std::string& buf = pane.rename_buffer;
+                    const size_t cur = std::min(pane.rename_cursor, buf.size());
+                    const size_t anchor = pane.rename_sel_anchor;
+                    const bool has_sel = anchor != SIZE_MAX && anchor != cur;
+                    size_t sel_a = 0, sel_b = 0;
+                    if (has_sel) { sel_a = std::min(anchor, cur); sel_b = std::max(anchor, cur); }
+                    const float pre_w = measure_text_width(fmt_body_, std::string_view(buf).substr(0, cur));
+                    if (has_sel) {
+                        const float sx0 = tx0 + measure_text_width(fmt_body_, std::string_view(buf).substr(0, sel_a));
+                        const float sx1 = tx0 + measure_text_width(fmt_body_, std::string_view(buf).substr(0, sel_b));
+                        br->SetColor(to_d2d(th.colors.selection_bg));
+                        rt_->FillRectangle({sx0, ty0 + 2.0f, std::min(sx1, tx1), ty1 - 2.0f}, br);
+                    }
+                    draw_utf8_text(rt_, fmt_body_, br, th.colors.text_primary, buf, {tx0, ty0, tx1, ty1});
+                    const float caret_x = std::min(tx0 + pre_w, tx1 - 2.0f);
+                    br->SetColor(to_d2d(th.colors.accent));
+                    rt_->DrawLine({caret_x, ty0 + 2.0f}, {caret_x, ty1 - 2.0f}, br, 1.6f);
+                    rename_cell_rect_ = RenameCellRect{tx0, rrect.top, tx1, rrect.bottom};
+                } else {
+                    draw_utf8_text(
+                        rt_, (col.id == "name") ? fmt_body_ : fmt_small_, br,
+                        (col.id == "name") ? th.colors.text_primary : th.colors.text_secondary,
+                        cell, {col_x + text_pad, rrect.top, col_x + col.width - 8.0f, rrect.bottom});
+                }
                 col_x += col.width;
                 if (pane.view_mode == core::ViewMode::List) break;
             }
@@ -1989,7 +2343,18 @@ void MainWindow::render_pane(vm::TabState& pane, bool is_right_pane, float x, fl
         const float thumb_h = std::max(24.0f, list_h * ratio);
         const float max_scroll = slice.total_content_height_px - list_h;
         const float thumb_y = list_y + (pane.scroll_y / max_scroll) * (list_h - thumb_h);
-        draw_rect_themed(rt_, br, th, {x + w - 7.0f, thumb_y, x + w - 2.0f, thumb_y + thumb_h}, 3.0f, th.colors.text_muted);
+        // §12 (v0.0.6): the scroller is grabbable now — generous 12px hit zones + track page-jump.
+        const bool sb_hov = (mouse_x_ >= x + w - 13.0f && mouse_x_ <= x + w && mouse_y_ >= thumb_y && mouse_y_ <= thumb_y + thumb_h);
+        if (scrollbar_drag_ || sb_hov) {
+            draw_rect_themed(rt_, br, th, {x + w - 8.0f, thumb_y, x + w - 2.0f, thumb_y + thumb_h}, 3.0f, th.colors.accent);
+        } else {
+            draw_rect_themed(rt_, br, th, {x + w - 7.0f, thumb_y, x + w - 2.0f, thumb_y + thumb_h}, 3.0f, th.colors.text_muted);
+        }
+        const size_t sb_idx = is_right_pane ? 1u : 0u;
+        hit_zones_.push_back({HitZone::Kind::ScrollThumb, x + w - 13.0f, thumb_y, 13.0f, thumb_h, sb_idx, {}, is_right_pane, 0});
+        hit_zones_.push_back({HitZone::Kind::ScrollTrackBtn, x + w - 13.0f, list_y, 13.0f, thumb_y - list_y, sb_idx, "up", is_right_pane, 0});
+        hit_zones_.push_back({HitZone::Kind::ScrollTrackBtn, x + w - 13.0f, thumb_y + thumb_h, 13.0f, (list_y + list_h) - (thumb_y + thumb_h), sb_idx, "down", is_right_pane, 0});
+        scroll_metrics_[sb_idx] = ScrollMetrics{list_y, list_h, slice.total_content_height_px, thumb_h, max_scroll, x + w - 13.0f};
     }
 
     rt_->PopAxisAlignedClip();
@@ -2290,6 +2655,27 @@ void MainWindow::render_quick_view_popup(float win_w, float win_h) {
                            "Use the play button below to listen.",
                            {stage.left + 18.0f, stage.top + 70.0f, stage.right - 18.0f, stage.top + 96.0f});
         }
+    } else if (qv.data.type == core::PreviewType::Folder) {
+        // §16 (v0.0.6): Quick View on a folder shows the tree inside it (scrollable with the wheel).
+        const auto& lines = qv.data.archive_entries;
+        const int start_i = std::max(0, qv.text_scroll_line);
+        float ly = stage.top + 10.0f;
+        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, "Folder contents",
+                       {stage.left + 12.0f, ly, stage.right - 12.0f, ly + 22.0f});
+        ly += 26.0f;
+        const float line_h = 16.5f;
+        for (size_t i = static_cast<size_t>(start_i); i < lines.size() && ly + line_h < stage.bottom - 44.0f; ++i, ly += line_h) {
+            const bool is_dir = lines[i].compare(0, 6, "[dir] ") == 0 || lines[i].compare(7, 6, "[dir] ") == 0;
+            draw_utf8_text(rt_, fmt_small_, br, is_dir ? th.colors.accent : th.colors.text_secondary,
+                           lines[i], {stage.left + 12.0f, ly, stage.right - 12.0f, ly + line_h});
+        }
+        float my = stage.bottom - 44.0f;
+        for (const auto& [k, v] : qv.data.metadata_kv) {
+            if (my + 16.0f > stage.bottom - 6.0f) break;
+            draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, k + ":  " + v,
+                           {stage.left + 12.0f, my, stage.right - 12.0f, my + 16.0f});
+            my += 16.5f;
+        }
     } else if (qv.data.type == core::PreviewType::Archive) {
         float ay = stage.top + 10.0f;
         draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, "Archive contents",
@@ -2374,9 +2760,66 @@ void MainWindow::render_quick_view_popup(float win_w, float win_h) {
             ly += 21.0f;
         }
     } else {
-        draw_utf8_text(rt_, fmt_mono_, br, th.colors.text_primary,
-                       qv.data.text_body.empty() ? "No inline text preview available for this binary file." : qv.data.text_body.substr(0, 4000),
-                       {stage.left + 10.0f, stage.top + 8.0f, stage.right - 10.0f, stage.bottom - 8.0f});
+        // §17 (v0.0.6): scrollable + selectable mono text (mouse wheel scrolls; drag selects; Ctrl+C copies).
+        const auto& lines = qv.data.text_lines;
+        if (lines.empty()) {
+            draw_utf8_text(rt_, fmt_body_, br, th.colors.text_muted,
+                           "No inline text preview available for this file.",
+                           {stage.left + 10.0f, stage.top + 8.0f, stage.right - 10.0f, stage.bottom - 8.0f});
+        } else {
+            const float char_w = std::max(1.0f, measure_text_width(fmt_mono_, "0"));
+            const float line_h = 17.0f;
+            const float tx0 = stage.left + 10.0f, ty0 = stage.top + 8.0f;
+            qv_text_stage_ = QVTextStage{stage.left, stage.top, stage.right, stage.bottom};   // §17: remember the stage rect for hit-testing / selection during drag
+            const size_t vis = static_cast<size_t>(std::max(1.0f, (stage.bottom - 8.0f - ty0) / line_h));
+            const size_t total = lines.size();
+            const size_t max_start = total > vis ? total - vis : 0;
+            const size_t start = std::min<size_t>(static_cast<size_t>(std::max(0, qv.text_scroll_line)), max_start);
+            const size_t end = std::min(total, start + vis);
+            const size_t sel_a = (qv.text_sel_anchor == SIZE_MAX) ? SIZE_MAX : std::min(qv.text_sel_anchor, qv.text_sel_cursor);
+            const size_t sel_b = (qv.text_sel_anchor == SIZE_MAX) ? 0 : std::max(qv.text_sel_anchor, qv.text_sel_cursor);
+            rt_->PushAxisAlignedClip(stage, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            float ly = ty0;
+            size_t off = qv_line_offset(lines, start);
+            for (size_t i = start; i < end; ++i, ly += line_h) {
+                const std::string& ln = lines[i];
+                const size_t ls = off, le = off + ln.size();
+                if (sel_a != SIZE_MAX && sel_b > sel_a && sel_b > ls && sel_a < le) {
+                    const size_t fa = std::max(sel_a, ls), fb = std::min(sel_b, le);
+                    const size_t ca = qv_cp_count(std::string_view(ln).substr(0, fa - ls));
+                    const size_t cb = qv_cp_count(std::string_view(ln).substr(0, fb - ls));
+                    br->SetColor(to_d2d(th.colors.selection_bg));
+                    rt_->FillRectangle({tx0 + ca * char_w, ly, tx0 + cb * char_w, ly + line_h}, br);
+                }
+                draw_utf8_text(rt_, fmt_mono_, br, th.colors.text_primary, ln, {tx0, ly, stage.right - 10.0f, ly + line_h});
+                off = le + 1; // join newline
+            }
+            // caret at the selection anchor (collapsed selection = both equal)
+            if (sel_a != SIZE_MAX && sel_a == sel_b) {
+                size_t li = 0, lo2 = 0;
+                while (li < lines.size()) {
+                    const size_t ln_end = lo2 + lines[li].size() + 1;
+                    if (sel_a < ln_end) break;
+                    lo2 = ln_end; ++li;
+                }
+                if (li >= start && li < end) {
+                    const size_t col_bytes = sel_a - lo2;
+                    const size_t col_cp = qv_cp_count(std::string_view(lines[li]).substr(0, col_bytes));
+                    const float cx = std::min(tx0 + col_cp * char_w, stage.right - 4.0f);
+                    br->SetColor(to_d2d(th.colors.accent));
+                    rt_->DrawLine({cx, ty0 + (li - start) * line_h + 1.5f}, {cx, ty0 + (li - start) * line_h + line_h - 1.5f}, br, 1.6f);
+                }
+            }
+            rt_->PopAxisAlignedClip();
+            // thin scrollbar thumb on the right edge
+            if (total > vis) {
+                const float sb_top = ty0, sb_h = stage.bottom - 8.0f - ty0;
+                const float thumb_h = std::max(16.0f, sb_h * (static_cast<float>(vis) / static_cast<float>(total)));
+                const float thumb_y = sb_top + (max_start == 0 ? 0.0f : (static_cast<float>(start) / static_cast<float>(max_start)) * (sb_h - thumb_h));
+                br->SetColor(to_d2d(th.colors.text_muted));
+                rt_->FillRectangle({stage.right - 4.5f, thumb_y, stage.right - 2.0f, thumb_y + thumb_h}, br);
+            }
+        }
     }
 
     rt_->PopAxisAlignedClip();
@@ -2559,6 +3002,113 @@ void MainWindow::render_filter_dropdown(float win_w, float win_h) {
     br->Release();
 }
 
+void MainWindow::render_sort_menu(float win_w, float win_h) {
+    if (!sort_menu_open_) return;
+    const auto& th = vm_.env().active_theme();
+    ID2D1SolidColorBrush* br = nullptr;
+    rt_->CreateSolidColorBrush(to_d2d(th.colors.menu_bg), &br);
+    if (!br) return;
+
+    const auto& pane = vm_.focused_pane();
+    static const char* kSortCols[] = {"name", "size", "type", "modified", "created"};
+    static const char* kSortLbls[] = {"Name", "Size", "Type", "Date Modified", "Date Created"};
+    struct ColToggle { const char* id; const char* title; };
+    static const ColToggle kCols[] = {
+        {"size",       "Size"},
+        {"type",       "Type"},
+        {"modified",   "Date modified"},
+        {"created",    "Date created"},
+        {"attributes", "Attributes"},
+        {"extension",  "Extension"},
+        {"path",       "Path / Location"},
+    };
+    const size_t n_sort = std::size(kSortCols);
+    const size_t n_cols = std::size(kCols);
+    const float item_h = 26.0f * density_scale(), pad = 6.0f, hdr_h = 19.0f;
+    const float mw = 226.0f;
+    const float mh = pad * 2.0f + hdr_h + n_sort * item_h + 8.0f + hdr_h + n_cols * item_h + 8.0f + item_h;
+    const float kToolbarH = 44.0f * density_scale();
+    float mx = sort_btn_rect_.right > 0.0f ? (sort_btn_rect_.left - mw + 34.0f) : (win_w - mw - 8.0f);
+    mx = std::clamp(mx, 6.0f, std::max(6.0f, win_w - mw - 6.0f));
+    const float my = std::max(40.0f, cap_bar_h_ + kToolbarH + 2.0f);
+
+    draw_rect_themed(rt_, br, th, {mx, my, mx + mw, my + mh}, th.metrics.menu_radius, th.colors.menu_bg, &th.colors.border);
+    float iy = my + pad;
+    auto draw_header = [&](const char* t) {
+        draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, t, {mx + 12.0f, iy, mx + mw - 12.0f, iy + hdr_h});
+        iy += hdr_h;
+    };
+    const std::string cur_sort = pane.sort_spec.column_id;
+    const bool asc = pane.sort_spec.ascending;
+    draw_header("Sort by");
+    for (size_t i = 0; i < n_sort; ++i) {
+        const D2D1_RECT_F ir{mx + 4.0f, iy, mx + mw - 4.0f, iy + item_h - 2.0f};
+        const bool sel = (cur_sort == kSortCols[i]);
+        const bool hov = (mouse_x_ >= ir.left && mouse_x_ <= ir.right && mouse_y_ >= ir.top && mouse_y_ <= ir.bottom);
+        if (sel || hov) draw_rect_themed(rt_, br, th, ir, 3.0f, sel ? th.colors.selection_bg : th.colors.menu_hover);
+        // radio dot
+        const D2D1_ELLIPSE dot{{ir.left + 12.0f, (ir.top + ir.bottom) * 0.5f}, 4.5f, 4.5f};
+        if (sel) {
+            br->SetColor(to_d2d(th.colors.accent));
+            rt_->FillEllipse(dot, br);
+        } else {
+            br->SetColor(to_d2d(th.colors.border));
+            rt_->DrawEllipse(dot, br, 1.5f);
+        }
+        draw_utf8_text(rt_, sel ? fmt_bold_ : fmt_body_, br, sel ? th.colors.accent : th.colors.text_primary,
+                       kSortLbls[i], {ir.left + 26.0f, ir.top, ir.right - 30.0f, ir.bottom});
+        if (sel) {
+            draw_utf8_text(rt_, fmt_bold_, br, th.colors.accent, asc ? "↑" : "↓",
+                           {ir.right - 26.0f, ir.top, ir.right - 4.0f, ir.bottom});
+        }
+        hit_zones_.push_back({HitZone::Kind::SortMenuOption, ir.left, ir.top, ir.right - ir.left, ir.bottom - ir.top, i, kSortCols[i], false, 0});
+        iy += item_h;
+    }
+    // divider
+    iy += 2.0f;
+    br->SetColor(to_d2d(th.colors.border));
+    rt_->DrawLine({mx + 10.0f, iy + 2.0f}, {mx + mw - 10.0f, iy + 2.0f}, br, 1.0f);
+    iy += 8.0f;
+    draw_header("Columns");
+    for (size_t i = 0; i < n_cols; ++i) {
+        const D2D1_RECT_F ir{mx + 4.0f, iy, mx + mw - 4.0f, iy + item_h - 2.0f};
+        bool vis = false;
+        for (const auto& c : pane.columns) if (c.id == kCols[i].id) { vis = c.visible; break; }
+        const bool hov = (mouse_x_ >= ir.left && mouse_x_ <= ir.right && mouse_y_ >= ir.top && mouse_y_ <= ir.bottom);
+        if (hov) draw_rect_themed(rt_, br, th, ir, 3.0f, th.colors.menu_hover);
+        const D2D1_RECT_F box{ir.left + 6.0f, (ir.top + ir.bottom) * 0.5f - 5.0f, ir.left + 16.0f, (ir.top + ir.bottom) * 0.5f + 5.0f};
+        draw_rect_themed(rt_, br, th, box, 2.0f, vis ? th.colors.accent : th.colors.surface_alt, &th.colors.border);
+        if (vis) {
+            br->SetColor(to_d2d(core::RgbaColor{255, 255, 255, 255}));
+            rt_->DrawLine({box.left + 2.0f, box.top + 5.0f}, {box.left + 4.5f, box.bottom - 2.0f}, br, 1.6f);
+            rt_->DrawLine({box.left + 4.5f, box.bottom - 2.0f}, {box.right - 1.0f, box.top + 2.0f}, br, 1.6f);
+        }
+        draw_utf8_text(rt_, fmt_body_, br, th.colors.text_primary, kCols[i].title, {ir.left + 26.0f, ir.top, ir.right - 6.0f, ir.bottom});
+        hit_zones_.push_back({HitZone::Kind::ColumnToggleOption, ir.left, ir.top, ir.right - ir.left, ir.bottom - ir.top, i, kCols[i].id, false, 0});
+        iy += item_h;
+    }
+    iy += 2.0f;
+    br->SetColor(to_d2d(th.colors.border));
+    rt_->DrawLine({mx + 10.0f, iy + 2.0f}, {mx + mw - 10.0f, iy + 2.0f}, br, 1.0f);
+    iy += 8.0f;
+    {
+        const D2D1_RECT_F ir{mx + 4.0f, iy, mx + mw - 4.0f, iy + item_h - 2.0f};
+        const bool on = pane.folder_sizes_view;
+        const bool hov = (mouse_x_ >= ir.left && mouse_x_ <= ir.right && mouse_y_ >= ir.top && mouse_y_ <= ir.bottom);
+        if (hov) draw_rect_themed(rt_, br, th, ir, 3.0f, th.colors.menu_hover);
+        const D2D1_RECT_F box{ir.left + 6.0f, (ir.top + ir.bottom) * 0.5f - 5.0f, ir.left + 16.0f, (ir.top + ir.bottom) * 0.5f + 5.0f};
+        draw_rect_themed(rt_, br, th, box, 2.0f, on ? th.colors.accent : th.colors.surface_alt, &th.colors.border);
+        if (on) {
+            br->SetColor(to_d2d(core::RgbaColor{255, 255, 255, 255}));
+            rt_->DrawLine({box.left + 2.0f, box.top + 5.0f}, {box.left + 4.5f, box.bottom - 2.0f}, br, 1.6f);
+            rt_->DrawLine({box.left + 4.5f, box.bottom - 2.0f}, {box.right - 1.0f, box.top + 2.0f}, br, 1.6f);
+        }
+        draw_utf8_text(rt_, fmt_body_, br, th.colors.text_primary, "Folder size bars", {ir.left + 26.0f, ir.top, ir.right - 6.0f, ir.bottom});
+        hit_zones_.push_back({HitZone::Kind::FolderSizesMenuOption, ir.left, ir.top, ir.right - ir.left, ir.bottom - ir.top, 0, {}, false, 0});
+    }
+    br->Release();
+}
+
 void MainWindow::render_context_menu(float win_w, float win_h) {
     const auto& th = vm_.env().active_theme();
     const auto& menu = vm_.open_context_menu_model();
@@ -2628,8 +3178,8 @@ void MainWindow::render_context_menu(float win_w, float win_h) {
                            it.label, label_rect);
             rt_->PopAxisAlignedClip();
 
-            if (!it.children.empty()) {
-                // Submenu chevron '>'
+            if (!it.children.empty() || it.has_lazy_submenu) {
+                // Submenu chevron '>' (§7: also shown while a lazy native submenu is still collapsed)
                 draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_secondary, ">",
                                {ir.right - 20.0f, ir.top, ir.right - 6.0f, ir.bottom});
             } else if (!it.shortcut_hint.empty()) {
@@ -2825,7 +3375,17 @@ void MainWindow::render_settings_window(ID2D1SolidColorBrush* br, float win_w, f
                        {te_btn.left + 12.0f, te_btn.top, te_btn.right - 4.0f, te_btn.bottom});
         hit_zones_.push_back({HitZone::Kind::SettingsActionBtn, te_btn.left, te_btn.top, 170.0f, 32.0f, 0, "open_theme_editor", false, 0});
         cy += 64.0f;
-        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, "Hand-Crafted Theme Gallery (16 Built-in Themes)", {body.left, cy, body.right, cy + 24.0f});
+        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary,
+                       "Theme Gallery  (" + std::to_string(vm_.env().themes().size()) + " palettes)", {body.left, cy, body.right - 150.0f, cy + 24.0f});
+        {   // §8 (v0.0.6): refresh button — picks up user themes dropped into expstrap/data/themes/
+            const D2D1_RECT_F rf{body.right - 146.0f, cy - 2.0f, body.right - 8.0f, cy + 26.0f};
+            draw_rect_themed(rt_, br, th, rf, 4.0f, th.colors.surface_alt, &th.colors.border);
+            draw_utf8_text(rt_, fmt_small_, br, th.colors.text_primary, "Refresh Themes", {rf.left + 10.0f, rf.top, rf.right - 4.0f, rf.bottom});
+            hit_zones_.push_back({HitZone::Kind::SettingsActionBtn, rf.left, rf.top, rf.right - rf.left, rf.bottom - rf.top, 0, "appearance_refresh_themes", false, 0});
+        }
+        if (!sui.banner_note.empty()) {
+            draw_utf8_text(rt_, fmt_small_, br, th.colors.accent, sui.banner_note, {body.left, cy + 2.0f, body.right - 160.0f, cy + 22.0f});
+        }
         cy += 28.0f;
         // §6 (v0.0.6): ONE Adaptive submenu — Light & Dark (and Auto) are all derived from YOUR seed
         // color; there are no corporate preset pairs. Pick the seed via Adaptive Theme Seed Color or
@@ -2929,20 +3489,53 @@ void MainWindow::render_settings_window(ID2D1SolidColorBrush* br, float win_w, f
         cy += 44.0f;
 
         const auto& upd = vm_.update_ui();
-        const D2D1_RECT_F ucard{body.left, cy, body.right - 8.0f, cy + 132.0f};
+        const std::string ch = vm_.env().settings().update_channel;   // "stable" | "prerelease"
+        const bool pre_ch = (ch == "prerelease");
+        const D2D1_RECT_F ucard{body.left, cy, body.right - 8.0f, cy + 168.0f};
         draw_rect_themed(rt_, br, th, ucard, 5.0f, th.colors.surface_alt, &th.colors.accent);
         draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, "Updates",
-                       {ucard.left + 14.0f, ucard.top + 10.0f, ucard.right - 14.0f, ucard.top + 32.0f});
+                       {ucard.left + 14.0f, ucard.top + 10.0f, ucard.left + 120.0f, ucard.top + 32.0f});
+        // §8 (v0.0.6): update channel — Stable (Latest release only) vs Pre-release (unstable builds too).
+        {
+            const float pill_w = 108.0f, pill_h = 24.0f, pill_gap = 6.0f;
+            const float py0 = ucard.top + 12.0f;
+            const float pr_x = ucard.right - 14.0f - pill_w;
+            const float st_x = pr_x - pill_gap - pill_w;
+            struct Pill { const char* label; bool sel; const char* payload; };
+            const Pill pills[2] = {
+                {"Stable",     !pre_ch, "update_channel_stable"},
+                {"Pre-release", pre_ch, "update_channel_prerelease"},
+            };
+            const float xs[2] = {st_x, pr_x};
+            for (int i = 0; i < 2; ++i) {
+                const Pill& pl = pills[i];
+                const D2D1_RECT_F pr{xs[i], py0, xs[i] + pill_w, py0 + pill_h};
+                draw_rect_themed(rt_, br, th, pr, 12.0f, pl.sel ? th.colors.accent : th.colors.surface,
+                                 pl.sel ? nullptr : &th.colors.border);
+                draw_utf8_text(rt_, fmt_small_, br, pl.sel ? core::RgbaColor{255,255,255,255} : th.colors.text_secondary,
+                               pl.label, {pr.left + 8.0f, pr.top, pr.right - 8.0f, pr.bottom});
+                hit_zones_.push_back({HitZone::Kind::SettingsActionBtn, pr.left, pr.top, pill_w, pill_h, 0, pl.payload, false, 0});
+            }
+            draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, "update channel",
+                           {st_x - 110.0f, py0, st_x - 8.0f, py0 + pill_h});
+            if (pre_ch) {
+                draw_utf8_text(rt_, fmt_small_, br, th.colors.warning, "Pre-release channel: offers unstable builds (untested, may break).",
+                               {ucard.left + 14.0f, ucard.top + 36.0f, ucard.right - 14.0f, ucard.top + 54.0f});
+            }
+        }
         std::string uset;
+        const float text_top = pre_ch ? 56.0f : 36.0f;
         switch (upd.phase) {
             case vm::UpdateUiState::Phase::Idle:
-                uset = "Check for the latest release on GitHub. Expired installs stay fully usable offline."; break;
+                uset = pre_ch ? "Check for the newest release (including pre-releases) on GitHub."
+                              : "Check for the latest release on GitHub. Expired installs stay fully usable offline."; break;
             case vm::UpdateUiState::Phase::Checking:
                 uset = "Checking for updates..."; break;
             case vm::UpdateUiState::Phase::UpToDate:
                 uset = "You are on the latest version (" + std::string(EXPSTRAP_VERSION) + ")."; break;
             case vm::UpdateUiState::Phase::Available:
-                uset = "expstrap " + upd.latest_version + " is available (you are on " + EXPSTRAP_VERSION + ")."; break;
+                uset = std::string(upd.available_is_prerelease ? "Pre-release available: expstrap " : "expstrap ") +
+                       upd.latest_version + " is available (you are on " + EXPSTRAP_VERSION + ")."; break;
             case vm::UpdateUiState::Phase::Downloading:
                 uset = "Downloading " + (upd.asset_name.empty() ? std::string("update") : upd.asset_name) +
                        "  " + std::to_string(static_cast<int>(upd.progress * 100.0f + 0.5f)) + "%"; break;
@@ -2952,16 +3545,16 @@ void MainWindow::render_settings_window(ID2D1SolidColorBrush* br, float win_w, f
                 uset = "Update check failed: " + (upd.error.empty() ? std::string("network error") : upd.error); break;
         }
         draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary, uset,
-                       {ucard.left + 14.0f, ucard.top + 34.0f, ucard.right - 14.0f, ucard.top + (upd.phase == vm::UpdateUiState::Phase::Downloading ? 56.0f : 76.0f)});
+                       {ucard.left + 14.0f, ucard.top + text_top, ucard.right - 14.0f, ucard.top + text_top + 26.0f});
         if (upd.phase == vm::UpdateUiState::Phase::Downloading) {
-            const D2D1_RECT_F track{ucard.left + 14.0f, ucard.top + 58.0f, ucard.right - 14.0f, ucard.top + 68.0f};
+            const D2D1_RECT_F track{ucard.left + 14.0f, ucard.top + text_top + 26.0f, ucard.right - 14.0f, ucard.top + text_top + 36.0f};
             draw_rect_themed(rt_, br, th, track, 5.0f, th.colors.surface);
             const float fill_w = (track.right - track.left) * std::clamp(upd.progress, 0.0f, 1.0f);
             if (fill_w > 0.0f) {
                 draw_rect_themed(rt_, br, th, {track.left, track.top, track.left + fill_w, track.bottom}, 5.0f, th.colors.accent);
             }
         }
-        const float btn_y = ucard.top + 78.0f;
+        const float btn_y = ucard.top + 112.0f;
         if (upd.phase == vm::UpdateUiState::Phase::Available) {
             const D2D1_RECT_F dl{ucard.left + 14.0f, btn_y, ucard.left + 196.0f, btn_y + 32.0f};
             draw_rect_themed(rt_, br, th, dl, 4.0f, th.colors.accent);
@@ -2993,7 +3586,7 @@ void MainWindow::render_settings_window(ID2D1SolidColorBrush* br, float win_w, f
                            {rel.left + 14.0f, rel.top, rel.right, rel.bottom});
             hit_zones_.push_back({HitZone::Kind::SettingsActionBtn, rel.left, rel.top, 132.0f, 32.0f, 0, "update_release_notes", false, 0});
         }
-        cy += 146.0f;
+        cy += 182.0f;
     }
 
     const core::AppSettings factory_defaults;
@@ -3032,6 +3625,28 @@ void MainWindow::render_settings_window(ID2D1SolidColorBrush* br, float win_w, f
             const std::string def_str = core::SettingsCatalog::format_value(factory_defaults, d.id);
             const float ctrl_inset = std::max(4.0f, row.bottom - row.top - 30.0f) * 0.5f;
             const D2D1_RECT_F ctrl{row.right - 196.0f, row.top + ctrl_inset, row.right - 68.0f, row.bottom - ctrl_inset};
+            if (d.kind == core::SettingControlKind::Text) {
+                // §1.5 inline free-text editor (e.g. Custom Icon Color): click to edit, Enter commits.
+                const bool editing_this = sui.editing_text_setting && sui.editing_setting_id == d.id;
+                const std::string shown = editing_this ? sui.editing_buffer : val_str;
+                draw_rect_themed(rt_, br, th, ctrl, 4.0f, th.colors.surface_alt,
+                                 editing_this ? &th.colors.accent : &th.colors.border);
+                draw_utf8_text(rt_, fmt_small_, br, shown.empty() ? th.colors.text_muted : th.colors.text_primary,
+                               (shown.empty() && !editing_this) ? std::string("(empty)") : shown,
+                               {ctrl.left + 8.0f, ctrl.top, ctrl.right - 6.0f, ctrl.bottom});
+                if (editing_this) {
+                    const float pre_w = measure_text_width(fmt_small_, shown);
+                    const float caret_x = std::min(ctrl.left + 8.0f + pre_w, ctrl.right - 2.5f);
+                    br->SetColor(to_d2d(th.colors.accent));
+                    rt_->DrawLine({caret_x, ctrl.top + 5.0f}, {caret_x, ctrl.bottom - 5.0f}, br, 1.5f);
+                }
+                hit_zones_.push_back({HitZone::Kind::SettingsCycleControl, ctrl.left, ctrl.top,
+                                      ctrl.right - ctrl.left, ctrl.bottom - ctrl.top, 0, d.id, false, 0});
+            } else if (d.kind == core::SettingControlKind::Action) {
+                // §1.5 informational row (About): plain right-aligned value, no dead control.
+                draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, val_str,
+                               {ctrl.left, ctrl.top, row.right - 10.0f, ctrl.bottom});
+            } else {
             const bool is_on = (d.kind == core::SettingControlKind::Toggle &&
                                 (val_str == "ON" || val_str.rfind("ON ", 0) == 0 || val_str == "On" || val_str == "true"));
             draw_rect_themed(rt_, br, th, ctrl, 4.0f, is_on ? th.colors.selection_bg : th.colors.surface_alt,
@@ -3041,6 +3656,7 @@ void MainWindow::render_settings_window(ID2D1SolidColorBrush* br, float win_w, f
             hit_zones_.push_back({
                 d.kind == core::SettingControlKind::Toggle ? HitZone::Kind::SettingsToggleControl : HitZone::Kind::SettingsCycleControl,
                 ctrl.left, ctrl.top, ctrl.right - ctrl.left, ctrl.bottom - ctrl.top, 0, d.id, false, 0});
+            }
             if (drop_desc && d.id == drop_desc->id) drop_anchor = ctrl;
 
             if (val_str != def_str) {
@@ -3294,9 +3910,8 @@ void MainWindow::render_active_overlay(float win_w, float win_h) {
             ry += 29.0f;
         }
     } else if (ov == vm::ActiveOverlay::ThemeEditor) {
-        // §6 (v0.0.6): REAL theme editor — simple mode derives a full OKLCH palette from one seed
-        // color; advanced mode edits every palette token live. Footer is pinned to the panel bottom;
-        // body height differs between modes.
+        // §6/§8 (v0.0.6): REMADE theme editor — segmented Simple/Advanced control, seed preset swatches,
+        // per-token color swatches in Advanced, a live mini-chrome preview and a pinned action footer.
         auto& te = vm_.theme_editor_ui();
         const auto& d   = te.draft;
         const auto& dc  = d.colors;
@@ -3304,189 +3919,244 @@ void MainWindow::render_active_overlay(float win_w, float win_h) {
         const float pw = 720.0f, ph = 600.0f;
         const float px = (win_w - pw) * 0.5f, py = (win_h - ph) * 0.5f;
         draw_rect_themed(rt_, br, th, {px, py, px + pw, py + ph}, th.metrics.corner_radius + 2.0f, th.colors.surface, &th.colors.border);
+        // Brand accent stripe along the left edge of the sheet
+        draw_rect_themed(rt_, br, th, {px, py + 10.0f, px + 4.0f, py + ph - 10.0f}, 2.0f, th.colors.accent);
 
+        // ---- Header: caption + title + X close ----
+        draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, "A P P E A R A N C E",
+                       {px + 20.0f, py + 10.0f, px + 300.0f, py + 24.0f});
         draw_utf8_text(rt_, fmt_title_, br, th.colors.text_primary, "Theme Editor",
-                       {px + 20.0f, py + 12.0f, px + 240.0f, py + 40.0f});
-
-        // X close (far right) + Simple | Advanced tab pills to its left
-        const D2D1_RECT_F x_btn{px + pw - 52.0f, py + 12.0f, px + pw - 16.0f, py + 12.0f + 26.0f};
+                       {px + 20.0f, py + 22.0f, px + 300.0f, py + 48.0f});
+        const D2D1_RECT_F x_btn{px + pw - 52.0f, py + 16.0f, px + pw - 16.0f, py + 16.0f + 26.0f};
         draw_rect_themed(rt_, br, th, x_btn, 4.0f, th.colors.surface_alt, &th.colors.border);
         draw_utf8_text(rt_, fmt_body_, br, th.colors.text_primary, "X",
                        {x_btn.left, x_btn.top, x_btn.right, x_btn.bottom});
         hit_zones_.push_back({HitZone::Kind::OverlayCloseBtn, x_btn.left, x_btn.top, 36.0f, 26.0f, 0, {}, false, 0});
 
-        const float tab_w = 96.0f, tab_h = 26.0f;
+        // ---- Segmented Simple | Advanced control ----
+        const D2D1_RECT_F seg{px + 20.0f, py + 54.0f, px + pw - 20.0f, py + 86.0f};
+        draw_rect_themed(rt_, br, th, seg, 7.0f, th.colors.surface_alt);
         for (int i = 0; i < 2; ++i) {
             const bool is_adv = (i == 1);
             const bool sel = (te.advanced == is_adv);
-            const D2D1_RECT_F tr{px + pw - 64.0f - tab_w * 2.0f + i * (tab_w + 6.0f), py + 12.0f,
-                                 px + pw - 64.0f - tab_w * 2.0f + i * (tab_w + 6.0f) + tab_w, py + 12.0f + tab_h};
-            draw_rect_themed(rt_, br, th, tr, 13.0f, sel ? th.colors.accent : th.colors.surface_alt,
-                             sel ? nullptr : &th.colors.border);
+            const float seg_w = (seg.right - seg.left - 8.0f) * 0.5f;
+            const D2D1_RECT_F half{seg.left + 4.0f + i * (seg_w + 0.0f), seg.top + 4.0f,
+                                   seg.left + 4.0f + i * seg_w + seg_w, seg.bottom - 4.0f};
+            if (sel) draw_rect_themed(rt_, br, th, half, 5.0f, th.colors.accent);
             draw_utf8_text(rt_, fmt_bold_, br, sel ? core::RgbaColor{255,255,255,255} : th.colors.text_secondary,
-                           is_adv ? "Advanced" : "Simple",
-                           {tr.left + 20.0f, tr.top, tr.right - 4.0f, tr.bottom});
-            hit_zones_.push_back({HitZone::Kind::EditorActionBtn, tr.left, tr.top, tab_w, tab_h, 0,
+                           is_adv ? "Advanced  —  edit every token" : "Simple  —  one seed color",
+                           {half.left + 12.0f, half.top, half.right - 12.0f, half.bottom});
+            hit_zones_.push_back({HitZone::Kind::EditorActionBtn, half.left, half.top, half.right - half.left, half.bottom - half.top, 0,
                                   is_adv ? "te_tab_advanced" : "te_tab_simple", false, 0});
         }
 
-        float cy = py + 46.0f;
+        float cy = py + 100.0f;
 
-        // ---- Theme name row (click to edit) ----
-        const D2D1_RECT_F name_row{px + 20.0f, cy, px + pw - 20.0f, cy + 34.0f};
+        // ---- Theme name (label above, input below) ----
+        draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, "THEME NAME",
+                       {px + 20.0f, cy, px + 240.0f, cy + 15.0f});
+        if (!te.draft.id.empty()) {
+            draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, "id: " + te.draft.id,
+                           {px + pw - 260.0f, cy, px + pw - 20.0f, cy + 15.0f});
+        }
+        cy += 17.0f;
+        const D2D1_RECT_F name_row{px + 20.0f, cy, px + pw - 20.0f, cy + 32.0f};
         draw_rect_themed(rt_, br, th, name_row, 4.0f, th.colors.input_bg, te.name_editing ? &th.colors.accent : &th.colors.border);
-        draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, "Name", {name_row.left + 10.0f, name_row.top + 1.0f, name_row.left + 60.0f, name_row.bottom});
         const std::string shown_name = te.name_editing ? (te.name_buffer + "|") : te.name_buffer;
         draw_utf8_text(rt_, fmt_body_, br, th.colors.text_primary, shown_name,
-                       {name_row.left + 62.0f, name_row.top, name_row.right - 10.0f, name_row.bottom});
-        hit_zones_.push_back({HitZone::Kind::EditorActionBtn, name_row.left, name_row.top, name_row.right - name_row.left, 34.0f, 0, "te_name_edit", false, 0});
-        cy += 42.0f;
+                       {name_row.left + 10.0f, name_row.top, name_row.right - 10.0f, name_row.bottom});
+        hit_zones_.push_back({HitZone::Kind::EditorActionBtn, name_row.left, name_row.top, name_row.right - name_row.left, 32.0f, 0, "te_name_edit", false, 0});
+        cy += 44.0f;
 
         if (!te.advanced) {
-            // ---- Simple mode: one seed color drives the whole OKLCH palette ----
-            draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary,
-                           "Pick ONE color — expstrap derives a harmonious light or dark palette from it (OKLCH).",
-                           {px + 20.0f, cy, px + pw - 20.0f, cy + 18.0f});
-            cy += 28.0f;
-
-            const D2D1_RECT_F seed_row{px + 20.0f, cy, px + 20.0f + 300.0f, cy + 36.0f};
+            // ================= SIMPLE MODE =================
+            draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, "PALETTE SEED  ( OKLCH )",
+                           {px + 20.0f, cy, px + 300.0f, cy + 15.0f});
+            cy += 17.0f;
+            // Quick-pick seed swatches — one click derives the palette instantly
+            float sx = px + 20.0f;
+            for (int i = 0; i < static_cast<int>(kThemeSeedPresets.size()); ++i) {
+                core::RgbaColor pc{217, 119, 6, 255};
+                core::RgbaColor::parse_hex(kThemeSeedPresets[i], pc);
+                const D2D1_RECT_F sw{sx, cy, sx + 30.0f, cy + 30.0f};
+                draw_rect_themed(rt_, br, th, sw, 5.0f, pc);
+                core::RgbaColor cur_seed{217, 119, 6, 255};
+                if (core::RgbaColor::parse_hex(te.seed_buffer, cur_seed) &&
+                    cur_seed.r == pc.r && cur_seed.g == pc.g && cur_seed.b == pc.b) {
+                    draw_rect_themed(rt_, br, th, {sw.left - 2.0f, sw.top - 2.0f, sw.right + 2.0f, sw.bottom + 2.0f}, 6.0f,
+                                     core::RgbaColor{0,0,0,0}, &th.colors.accent);
+                }
+                hit_zones_.push_back({HitZone::Kind::EditorActionBtn, sw.left - 2.0f, sw.top - 2.0f, sw.right - sw.left + 4.0f, sw.bottom - sw.top + 4.0f,
+                                      static_cast<size_t>(i), "te_seed_preset", false, 0});
+                sx += 38.0f;
+            }
+            cy += 40.0f;
+            // Seed hex input + variant pills
+            const D2D1_RECT_F seed_row{px + 20.0f, cy, px + 20.0f + 264.0f, cy + 34.0f};
             draw_rect_themed(rt_, br, th, seed_row, 4.0f, th.colors.input_bg, te.seed_editing ? &th.colors.accent : &th.colors.border);
             core::RgbaColor seed_col{217, 119, 6, 255};
             core::RgbaColor::parse_hex(te.seed_buffer, seed_col);
-            draw_rect_themed(rt_, br, th, {seed_row.left + 8.0f, seed_row.top + 6.0f, seed_row.left + 28.0f, seed_row.bottom - 6.0f}, 3.0f, seed_col);
+            draw_rect_themed(rt_, br, th, {seed_row.left + 7.0f, seed_row.top + 6.0f, seed_row.left + 27.0f, seed_row.bottom - 6.0f}, 3.0f, seed_col);
             const std::string seed_txt = te.seed_editing ? (te.seed_buffer + "|") : te.seed_buffer;
             draw_utf8_text(rt_, fmt_body_, br, th.colors.text_primary, seed_txt,
-                           {seed_row.left + 38.0f, seed_row.top, seed_row.right - 8.0f, seed_row.bottom});
-            hit_zones_.push_back({HitZone::Kind::EditorActionBtn, seed_row.left, seed_row.top, seed_row.right - seed_row.left, 36.0f, 0, "te_seed_edit", false, 0});
+                           {seed_row.left + 36.0f, seed_row.top, seed_row.right - 8.0f, seed_row.bottom});
+            hit_zones_.push_back({HitZone::Kind::EditorActionBtn, seed_row.left, seed_row.top, seed_row.right - seed_row.left, 34.0f, 0, "te_seed_edit", false, 0});
 
-            // Variant pills (derived from the SAME seed)
             for (int vi = 0; vi < 2; ++vi) {
                 const bool want_light = (vi == 1);
                 const bool sel = (te.simple_variant == (want_light ? "light" : "dark"));
-                const D2D1_RECT_F vr{px + 336.0f + vi * 88.0f, cy, px + 336.0f + vi * 88.0f + 78.0f, cy + 36.0f};
+                const D2D1_RECT_F vr{px + 296.0f + vi * 92.0f, cy, px + 296.0f + vi * 92.0f + 84.0f, cy + 34.0f};
                 draw_rect_themed(rt_, br, th, vr, 4.0f, sel ? th.colors.selection_bg : th.colors.surface_alt, sel ? &th.colors.accent : &th.colors.border);
                 draw_utf8_text(rt_, sel ? fmt_bold_ : fmt_body_, br, sel ? th.colors.accent : th.colors.text_primary,
                                want_light ? "Light" : "Dark",
-                               {vr.left + 14.0f, vr.top, vr.right, vr.bottom});
-                hit_zones_.push_back({HitZone::Kind::EditorActionBtn, vr.left, vr.top, vr.right - vr.left, 36.0f, 0,
+                               {vr.left + 16.0f, vr.top, vr.right, vr.bottom});
+                hit_zones_.push_back({HitZone::Kind::EditorActionBtn, vr.left, vr.top, vr.right - vr.left, 34.0f, 0,
                                       want_light ? "te_variant_light" : "te_variant_dark", false, 0});
             }
-
-            const D2D1_RECT_F derive_btn{px + 20.0f, cy + 48.0f, px + 190.0f, cy + 82.0f};
+            cy += 46.0f;
+            // Derive button + Enter hint
+            const D2D1_RECT_F derive_btn{px + 20.0f, cy, px + 190.0f, cy + 32.0f};
             draw_rect_themed(rt_, br, th, derive_btn, 5.0f, th.colors.accent);
             draw_utf8_text(rt_, fmt_bold_, br, {255,255,255,255}, "Derive Palette",
                            {derive_btn.left + 22.0f, derive_btn.top, derive_btn.right, derive_btn.bottom});
-            hit_zones_.push_back({HitZone::Kind::EditorActionBtn, derive_btn.left, derive_btn.top, 170.0f, 34.0f, 0, "te_derive", false, 0});
-            cy += 56.0f;
+            hit_zones_.push_back({HitZone::Kind::EditorActionBtn, derive_btn.left, derive_btn.top, 170.0f, 32.0f, 0, "te_derive", false, 0});
+            draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, "or press Enter in the seed field",
+                           {derive_btn.right + 10.0f, cy, derive_btn.right + 320.0f, cy + 32.0f});
+            cy += 40.0f;
             draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary,
-                           "The SAME seed drives both variants — Dark and Light are always generated together.",
-                           {px + 20.0f, cy, px + pw - 20.0f, cy + 17.0f});
-            cy += 20.0f;
-            draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted,
-                           "Fine-tune any single token in the Advanced tab — save keeps built-ins untouched (a new theme file is created).",
+                           "One seed drives the whole palette — Dark and Light variants are always generated together (OKLCH harmony).",
                            {px + 20.0f, cy, px + pw - 20.0f, cy + 17.0f});
             cy += 20.0f;
         } else {
-            // ---- Advanced mode: every palette token editable (hex), live ----
-            const float grid_top = cy + 22.0f;
+            // ================= ADVANCED MODE =================
+            draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, "P A L E T T E   T O K E N S",
+                           {px + 20.0f, cy, px + 300.0f, cy + 15.0f});
+            cy += 17.0f;
             draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary,
-                           "Every palette token. Click a row, fix the hex below, Enter applies (Tab cycles rows).",
+                           "Click a token, fix its hex below, Enter applies. Tab / Shift+Tab sweeps tokens.",
                            {px + 20.0f, cy, px + pw - 20.0f, cy + 16.0f});
+            cy += 22.0f;
             const auto& tokens = vm::theme_token_table();
             const size_t col_n = 2;
             const size_t per_col = (tokens.size() + col_n - 1) / col_n;
             const float col_w = (pw - 40.0f) / static_cast<float>(col_n);
+            const float grid_top = cy;
             for (size_t i = 0; i < tokens.size(); ++i) {
                 const size_t col = i / per_col;
                 const size_t row = i % per_col;
                 const float tx = px + 20.0f + col * col_w;
-                const float ty = grid_top + row * 21.0f;
+                const float ty = grid_top + row * 22.0f;
                 const bool sel = (te.focused_token == static_cast<int>(i));
-                const D2D1_RECT_F tr{tx, ty, tx + col_w - 8.0f, ty + 19.0f};
+                const D2D1_RECT_F tr{tx, ty, tx + col_w - 8.0f, ty + 20.0f};
                 if (sel) draw_rect_themed(rt_, br, th, tr, 3.0f, th.colors.selection_bg);
-                draw_utf8_text(rt_, fmt_small_, br, sel ? th.colors.accent : th.colors.text_primary,
-                               tokens[i].label, {tr.left + 6.0f, tr.top, tr.left + 132.0f, tr.bottom});
-                hit_zones_.push_back({HitZone::Kind::EditorActionBtn, tr.left, tr.top, tr.right - tr.left, 19.0f,
+                // Color swatch for this token (parsed from the live draft)
+                core::RgbaColor tc{128, 128, 128, 255};
+                core::RgbaColor::parse_hex(vm::theme_token_hex(d, i), tc);
+                draw_rect_themed(rt_, br, th, {tr.left + 4.0f, tr.top + 3.0f, tr.left + 17.0f, tr.bottom - 3.0f}, 3.0f, tc, &th.colors.border);
+                draw_utf8_text(rt_, sel ? fmt_bold_ : fmt_small_, br, sel ? th.colors.accent : th.colors.text_primary,
+                               tokens[i].label, {tr.left + 24.0f, tr.top, tr.right, tr.bottom});
+                hit_zones_.push_back({HitZone::Kind::EditorActionBtn, tr.left, tr.top, tr.right - tr.left, 20.0f,
                                       i, "te_token", false, 0});
             }
-            cy = grid_top + per_col * 21.0f + 6.0f;
+            cy = grid_top + per_col * 22.0f + 6.0f;
             // Focused-token hex field
-            const D2D1_RECT_F hex_row{px + 20.0f, cy, px + 20.0f + 300.0f, cy + 32.0f};
-            if (te.focused_token >= 0) {
+            const D2D1_RECT_F hex_row{px + 20.0f, cy, px + 20.0f + 340.0f, cy + 30.0f};
+            if (te.focused_token >= 0 && static_cast<size_t>(te.focused_token) < tokens.size()) {
                 draw_rect_themed(rt_, br, th, hex_row, 4.0f, th.colors.input_bg, &th.colors.accent);
-                const std::string label = std::string(tokens[static_cast<size_t>(te.focused_token)].label) + "  hex:";
-                draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary, label,
-                               {hex_row.left + 10.0f, hex_row.top, hex_row.left + 132.0f, hex_row.bottom});
+                const std::string label = std::string(tokens[static_cast<size_t>(te.focused_token)].label);
+                draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary, label + " hex:",
+                               {hex_row.left + 10.0f, hex_row.top, hex_row.left + 168.0f, hex_row.bottom});
                 draw_utf8_text(rt_, fmt_body_, br, th.colors.text_primary, te.token_hex_buffer + "|",
-                               {hex_row.left + 134.0f, hex_row.top, hex_row.right - 8.0f, hex_row.bottom});
+                               {hex_row.left + 170.0f, hex_row.top, hex_row.right - 8.0f, hex_row.bottom});
             } else {
                 draw_rect_themed(rt_, br, th, hex_row, 4.0f, th.colors.input_bg, &th.colors.border);
                 draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, "Select a token row above…",
                                {hex_row.left + 10.0f, hex_row.top, hex_row.right - 8.0f, hex_row.bottom});
             }
-            hit_zones_.push_back({HitZone::Kind::EditorActionBtn, hex_row.left, hex_row.top, hex_row.right - hex_row.left, 32.0f,
+            hit_zones_.push_back({HitZone::Kind::EditorActionBtn, hex_row.left, hex_row.top, hex_row.right - hex_row.left, 30.0f,
                                   0, "te_token_field", false, 0});
-            cy += 42.0f;
+            cy += 38.0f;
         }
 
-        // ---- Live preview strip: the DRAFT palette applied to mini chrome (pinned above footer) ----
+        // ---- Live preview strip (draft palette applied to mini chrome) ----
         const float fy_pin = py + ph - 62.0f;
-        const float pv_top = fy_pin - 86.0f;
-        const float pv_h = 76.0f;
+        const float pv_top = fy_pin - 84.0f;
+        draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, "L I V E   P R E V I E W",
+                       {px + 20.0f, pv_top - 16.0f, px + 200.0f, pv_top - 2.0f});
         {
-            const D2D1_RECT_F pv{px + 20.0f, pv_top, px + pw - 20.0f, pv_top + pv_h};
+            const D2D1_RECT_F pv{px + 20.0f, pv_top, px + pw - 20.0f, pv_top + 74.0f};
             auto fill_solid = [&](const D2D1_RECT_F& r, const core::RgbaColor& c) {
                 ID2D1SolidColorBrush* b = nullptr;
                 rt_->CreateSolidColorBrush(to_d2d(c), &b);
                 if (b) { rt_->FillRectangle(r, b); b->Release(); }
             };
+            auto fill_ellipse = [&](float cx, float cy2, float rr, const core::RgbaColor& c) {
+                ID2D1SolidColorBrush* b = nullptr;
+                rt_->CreateSolidColorBrush(to_d2d(c), &b);
+                if (b) {
+                    D2D1_ELLIPSE e{{cx, cy2}, rr, rr};
+                    rt_->FillEllipse(e, b);
+                    b->Release();
+                }
+            };
             draw_rect_themed(rt_, br, th, pv, 6.0f, dc.background, &dc.border);
+            // Chrome bar with traffic dots + theme name
             fill_solid({pv.left + 2.0f, pv.top + 2.0f, pv.right - 2.0f, pv.top + 17.0f}, dc.chrome_bg);
-            fill_solid({pv.left + 2.0f, pv.top + 17.0f, pv.left + 92.0f, pv.bottom - 2.0f}, dc.sidebar);
-            fill_solid({pv.left + 96.0f, pv.top + 23.0f, pv.right - 2.0f, pv.bottom - 2.0f}, dc.surface);
-            fill_solid({pv.left + 106.0f, pv.top + 30.0f, pv.right - 12.0f, pv.top + 46.0f}, dc.selection_bg);
-            const D2D1_RECT_F ab{pv.right - 110.0f, pv.bottom - 19.0f, pv.right - 12.0f, pv.bottom - 5.0f};
-            fill_solid(ab, dc.accent);
-            draw_utf8_text(rt_, fmt_small_, br, {255,255,255,255}, "OK", {ab.left + 30.0f, ab.top, ab.right, ab.bottom});
+            fill_ellipse(pv.left + 10.0f, pv.top + 9.5f, 3.0f, dc.danger);
+            fill_ellipse(pv.left + 20.0f, pv.top + 9.5f, 3.0f, dc.warning);
+            fill_ellipse(pv.left + 30.0f, pv.top + 9.5f, 3.0f, dc.success);
             draw_utf8_text(rt_, fmt_small_, br, dc.chrome_text, d.name,
-                           {pv.left + 10.0f, pv.top + 2.0f, pv.left + 240.0f, pv.top + 17.0f});
-            draw_utf8_text(rt_, fmt_small_, br, dc.text_primary, "report.pdf",
-                           {pv.left + 106.0f, pv.top + 27.0f, pv.left + 300.0f, pv.top + 46.0f});
+                           {pv.left + 40.0f, pv.top + 2.0f, pv.left + 260.0f, pv.top + 17.0f});
+            // Sidebar rail
+            fill_solid({pv.left + 2.0f, pv.top + 17.0f, pv.left + 92.0f, pv.bottom - 2.0f}, dc.sidebar);
+            // Content surface + two file rows (one selected, one hover)
+            fill_solid({pv.left + 96.0f, pv.top + 21.0f, pv.right - 2.0f, pv.bottom - 2.0f}, dc.surface);
+            fill_solid({pv.left + 102.0f, pv.top + 27.0f, pv.right - 8.0f, pv.top + 41.0f}, dc.selection_bg);
+            fill_solid({pv.left + 102.0f, pv.top + 45.0f, pv.right - 8.0f, pv.top + 59.0f}, dc.hover_bg);
+            fill_solid({pv.left + 108.0f, pv.top + 32.0f, pv.left + 132.0f, pv.top + 37.0f}, dc.accent);
+            fill_solid({pv.left + 138.0f, pv.top + 32.5f, pv.left + 260.0f, pv.top + 36.5f}, dc.text_secondary);
+            fill_solid({pv.left + 108.0f, pv.top + 50.0f, pv.left + 132.0f, pv.top + 55.0f}, dc.text_muted);
+            fill_solid({pv.left + 138.0f, pv.top + 50.5f, pv.left + 240.0f, pv.top + 54.5f}, dc.text_muted);
+            // Accent action button
+            const D2D1_RECT_F ab{pv.right - 88.0f, pv.bottom - 15.0f, pv.right - 10.0f, pv.bottom - 4.0f};
+            fill_solid(ab, dc.accent);
+            draw_utf8_text(rt_, fmt_small_, br, {255,255,255,255}, "Open", {ab.left + 26.0f, ab.top - 2.0f, ab.right, ab.bottom});
+            // Palette swatch strip
             const core::RgbaColor swatches[] = {dc.accent, dc.accent_hover, dc.text_primary, dc.text_secondary, dc.border, dc.danger, dc.success};
-            float sx = pv.left + 10.0f;
+            float swx = pv.left + 8.0f;
             for (const auto& c : swatches) {
-                fill_solid({sx, pv.bottom - 10.0f, sx + 24.0f, pv.bottom - 3.0f}, c);
-                sx += 32.0f;
+                fill_solid({swx, pv.bottom - 8.0f, swx + 18.0f, pv.bottom - 3.0f}, c);
+                swx += 23.0f;
             }
         }
 
-        // ---- Pinned footer row: refresh/folder left, save actions right ----
+        // ---- Pinned footer: folder actions left, save right ----
         const float fy = fy_pin;
-        const D2D1_RECT_F refresh_btn{px + 20.0f, fy, px + 20.0f + 164.0f, fy + 28.0f};
+        const D2D1_RECT_F refresh_btn{px + 20.0f, fy, px + 20.0f + 158.0f, fy + 26.0f};
         draw_rect_themed(rt_, br, th, refresh_btn, 4.0f, th.colors.surface_alt, &th.colors.border);
         draw_utf8_text(rt_, fmt_small_, br, th.colors.text_primary, "Refresh Themes Folder",
                        {refresh_btn.left + 8.0f, refresh_btn.top, refresh_btn.right, refresh_btn.bottom});
-        hit_zones_.push_back({HitZone::Kind::EditorActionBtn, refresh_btn.left, refresh_btn.top, 164.0f, 28.0f, 0, "te_refresh", false, 0});
+        hit_zones_.push_back({HitZone::Kind::EditorActionBtn, refresh_btn.left, refresh_btn.top, 158.0f, 26.0f, 0, "te_refresh", false, 0});
 
-        const D2D1_RECT_F folder_btn{px + 192.0f, fy, px + 192.0f + 148.0f, fy + 28.0f};
+        const D2D1_RECT_F folder_btn{px + 186.0f, fy, px + 186.0f + 150.0f, fy + 26.0f};
         draw_rect_themed(rt_, br, th, folder_btn, 4.0f, th.colors.surface_alt, &th.colors.border);
         draw_utf8_text(rt_, fmt_small_, br, th.colors.text_primary, "Open Themes Folder",
                        {folder_btn.left + 8.0f, folder_btn.top, folder_btn.right, folder_btn.bottom});
-        hit_zones_.push_back({HitZone::Kind::EditorActionBtn, folder_btn.left, folder_btn.top, 148.0f, 28.0f, 0, "open_themes_dir", false, 0});
+        hit_zones_.push_back({HitZone::Kind::EditorActionBtn, folder_btn.left, folder_btn.top, 150.0f, 26.0f, 0, "open_themes_dir", false, 0});
 
-        const D2D1_RECT_F save_btn{px + pw - 268.0f, fy, px + pw - 148.0f, fy + 28.0f};
+        const D2D1_RECT_F save_btn{px + pw - 268.0f, fy, px + pw - 148.0f, fy + 26.0f};
         draw_rect_themed(rt_, br, th, save_btn, 4.0f, th.colors.surface_alt, &th.colors.accent);
         draw_utf8_text(rt_, fmt_body_, br, th.colors.text_primary, "Save Theme",
                        {save_btn.left + 18.0f, save_btn.top, save_btn.right, save_btn.bottom});
-        hit_zones_.push_back({HitZone::Kind::EditorActionBtn, save_btn.left, save_btn.top, 120.0f, 28.0f, 0, "te_save", false, 0});
+        hit_zones_.push_back({HitZone::Kind::EditorActionBtn, save_btn.left, save_btn.top, 120.0f, 26.0f, 0, "te_save", false, 0});
 
-        const D2D1_RECT_F save_apply_btn{px + pw - 140.0f, fy, px + pw - 20.0f, fy + 28.0f};
+        const D2D1_RECT_F save_apply_btn{px + pw - 140.0f, fy, px + pw - 20.0f, fy + 26.0f};
         draw_rect_themed(rt_, br, th, save_apply_btn, 4.0f, th.colors.accent);
         draw_utf8_text(rt_, fmt_bold_, br, {255,255,255,255}, "Save & Apply",
                        {save_apply_btn.left + 14.0f, save_apply_btn.top, save_apply_btn.right, save_apply_btn.bottom});
-        hit_zones_.push_back({HitZone::Kind::EditorActionBtn, save_apply_btn.left, save_apply_btn.top, 120.0f, 28.0f, 0, "te_save_apply", false, 0});
+        hit_zones_.push_back({HitZone::Kind::EditorActionBtn, save_apply_btn.left, save_apply_btn.top, 120.0f, 26.0f, 0, "te_save_apply", false, 0});
 
-        // Status line (save/refresh feedback + shortcut hint)
+        // Status line (feedback + storage hint)
         const D2D1_RECT_F status_rc{px + 20.0f, py + ph - 28.0f, px + pw - 20.0f, py + ph - 8.0f};
         if (!te.status.empty()) {
             draw_utf8_text(rt_, fmt_small_, br, th.colors.success, te.status, status_rc);
@@ -3579,16 +4249,43 @@ void MainWindow::render_active_overlay(float win_w, float win_h) {
     } else if (ov == vm::ActiveOverlay::FileOpErrorDialog) {
         // §4: our own themed file-op error dialog (was previously unreachable — VM-only overlay)
         const auto& fo = vm_.file_op_dialog();
-        const float fw = 520.0f, fh = 250.0f;
+        const float fw = 560.0f, fh = 300.0f;
         const float fx = (win_w - fw) * 0.5f, fy = (win_h - fh) * 0.5f;
         draw_rect_themed(rt_, br, th, {fx, fy, fx + fw, fy + fh}, th.metrics.corner_radius + 2.0f, th.colors.surface, &th.colors.border);
 
         draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, fo.error_title.empty() ? "File operation failed" : fo.error_title,
                        {fx + 22.0f, fy + 16.0f, fx + fw - 22.0f, fy + 44.0f});
-        draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary, fo.error_detail.empty() ? "One or more items could not be processed." : fo.error_detail,
-                       {fx + 22.0f, fy + 46.0f, fx + fw - 22.0f, fy + 110.0f});
+        // §9 (v0.0.6): multi-line detail — word-wrapped onto up to 6 lines so the exact reason is readable.
+        {
+            const std::string detail = fo.error_detail.empty() ? std::string("One or more items could not be processed.") : fo.error_detail;
+            float dy = fy + 48.0f;
+            size_t start = 0;
+            int lines_drawn = 0;
+            while (start < detail.size() && lines_drawn < 6) {
+                size_t nl = detail.find('\n', start);
+                std::string line;
+                if (nl == std::string::npos) { line = detail.substr(start); start = detail.size(); }
+                else { line = detail.substr(start, nl - start); start = nl + 1; }
+                // hard-clip overly long lines by pixel width
+                while (!line.empty() && measure_text_width(fmt_small_, line) > fw - 44.0f) {
+                    size_t cut = line.size();
+                    while (cut > 0 && measure_text_width(fmt_small_, line.substr(0, cut)) > fw - 44.0f) cut -= std::max<size_t>(1, cut / 16);
+                    draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary, line.substr(0, cut),
+                                   {fx + 22.0f, dy, fx + fw - 22.0f, dy + 20.0f});
+                    dy += 18.0f;
+                    line.erase(0, cut);
+                    if (++lines_drawn >= 6) break;
+                }
+                if (lines_drawn < 6) {
+                    draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary, line,
+                                   {fx + 22.0f, dy, fx + fw - 22.0f, dy + 20.0f});
+                    dy += 18.0f;
+                    ++lines_drawn;
+                }
+            }
+        }
 
-        float fy2 = fy + 122.0f;
+        float fy2 = fy + 192.0f;
         if (fo.total_items > 0) {
             char prog[96];
             std::snprintf(prog, sizeof(prog), "Completed %zu / %zu%s", fo.completed_items, fo.total_items,
@@ -3711,8 +4408,74 @@ void MainWindow::on_middle_click(float px, float py) {
 }
 
 void MainWindow::on_left_click(float px, float py, bool double_click, bool ctrl, bool shift) {
+    // §2 (v0.0.6): click inside the inline rename editor places the caret at the clicked codepoint;
+    // a click anywhere else commits the rename exactly once (letting the rest of the click behave normally).
+    if (vm_.focused_pane().is_renaming) {
+        const D2D1_RECT_F rc{rename_cell_rect_.left, rename_cell_rect_.top, rename_cell_rect_.right, rename_cell_rect_.bottom};
+        if (px >= rc.left - 4.0f && px <= rc.right && py >= rc.top && py <= rc.bottom) {
+            const std::string& buf = vm_.focused_pane().rename_buffer;
+            size_t best = 0;
+            float best_d = std::fabs(px - rc.left);
+            size_t b = 0;
+            while (b < buf.size()) {
+                size_t bl = 1;
+                const unsigned char c = static_cast<unsigned char>(buf[b]);
+                if ((c & 0x80) == 0) bl = 1;
+                else if ((c & 0xE0) == 0xC0) bl = 2;
+                else if ((c & 0xF0) == 0xE0) bl = 3;
+                else if ((c & 0xF8) == 0xF0) bl = 4;
+                b = std::min(buf.size(), b + bl);
+                const float w = measure_text_width(fmt_body_, std::string_view(buf).substr(0, b));
+                const float d = std::fabs(px - (rc.left + w));
+                if (d < best_d) { best_d = d; best = b; }
+            }
+            vm_.rename_set_cursor(best, shift);
+            return;
+        }
+        vm_.commit_inline_rename();
+        // fall through — Explorer applies the outside click normally after committing
+    }
+
     search_focused_ = false;
     vm_.settings_ui().search_focused = false;
+
+    // §17 (v0.0.6): mouse-down inside the Quick View text stage starts a text selection.
+    if (vm_.quick_view().open && (vm_.quick_view().data.type == core::PreviewType::Text ||
+                                  vm_.quick_view().data.type == core::PreviewType::LyricsLrc)) {
+        if (auto pos = qv_text_hit_at(px, py)) {
+            auto& qv = vm_.quick_view();
+            qv.text_sel_anchor = *pos;
+            qv.text_sel_cursor = *pos;
+            qv_text_selecting_ = true;
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+    }
+
+    // §1.5: committing an inline text edit on blur (click anywhere: other control, empty space, overlay chrome).
+    if (vm_.settings_ui().editing_text_setting) {
+        auto& sui = vm_.settings_ui();
+        const bool keep_editing = [&]() {
+            for (auto it = hit_zones_.rbegin(); it != hit_zones_.rend(); ++it) {
+                if (zone_index_of(hit_zones_, it) < overlay_zone_base_) continue;
+                if (!it->contains(px, py)) continue;
+                return it->kind == HitZone::Kind::SettingsCycleControl && it->payload == sui.editing_setting_id;
+            }
+            return false;
+        }();
+        if (!keep_editing) {
+            std::string v = sui.editing_buffer;
+            const size_t b = v.find_first_not_of(" \t");
+            const size_t e = v.find_last_not_of(" \t");
+            v = (b == std::string::npos) ? std::string() : v.substr(b, e - b + 1);
+            const std::string id = sui.editing_setting_id;
+            sui.editing_text_setting = false;
+            sui.editing_setting_id.clear();
+            sui.editing_buffer.clear();
+            vm_.apply_setting_value(id, v);
+            rebuild_text_formats();
+        }
+    }
 
     for (auto it = hit_zones_.rbegin(); it != hit_zones_.rend(); ++it) {
         if (zone_index_of(hit_zones_, it) < overlay_zone_base_) continue; // modal up: background inert
@@ -3724,6 +4487,12 @@ void MainWindow::on_left_click(float px, float py, bool double_click, bool ctrl,
             case HitZone::Kind::ChromeClose:    PostMessageW(hwnd_, WM_CLOSE, 0, 0); return;
             case HitZone::Kind::ContextMenuItem: {
                 const size_t d = static_cast<size_t>(it->menu_depth);
+                // §7 (v0.0.6): a lazy native submenu may not be expanded yet — expand it first so a single
+                // click on "7-Zip"/"Send To" opens the submenu instead of invoking a bogus command.
+                std::vector<size_t> click_path(open_submenu_path_.begin(),
+                                               open_submenu_path_.begin() + std::min(d, open_submenu_path_.size()));
+                click_path.push_back(it->index);
+                vm_.expand_context_menu_submenu(click_path);
                 const auto* list_ptr = &vm_.open_context_menu_model().items;
                 if (d > 0) {
                     const auto* par = resolve_submenu_parent(*list_ptr, open_submenu_path_, d - 1);
@@ -3903,6 +4672,18 @@ void MainWindow::on_left_click(float px, float py, bool double_click, bool ctrl,
                     sui.open_choice_setting_id = (sui.open_choice_setting_id == it->payload) ? std::string() : it->payload;
                     return;
                 }
+                if (desc && desc->kind == core::SettingControlKind::Text) {
+                    // §1.5: free-text setting (e.g. Custom Icon Color) — enter inline edit mode.
+                    auto& sui = vm_.settings_ui();
+                    sui.editing_text_setting = true;
+                    sui.editing_setting_id = it->payload;
+                    sui.editing_buffer = core::SettingsCatalog::format_value(vm_.env().settings(), it->payload);
+                    if (it->payload == "appearance.icon_color_hex" && sui.editing_buffer == "theme accent") {
+                        sui.editing_buffer.clear(); // empty = theme accent
+                    }
+                    sui.open_choice_setting_id.clear();
+                    return;
+                }
                 vm_.apply_setting_mutation(it->payload);
                 vm_.thumbnails().set_out_of_proc_enabled(vm_.env().settings().run_shell_extensions_out_of_proc);
                 rebuild_text_formats();
@@ -3911,6 +4692,20 @@ void MainWindow::on_left_click(float px, float py, bool double_click, bool ctrl,
             }
             case HitZone::Kind::FilterDropdownBtn:
                 filter_dropdown_open_ = !filter_dropdown_open_;
+                return;
+            case HitZone::Kind::SortMenuBtn:
+                sort_menu_open_ = !sort_menu_open_;
+                filter_dropdown_open_ = false;
+                view_dropdown_open_ = false;
+                return;
+            case HitZone::Kind::SortMenuOption:
+                vm_.toggle_sort_column(it->payload);
+                return;
+            case HitZone::Kind::ColumnToggleOption:
+                vm_.toggle_column_visibility(it->payload);
+                return;
+            case HitZone::Kind::FolderSizesMenuOption:
+                vm_.toggle_folder_sizes_view();
                 return;
             case HitZone::Kind::FilterDropdownOption:
                 vm_.set_active_filter(it->payload);
@@ -3970,6 +4765,11 @@ void MainWindow::on_left_click(float px, float py, bool double_click, bool ctrl,
                     vm_.toggle_system_ifeo_redirect(!vm_.settings_ui().integration_status.system_wide_ifeo_active);
                 } else if (it->payload == "open_theme_editor") {
                     vm_.open_theme_editor(); // draft from the active theme; reloads the themes folder first
+                } else if (it->payload == "appearance_refresh_themes") {
+                    // §8 (v0.0.6): reload expstrap/data/themes/*.json so user-imported themes appear.
+                    vm_.theme_editor_refresh_themes();
+                    vm_.settings_ui().banner_note = vm_.theme_editor_ui().status;
+                    vm_.set_status_message("Themes folder reloaded");
                 } else if (it->payload == "adaptive_auto" || it->payload == "adaptive_light" || it->payload == "adaptive_dark") {
                     // §6: single Adaptive theme; Light/Dark/Auto all derive from the user's seed color.
                     vm_.env().settings().adaptive_preset =
@@ -3977,7 +4777,11 @@ void MainWindow::on_left_click(float px, float py, bool double_click, bool ctrl,
                     vm_.env().set_active_theme("adaptive");
                     vm_.env().save_settings();
                     rebuild_text_formats();
-                } else if (it->payload == "check_updates") {
+                } else if (it->payload == "update_channel_stable" || it->payload == "update_channel_prerelease") {
+                    // §8 (v0.0.6): switch the update channel, persist, and re-check against it immediately.
+                    vm_.apply_setting_value("updates.channel",
+                                            it->payload == "update_channel_prerelease" ? "prerelease" : "stable");
+                    vm_.update_ui().phase = vm::UpdateUiState::Phase::Idle;
                     vm_.start_update_check(/*user_initiated=*/true);
                 } else if (it->payload == "download_update") {
                     vm_.start_update_download();
@@ -4096,6 +4900,21 @@ void MainWindow::on_left_click(float px, float py, bool double_click, bool ctrl,
                 vm_.set_right_pane_focused(it->right_pane);
                 vm_.toggle_sort_column(it->payload);
                 return;
+            case HitZone::Kind::ScrollThumb: {
+                const size_t pi = it->index;
+                scrollbar_drag_ = true;
+                scrollbar_drag_pane_ = pi;
+                scrollbar_grab_off_ = std::max(0.0f, py - it->y);
+                return;
+            }
+            case HitZone::Kind::ScrollTrackBtn: {
+                const size_t pi = it->index;
+                auto& spane = (pi == 1) ? vm_.right_pane() : vm_.active_tab();
+                const auto& m = scroll_metrics_[pi];
+                const float page = std::max(40.0f, m.list_h * 0.9f);
+                spane.scroll_y = std::max(0.0f, spane.scroll_y + ((it->payload == "up") ? -page : page));
+                return;
+            }
             case HitZone::Kind::FileRow:
                 vm_.close_context_menu();
                 vm_.set_right_pane_focused(it->right_pane);
@@ -4181,15 +5000,19 @@ void MainWindow::on_left_click(float px, float py, bool double_click, bool ctrl,
                 } else if (it->payload == "te_variant_dark" || it->payload == "te_variant_light") {
                     auto& te = vm_.theme_editor_ui();
                     te.simple_variant = (it->payload == "te_variant_light") ? "light" : "dark";
-                } else if (it->payload == "te_derive") {
+                } else if (it->payload == "te_seed_preset" && it->index < kThemeSeedPresets.size()) {
+                    // §8: one-click seed — derive the full OKLCH palette from a curated swatch.
+                    auto& te = vm_.theme_editor_ui();
+                    te.seed_buffer = kThemeSeedPresets[it->index];
+                    te.name_editing = false;
+                    te.seed_editing = false;
+                    te.focused_token = -1;
                     vm_.theme_editor_derive_simple();
                 } else if (it->payload == "te_token") {
                     vm_.theme_editor_focus_token(static_cast<int>(it->index));
                 } else if (it->payload == "te_token_field") {
                     // re-focus the hex field; the token selection already holds the buffer
                     if (vm_.theme_editor_ui().focused_token < 0) vm_.theme_editor_ui().status = "Pick a token row first.";
-                } else if (it->payload == "te_refresh") {
-                    vm_.theme_editor_refresh_themes();
                 } else if (it->payload == "te_save") {
                     vm_.theme_editor_save(/*apply=*/false);
                 } else if (it->payload == "te_save_apply") {
@@ -4237,6 +5060,7 @@ void MainWindow::on_left_click(float px, float py, bool double_click, bool ctrl,
     vm_.settings_ui().open_choice_setting_id.clear(); // §1.5: click anywhere else closes the dropdown
     filter_dropdown_open_ = false; // §12: click anywhere else closes the filter dropdown
     view_dropdown_open_ = false;   // §13: and the view picker
+    sort_menu_open_ = false;       // §7 (v0.0.6): and the sort/columns menu
     open_submenu_path_.clear();
     vm_.close_context_menu();
     vm_.set_address_edit_mode(false);
@@ -4306,9 +5130,42 @@ std::string build_chord(WPARAM vk, bool ctrl, bool shift, bool alt) {
 } // namespace
 
 void MainWindow::on_key_down(WPARAM vk, bool ctrl, bool shift, bool alt) {
+    if (vm_.active_overlay() == vm::ActiveOverlay::SettingsWindow && vm_.settings_ui().editing_text_setting) {
+        // §1.5: single-line editor for Text settings — Enter commits, Esc cancels.
+        auto& sui = vm_.settings_ui();
+        if (vk == VK_ESCAPE) {
+            sui.editing_text_setting = false;
+            sui.editing_setting_id.clear();
+            sui.editing_buffer.clear();
+            return;
+        }
+        if (vk == VK_RETURN) {
+            std::string v = sui.editing_buffer;
+            const size_t b = v.find_first_not_of(" \t");
+            const size_t e = v.find_last_not_of(" \t");
+            v = (b == std::string::npos) ? std::string() : v.substr(b, e - b + 1);
+            const std::string id = sui.editing_setting_id;
+            sui.editing_text_setting = false;
+            sui.editing_setting_id.clear();
+            sui.editing_buffer.clear();
+            vm_.apply_setting_value(id, v);
+            vm_.thumbnails().advance_viewport_epoch();
+            rebuild_text_formats();
+            return;
+        }
+        if (vk == VK_BACK && !sui.editing_buffer.empty()) {
+            size_t i = sui.editing_buffer.size() - 1;
+            while (i > 0 && (static_cast<unsigned char>(sui.editing_buffer[i]) & 0xC0) == 0x80) --i; // UTF-8 boundary
+            sui.editing_buffer.erase(i);
+            return;
+        }
+        return; // swallow everything else (arrows, F-keys, ...) while the editor is open
+    }
+
     if (vk == VK_ESCAPE) {
         if (view_dropdown_open_) { view_dropdown_open_ = false; return; }
         if (filter_dropdown_open_) { filter_dropdown_open_ = false; return; }
+        if (sort_menu_open_) { sort_menu_open_ = false; return; }
         if (vm_.is_context_menu_open()) {
             if (!open_submenu_path_.empty()) { open_submenu_path_.pop_back(); return; }
             vm_.close_context_menu();
@@ -4367,7 +5224,7 @@ void MainWindow::on_key_down(WPARAM vk, bool ctrl, bool shift, bool alt) {
 
     if (vm_.active_overlay() == vm::ActiveOverlay::SettingsWindow && vm_.settings_ui().search_focused) {
         if (vk == VK_BACK && !vm_.settings_ui().search_query.empty()) {
-            vm_.settings_ui().search_query.pop_back();
+            utf8_pop_back(vm_.settings_ui().search_query);
         }
         return;
     }
@@ -4378,7 +5235,7 @@ void MainWindow::on_key_down(WPARAM vk, bool ctrl, bool shift, bool alt) {
         if (vk == VK_RETURN) { vm_.apply_multi_rename(); return; }
         if (vk == VK_BACK) {
             std::string& fld = (mr.active_field == 0) ? mr.spec.find_pattern : mr.spec.replace_template;
-            if (!fld.empty()) { fld.pop_back(); vm_.rebuild_multi_rename_plan(); }
+            if (!fld.empty()) { utf8_pop_back(fld); vm_.rebuild_multi_rename_plan(); }
             return;
         }
         return;
@@ -4399,7 +5256,7 @@ void MainWindow::on_key_down(WPARAM vk, bool ctrl, bool shift, bool alt) {
             return;
         }
         if (vk == VK_BACK && !vm_.palette_query().empty()) {
-            vm_.palette_query().pop_back();
+            utf8_pop_back(vm_.palette_query());
             vm_.update_palette_results();
             return;
         }
@@ -4417,9 +5274,9 @@ void MainWindow::on_key_down(WPARAM vk, bool ctrl, bool shift, bool alt) {
             return;
         }
         if (vk == VK_BACK) {
-            if (te.name_editing && !te.name_buffer.empty()) te.name_buffer.pop_back();
-            else if (te.seed_editing && !te.seed_buffer.empty()) te.seed_buffer.pop_back();
-            else if (te.focused_token >= 0 && !te.token_hex_buffer.empty()) te.token_hex_buffer.pop_back();
+            if (te.name_editing && !te.name_buffer.empty()) utf8_pop_back(te.name_buffer);
+            else if (te.seed_editing && !te.seed_buffer.empty()) utf8_pop_back(te.seed_buffer);
+            else if (te.focused_token >= 0 && !te.token_hex_buffer.empty()) utf8_pop_back(te.token_hex_buffer);
             return;
         }
         if (vk == VK_RETURN) {
@@ -4441,7 +5298,7 @@ void MainWindow::on_key_down(WPARAM vk, bool ctrl, bool shift, bool alt) {
     if (vm_.address_edit_mode()) {
         if (vk == VK_RETURN) vm_.navigate_to(vm_.address_buffer(), true);
         else if (vk == VK_BACK && !vm_.address_buffer().empty()) {
-            vm_.address_buffer().pop_back();
+            utf8_pop_back(vm_.address_buffer());
             vm_.update_autocomplete();
         } else if (vk == VK_TAB && !vm_.autocomplete_items().empty()) {
             vm_.address_buffer() = vm_.autocomplete_items().front();
@@ -4451,16 +5308,43 @@ void MainWindow::on_key_down(WPARAM vk, bool ctrl, bool shift, bool alt) {
 
     if (search_focused_) {
         if (vk == VK_RETURN) { vm_.run_search(search_input_); search_focused_ = false; }
-        else if (vk == VK_BACK && !search_input_.empty()) { search_input_.pop_back(); vm_.run_search(search_input_); }
+        else if (vk == VK_BACK && !search_input_.empty()) { utf8_pop_back(search_input_); vm_.run_search(search_input_); }
         return;
     }
 
+    // §17 (v0.0.6): Quick View text selection (Ctrl+C copy) — the preview pane owns the keyboard only for this chord.
+    if (vm_.quick_view().open && ctrl && (vk == 'C' || vk == 'c')) {
+        const std::string sel = vm_.quick_view_text_selected_text();
+        if (!sel.empty()) { shell::Win32ShellFileOperation::clipboard_set_text(hwnd_, sel); return; }
+    }
+
     if (vm_.focused_pane().is_renaming) {
-        if (vk == VK_RETURN) vm_.commit_inline_rename();
-        else if (vk == VK_BACK && !vm_.focused_pane().rename_buffer.empty()) {
-            vm_.focused_pane().rename_buffer.pop_back();
+        const bool ctrl_r = ctrl;
+        if (vk == VK_RETURN) { vm_.commit_inline_rename(); return; }
+        if (vk == VK_ESCAPE) { vm_.cancel_inline_rename(); return; }
+        if (vk == VK_BACK)   { if (ctrl_r) { /* Ctrl+Backspace: delete to start of word */ vm_.rename_home_end(true, false); vm_.rename_delete_forward(); } else vm_.rename_backspace(); return; }
+        if (vk == VK_DELETE) { vm_.rename_delete_forward(); return; }
+        if (vk == VK_LEFT)   { vm_.rename_move_cursor(true, shift); return; }
+        if (vk == VK_RIGHT)  { vm_.rename_move_cursor(false, shift); return; }
+        if (vk == VK_HOME)   { vm_.rename_home_end(true, shift); return; }
+        if (vk == VK_END)    { vm_.rename_home_end(false, shift); return; }
+        if (ctrl_r && (vk == 'A' || vk == 'a')) { vm_.rename_select_all(); return; }
+        if (ctrl_r && (vk == 'C' || vk == 'c')) {
+            const std::string sel = vm_.rename_selected_text();
+            if (!sel.empty()) shell::Win32ShellFileOperation::clipboard_set_text(hwnd_, sel);
+            return;
         }
-        return;
+        if (ctrl_r && (vk == 'X' || vk == 'x')) {
+            const std::string sel = vm_.rename_selected_text();
+            if (!sel.empty()) { shell::Win32ShellFileOperation::clipboard_set_text(hwnd_, sel); vm_.rename_delete_selection(); }
+            return;
+        }
+        if (ctrl_r && (vk == 'V' || vk == 'v')) {
+            std::string text;
+            if (shell::Win32ShellFileOperation::clipboard_get_text(hwnd_, text)) vm_.rename_text_input(text);
+            return;
+        }
+        return; // every other chord is inert while renaming (no more leaked shortcuts)
     }
 
     if (vk == VK_BACK && vm_.focused_pane().type_to_search_active) {
@@ -4555,7 +5439,9 @@ void MainWindow::on_char_input(wchar_t ch) {
     if (ch < 32) return;
     const std::string utf8 = win::wide_to_utf8(std::wstring_view(&ch, 1));
 
-    if (vm_.active_overlay() == vm::ActiveOverlay::SettingsWindow && vm_.settings_ui().search_focused) {
+    if (vm_.active_overlay() == vm::ActiveOverlay::SettingsWindow && vm_.settings_ui().editing_text_setting) {
+        vm_.settings_ui().editing_buffer += utf8;
+    } else if (vm_.active_overlay() == vm::ActiveOverlay::SettingsWindow && vm_.settings_ui().search_focused) {
         vm_.settings_ui().search_query += utf8;
     } else if (vm_.active_overlay() == vm::ActiveOverlay::ThemeEditor) {
         auto& te = vm_.theme_editor_ui();
@@ -4577,7 +5463,7 @@ void MainWindow::on_char_input(wchar_t ch) {
         search_input_ += utf8;
         vm_.run_search(search_input_); // §10: live results as you type, no Enter required
     } else if (vm_.focused_pane().is_renaming) {
-        vm_.focused_pane().rename_buffer += utf8;
+        vm_.rename_text_input(utf8);
     } else if (vm_.active_overlay() == vm::ActiveOverlay::None && !vm_.is_context_menu_open()
                && !vm_.quick_view().open && !vm_.is_customize_mode() && !vm_.focused_pane().is_home()) {
         // §1 type-to-search: typing in the file list filters it instantly (like Explorer's incremental search)

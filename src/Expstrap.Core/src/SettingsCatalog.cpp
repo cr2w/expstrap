@@ -322,6 +322,9 @@ const std::vector<SettingDescriptor>& SettingsCatalog::all_descriptors() {
         {"appearance.adaptive_seed",    "Appearance", "Adaptive Theme Seed Color",  "OKLCH perceptual primary hex color used when Active Theme is 'adaptive'", SettingControlKind::Choice, {"#D97706", "#3B82F6", "#10B981", "#E11D48", "#8B5CF6", "#0D9488", "#F59E0B"}},
         {"appearance.adaptive_preset",  "Appearance", "Adaptive Theme Variant",     "Adaptive generates matching light & dark variants from one seed color; 'auto' follows Windows light/dark mode", SettingControlKind::Choice, {"auto", "dark", "light", "high-contrast"}},
         {"appearance.accent_override",  "Appearance", "Custom Accent Override",     "Optional hex accent override applied on top of any theme (empty = theme default)", SettingControlKind::Choice, {"", "#E07A3F", "#38BDF8", "#34D399", "#F43F5E", "#FBBF24"}},
+        {"appearance.icon_recolor",     "Appearance", "Recolor File Icons",         "Paint file, folder, archive, drive and sidebar glyphs with one color instead of their per-category colors", SettingControlKind::Toggle, {}},
+        {"appearance.icon_color_src",   "Appearance", "Icon Color Source",          "'theme' derives the icon color from the active theme's accent; 'custom' uses your own hex color (independent of the theme)", SettingControlKind::Choice, {"theme", "custom"}},
+        {"appearance.icon_color_hex",   "Appearance", "Custom Icon Color (hex)",    "Hex color used when Icon Color Source = custom (e.g. #E8B33D). Empty = theme accent", SettingControlKind::Text, {}},
         {"appearance.font_override",    "Appearance", "UI Font Family Override",    "Custom DirectWrite font family (empty = theme typography)", SettingControlKind::Choice, {"", "Segoe UI Variable Text", "Segoe UI", "Inter", "Cascadia Code", "Consolas"}},
         {"appearance.font_size",        "Appearance", "UI Font Size Override",      "Base body font size in pt (0 = theme default)", SettingControlKind::Number, {"0", "12", "13", "14", "16"}},
         {"appearance.ui_scale",         "Appearance", "UI Scale (%)",               "Independent interface zoom factor on top of OS DPI", SettingControlKind::Number, {"90", "100", "110", "125", "150"}},
@@ -438,8 +441,9 @@ const std::vector<SettingDescriptor>& SettingsCatalog::all_descriptors() {
         {"advanced.dual_pane",          "Advanced", "Dual-Pane Split View Active",    "Show side-by-side commander panes (F3)", SettingControlKind::Toggle, {}},
 
         // 12. About (2)
-        {"about.version",               "About", "expstrap Version",                 "0.0.5.5 (Portable x64 + ARM64)", SettingControlKind::Action, {}},
+        {"about.version",               "About", "expstrap Version",                 "0.0.6 (Portable x64 + ARM64)", SettingControlKind::Action, {}},
         {"about.license",               "About", "Open-Source License",              "MIT License — Copyright (c) 2026 shipri (Zero Telemetry)", SettingControlKind::Action, {}},
+        {"updates.channel",             "About", "Update Channel",                  "'stable' follows the latest published release; 'prerelease' also offers unstable pre-release builds (untested, may break)", SettingControlKind::Choice, {"stable", "prerelease"}},
     };
     return kAll;
 }
@@ -477,6 +481,9 @@ std::string SettingsCatalog::format_value(const AppSettings& s, std::string_view
     if (id == "appearance.adaptive_seed")    return s.adaptive_seed_hex;
     if (id == "appearance.adaptive_preset")  return s.adaptive_preset;
     if (id == "appearance.accent_override")  return s.accent_color_override.empty() ? "default" : s.accent_color_override;
+    if (id == "appearance.icon_recolor")     return yn(s.icon_recolor_enabled);
+    if (id == "appearance.icon_color_src")   return s.icon_recolor_source;
+    if (id == "appearance.icon_color_hex")   return s.icon_recolor_hex.empty() ? std::string("theme accent") : s.icon_recolor_hex;
     if (id == "appearance.font_override")    return s.font_override.empty() ? "theme default" : s.font_override;
     if (id == "appearance.font_size")        return s.font_size_override <= 0 ? "theme default" : (std::to_string(s.font_size_override) + " pt");
     if (id == "appearance.ui_scale")         return std::to_string(s.ui_scale_percent) + "%";
@@ -571,6 +578,7 @@ std::string SettingsCatalog::format_value(const AppSettings& s, std::string_view
     if (id == "integration.system_ifeo")     return yn(s.system_ifeo_redirect);
     if (id == "integration.tray_mode")       return yn(s.background_tray_mode);
     if (id == "integration.always_on_top")   return yn(s.always_on_top);
+    if (id == "updates.channel")             return s.update_channel;
     if (id == "updates.auto_check")          return yn(s.auto_check_updates);
     if (id == "integration.global_hotkey")   return yn(s.enable_global_hotkey);
     if (id == "integration.hotkey_chord")    return s.global_hotkey;
@@ -583,7 +591,7 @@ std::string SettingsCatalog::format_value(const AppSettings& s, std::string_view
     if (id == "advanced.customize_mode")     return yn(s.customize_mode_overlay);
     if (id == "advanced.dual_pane")          return yn(s.dual_pane);
 
-    if (id == "about.version")               return "0.0.5.5";
+    if (id == "about.version")               return "0.0.6";
     if (id == "about.license")               return "MIT";
     return "";
 }
@@ -601,6 +609,15 @@ bool SettingsCatalog::set_value(AppSettings& s, std::string_view id, std::string
     if (id == "appearance.adaptive_seed")    { s.adaptive_seed_hex = val; return true; }
     if (id == "appearance.adaptive_preset")  { s.adaptive_preset = val; return true; }
     if (id == "appearance.accent_override")  { s.accent_color_override = (val == "default") ? "" : val; return true; }
+    if (id == "appearance.icon_recolor")     { s.icon_recolor_enabled = parse_bool_val(val); return true; }
+    if (id == "appearance.icon_color_src")   { s.icon_recolor_source = (val == "custom" ? "custom" : "theme"); return true; }
+    if (id == "appearance.icon_color_hex")   {
+        std::string v = val;
+        if (v == "theme accent" || v == "default") v.clear();
+        else if (!v.empty() && v.front() != '#' && v.size() == 6) v = "#" + v;
+        s.icon_recolor_hex = v;
+        return true;
+    }
     if (id == "appearance.font_override")    { s.font_override = (val == "theme default") ? "" : val; return true; }
     if (id == "appearance.font_size")        { s.font_size_override = std::max(0, std::atoi(val.c_str())); return true; }
     if (id == "appearance.ui_scale")         { s.ui_scale_percent = std::clamp(std::atoi(val.c_str()), 75, 250); return true; }
@@ -701,6 +718,7 @@ bool SettingsCatalog::set_value(AppSettings& s, std::string_view id, std::string
     if (id == "integration.system_ifeo")     { s.system_ifeo_redirect = parse_bool_val(val); return true; }
     if (id == "integration.tray_mode")       { s.background_tray_mode = parse_bool_val(val); return true; }
     if (id == "integration.always_on_top")   { s.always_on_top = parse_bool_val(val); return true; }
+    if (id == "updates.channel")             { s.update_channel = (val == "prerelease" ? "prerelease" : "stable"); return true; }
     if (id == "updates.auto_check")          { s.auto_check_updates = parse_bool_val(val); return true; }
     if (id == "integration.global_hotkey")   { s.enable_global_hotkey = parse_bool_val(val); return true; }
     if (id == "integration.hotkey_chord")    { s.global_hotkey = val; return true; }

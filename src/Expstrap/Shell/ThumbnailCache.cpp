@@ -418,7 +418,8 @@ RgbaIconBitmap ThumbnailCache::render_styled_icon(
     std::string_view ext_lower,
     bool is_dir,
     int px_size,
-    core::RgbaColor accent_or_tint) {
+    core::RgbaColor accent_or_tint,
+    bool monochrome_tint) {
     const int s = std::clamp(px_size, 16, 64);
     RgbaIconBitmap bmp;
     bmp.width  = s;
@@ -427,7 +428,7 @@ RgbaIconBitmap ThumbnailCache::render_styled_icon(
 
     // Base color per file category or folder tint (§3.5: 6 distinct hand-crafted icon sets!)
     uint8_t r = accent_or_tint.r, g = accent_or_tint.g, b = accent_or_tint.b;
-    if (!is_dir) {
+    if (!is_dir && !monochrome_tint) {
         if (ext_lower == ".png" || ext_lower == ".jpg" || ext_lower == ".jpeg" || ext_lower == ".webp" || ext_lower == ".gif") {
             r = 56; g = 189; b = 248;
         } else if (is_video_ext(ext_lower)) {
@@ -506,7 +507,8 @@ bool ThumbnailCache::get_icon_fast_or_async(
     bool large_icon,
     std::string_view icon_set,
     core::RgbaColor accent_or_tint,
-    RgbaIconBitmap& out) {
+    RgbaIconBitmap& out,
+    bool monochrome_tint) {
     const int px = large_icon ? 48 : 18;
     const std::string ext = is_directory ? "__folder__" : core::PathUtils::extension_lower(path_or_ext);
 
@@ -516,9 +518,9 @@ bool ThumbnailCache::get_icon_fast_or_async(
     const bool is_per_instance_exe = (!is_directory && (ext == ".exe" || ext == ".lnk" || ext == ".ico"));
     if (icon_set != "system" && !is_per_instance_exe) {
         const std::string vkey = "vicon:" + std::string(icon_set) + ":" + std::to_string(px) + ":" +
-                                 ext + ":" + accent_or_tint.to_hex();
+                                 ext + ":" + accent_or_tint.to_hex() + (monochrome_tint ? ":m" : "");
         if (try_get_memory_only(vkey, out)) return true;
-        out = render_styled_icon(icon_set, ext, is_directory, px, accent_or_tint);
+        out = render_styled_icon(icon_set, ext, is_directory, px, accent_or_tint, monochrome_tint);
         std::lock_guard<std::mutex> lock(mutex_);
         if (mem_cache_.size() < 1536) mem_cache_[vkey] = out;
         return true;
@@ -538,7 +540,7 @@ bool ThumbnailCache::get_icon_fast_or_async(
     job.large_icon = large_icon;
     enqueue_job(std::move(job));
 
-    out = render_styled_icon("fluent", ext, is_directory, px, accent_or_tint);
+    out = render_styled_icon("fluent", ext, is_directory, px, accent_or_tint, monochrome_tint);
     return true;
 }
 

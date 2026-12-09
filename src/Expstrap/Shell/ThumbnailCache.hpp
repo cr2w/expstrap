@@ -71,7 +71,8 @@ public:
         bool large_icon,
         std::string_view icon_set,
         core::RgbaColor accent_or_tint,
-        RgbaIconBitmap& out);
+        RgbaIconBitmap& out,
+        bool monochrome_tint = false);   // §8 (v0.0.6): recolor ALL icons to `accent_or_tint` (per-category colors off)
 
     /// @summary Render any of the 6 vector-styled folder/file icon sets directly into a crisp BGRA bitmap (`16..64 px`).
     static RgbaIconBitmap render_styled_icon(
@@ -79,7 +80,8 @@ public:
         std::string_view ext_lower,
         bool is_dir,
         int px_size,
-        core::RgbaColor accent_or_tint);
+        core::RgbaColor accent_or_tint,
+        bool monochrome_tint = false);   // §8: when set, per-category colors are replaced by the tint
 
     /// @summary Return cached BGRA32 icon/thumbnail if already loaded in RAM or disk cache (`cache/thumbs/`).
     bool try_get_cached(std::string_view key, RgbaIconBitmap& out) const;

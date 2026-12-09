@@ -40,6 +40,7 @@ struct PreviewData {
     std::string subtitle;
     std::string encoding_label;
     std::string text_body;
+    std::vector<std::string> text_lines;   // same content as text_body, pre-split (scroll/select/copy)
     std::string image_path;
     uint64_t folder_files = 0;
     uint64_t folder_dirs  = 0;

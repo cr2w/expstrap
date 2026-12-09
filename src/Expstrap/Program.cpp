@@ -1,5 +1,5 @@
 /// @file Program.cpp
-/// @brief Entry point for `expstrap.exe` (`0.0.5.5`).
+/// @brief Entry point for `expstrap.exe` (`0.0.6`).
 ///        Installs atomic single-instance crash coordinator (`crash-YYYYMMDD-HHMMSS.log`, zero mojibake,
 ///        Open Folder & Restart actions), handles `--ifeo-shim` (`DEBUG_ONLY_THIS_PROCESS` bypass!),
 ///        `--apply-ifeo` / `--remove-ifeo` elevated helpers, initializes COM STA + portable data dir,
@@ -280,7 +280,7 @@ int app_main(const std::vector<std::string>& args, int cmd_show) {
             return run_headless_smoke_test();
         }
         if (a == "--version" || a == "-v") {
-            std::printf("expstrap 0.0.5.5\n");
+            std::printf("expstrap 0.0.6\n");
             return 0;
         }
         if (a == "--file-op-elevated") {
@@ -430,6 +430,22 @@ int app_main(const std::vector<std::string>& args, int cmd_show) {
 #endif
         });
         crash_coord.install_process_handlers();
+
+#if defined(_WIN32)
+        // §13 (v0.0.6): after an in-app update the self-updater script swaps binaries and relaunches;
+        // sweep any leftovers from that run (partial zip, extracted payload, stale .cmd) — this process
+        // IS the freshly updated build, so nothing else is writing to that folder anymore.
+        {
+            std::error_code ec;
+            const auto upd_dir = std::filesystem::temp_directory_path() / "expstrap-update";
+            if (std::filesystem::exists(upd_dir, ec)) {
+                for (const auto& entry : std::filesystem::directory_iterator(upd_dir, ec)) {
+                    std::filesystem::remove_all(entry.path(), ec);
+                }
+                std::filesystem::remove(upd_dir, ec);
+            }
+        }
+#endif
 
 #if defined(_WIN32)
     // §3.10: Single-instance handoff — when another expstrap is already running, forward the

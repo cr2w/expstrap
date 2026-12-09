@@ -426,7 +426,8 @@ BuiltContextMenu ShellContextMenuExtractor::build_menu(
     const core::MenuTargetContext& ctx,
     const core::ContextMenuConfig& custom_cfg,
     bool include_native_shell_extensions,
-    const std::vector<UnifiedMenuItem>& plugin_items) {
+    const std::vector<UnifiedMenuItem>& plugin_items,
+    bool pin_target_is_pinned) {
     const auto t0 = std::chrono::steady_clock::now();
     BuiltContextMenu built;
     active_session_.reset();
@@ -444,9 +445,10 @@ BuiltContextMenu ShellContextMenuExtractor::build_menu(
     // -----------------------------------------------------------------------
     bool extracted_com_menu = false;
 #if defined(_WIN32)
-    // §0.3 SAFETY GUARD: Never load native COM shell extensions in-process for `.lrc` or text files!
-    const bool is_text_target = !ctx.selected_paths.empty() &&
-        core::PreviewInspector::is_known_text_like_extension(core::PathUtils::extension_lower(ctx.selected_paths.front()));
+    // §0.3 (v0.0.6): native shell menus are used for scripts too — Explorer treats .bat/.cmd/.ps1
+    // as code, not fragile text, and that's where "Run as administrator" / 7-Zip come from.
+    // (SafeNative::try_invoke still contains any misbehaving extension.)
+    const bool is_text_target = false;
 
     if (include_native_shell_extensions && !is_text_target) {
         auto sess = std::make_unique<NativeSession>();
@@ -551,7 +553,7 @@ BuiltContextMenu ShellContextMenuExtractor::build_menu(
             add_std("std:open",       "Open", "Enter", "open", true);
             if (ctx.kind == core::MenuSelectionKind::SingleFolder) {
                 add_std("std:open_new_tab", "Open in New Tab", "Ctrl+Enter", "tab");
-                add_std("std:pin_quick",    "Pin to Quick Access", "", "pin");
+                add_std("std:pin_quick",    pin_target_is_pinned ? "Unpin from Quick Access" : "Pin to Quick Access", "", "pin");
             }
             append_sep();
             add_std("std:cut",        "Cut", "Ctrl+X", "cut");
@@ -577,8 +579,15 @@ BuiltContextMenu ShellContextMenuExtractor::build_menu(
             }
         }
     } else {
-        // Even when native IContextMenu succeeded, offer quick "Open in New Tab" + built-in ZIP actions at top for folders/archives
+        // Even when native IContextMenu succeeded, offer quick "Open in New Tab" + "Pin to Quick Access" for folders
         if (ctx.kind == core::MenuSelectionKind::SingleFolder) {
+            UnifiedMenuItem pin_item;
+            pin_item.id = "std:pin_quick";
+            pin_item.label = pin_target_is_pinned ? "Unpin from Quick Access" : "Pin to Quick Access";
+            pin_item.shortcut_hint = "";
+            pin_item.icon_glyph = "pin";
+            pin_item.origin = MenuEntryOrigin::BuiltInStandard;
+            built.items.insert(built.items.begin(), pin_item);
             UnifiedMenuItem open_tab;
             open_tab.id = "std:open_new_tab";
             open_tab.label = "Open in New Tab";

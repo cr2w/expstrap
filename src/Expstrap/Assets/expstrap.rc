@@ -12,12 +12,12 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "shipri"
       VALUE "FileDescription", "expstrap - Fast Portable Windows File Explorer"
-      VALUE "FileVersion", "0.0.5.5"
+      VALUE "FileVersion", "0.0.6"
       VALUE "InternalName", "expstrap"
       VALUE "LegalCopyright", "MIT License (c) 2026 shipri"
       VALUE "OriginalFilename", "expstrap.exe"
       VALUE "ProductName", "expstrap"
-      VALUE "ProductVersion", "0.0.5.5"
+      VALUE "ProductVersion", "0.0.6"
     END
   END
   BLOCK "VarFileInfo"

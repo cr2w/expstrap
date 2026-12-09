@@ -81,6 +81,8 @@ struct SidebarGroup {
     std::string id;
     std::string title;
     bool collapsed = false;
+    /// §10 (v0.0.7): built-in vector icon id for groups that carry one (custom groups); "" = none.
+    std::string icon;
     struct Node {
         std::string label;
         std::string icon;
@@ -110,7 +112,8 @@ enum class ActiveOverlay {
     PerformancePanel,       // §2.5 live Performance & Diagnostics panel
     SessionsDialog,         // §4.2 save / switch named tab & split-view sessions
     ConfirmPermanentDelete, // 0.0.5 destructive-action confirmation (§delete_to_recycle_bin)
-    HomeCustomize           // §16 (0.0.7): pin/unpin/reorder Home page cards
+    HomeCustomize,          // §16 (0.0.7): pin/unpin/reorder Home page cards
+    CustomSidebarGroups     // §10 (0.0.7): manage user-created sidebar groups
 };
 
 /// §17 (v0.0.7): the floating Quick View window was removed — the right-hand Info/Preview
@@ -445,6 +448,20 @@ public:
     std::vector<shell::QuickLink> ordered_home_cards() const;
     /// §16: effective full order including hidden cards (for the customize panel).
     std::vector<shell::QuickLink> full_home_cards() const;
+    // §10 (v0.0.7): user-created sidebar groups (persisted in settings.json `customSidebarGroups`).
+    void custom_group_add();
+    void custom_group_rename(std::string_view id, std::string_view title);
+    void custom_group_cycle_icon(std::string_view id);
+    void custom_group_remove(std::string_view id);
+    void custom_group_toggle_visible(std::string_view id);
+    void custom_group_toggle_collapsed(std::string_view id);
+    void custom_group_move(std::string_view id, int delta);
+    void custom_group_add_path(std::string_view id, std::string_view path);
+    void custom_group_remove_path(std::string_view id, size_t path_index);
+    void custom_group_begin_edit(std::string_view id);
+    void custom_group_end_edit(bool commit);
+    std::string& custom_group_edit_buffer() noexcept { return custom_group_edit_buffer_; }
+    const std::string& custom_group_edit_id() const noexcept { return custom_group_edit_id_; }
     void toggle_home_card(std::string_view target_path);
     void move_home_card(std::string_view target_path, int delta);
     void reset_home_cards();
@@ -602,6 +619,9 @@ private:
 
     ActiveOverlay overlay_ = ActiveOverlay::None;
     PreviewInteractionState preview_interaction_;
+    /// §10 (v0.0.7): inline title edit state for the Custom Sidebar Groups panel.
+    std::string custom_group_edit_id_;
+    std::string custom_group_edit_buffer_;
     std::vector<std::string> pending_permanent_delete_;
     FileOpDialogState file_op_dialog_;
     UntrustedPromptState untrusted_prompt_;

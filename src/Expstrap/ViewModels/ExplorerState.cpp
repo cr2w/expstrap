@@ -1762,6 +1762,127 @@ void MainViewModel::update_autocomplete() {
         10);
 }
 
+// §10 (v0.0.7): custom sidebar groups.
+void MainViewModel::custom_group_add() {
+    auto& groups = env_.settings().custom_sidebar_groups;
+    core::CustomSidebarGroup g;
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::system_clock::now().time_since_epoch()).count();
+    g.id = "cg-" + std::to_string(now) + "-" + std::to_string(groups.size() + 1);
+    size_t n = 1;
+    std::string base = "New Group";
+    bool taken = true;
+    while (taken) {
+        taken = false;
+        const std::string cand = base + " " + std::to_string(n);
+        for (const auto& o : groups) if (o.title == cand) { taken = true; ++n; break; }
+    }
+    g.title = base + " " + std::to_string(n);
+    g.icon = "folder";
+    groups.push_back(std::move(g));
+    env_.save_settings();
+    rebuild_sidebar();
+}
+
+void MainViewModel::custom_group_rename(std::string_view id, std::string_view title) {
+    const std::string t(title);
+    if (t.empty()) return;
+    for (auto& g : env_.settings().custom_sidebar_groups) {
+        if (g.id == id) { g.title = t; env_.save_settings(); rebuild_sidebar(); return; }
+    }
+}
+
+void MainViewModel::custom_group_cycle_icon(std::string_view id) {
+    static const char* kIcons[] = {"folder", "drive", "home", "desktop", "download", "image", "music",
+                                   "video",  "network", "gear", "pin", ""};
+    for (auto& g : env_.settings().custom_sidebar_groups) {
+        if (g.id != id) continue;
+        const std::string cur = g.icon;
+        size_t i = 0;
+        for (; i < std::size(kIcons); ++i) if (cur == kIcons[i]) break;
+        g.icon = kIcons[(i + 1) % std::size(kIcons)];
+        env_.save_settings();
+        rebuild_sidebar();
+        return;
+    }
+}
+
+void MainViewModel::custom_group_remove(std::string_view id) {
+    auto& groups = env_.settings().custom_sidebar_groups;
+    const auto it = std::remove_if(groups.begin(), groups.end(), [&](const core::CustomSidebarGroup& g) { return g.id == id; });
+    if (it == groups.end()) return;
+    groups.erase(it, groups.end());
+    env_.save_settings();
+    rebuild_sidebar();
+}
+
+void MainViewModel::custom_group_toggle_visible(std::string_view id) {
+    for (auto& g : env_.settings().custom_sidebar_groups) {
+        if (g.id == id) { g.visible = !g.visible; env_.save_settings(); rebuild_sidebar(); return; }
+    }
+}
+
+void MainViewModel::custom_group_toggle_collapsed(std::string_view id) {
+    for (auto& g : env_.settings().custom_sidebar_groups) {
+        if (g.id == id) { g.collapsed = !g.collapsed; env_.save_settings(); rebuild_sidebar(); return; }
+    }
+}
+
+void MainViewModel::custom_group_move(std::string_view id, int delta) {
+    auto& groups = env_.settings().custom_sidebar_groups;
+    const auto it = std::find_if(groups.begin(), groups.end(), [&](const core::CustomSidebarGroup& g) { return g.id == id; });
+    if (it == groups.end()) return;
+    const size_t idx = static_cast<size_t>(it - groups.begin());
+    const int ni = std::clamp(static_cast<int>(idx) + delta, 0, static_cast<int>(groups.size()) - 1);
+    if (static_cast<size_t>(ni) == idx) return;
+    std::swap(groups[idx], groups[static_cast<size_t>(ni)]);
+    env_.save_settings();
+    rebuild_sidebar();
+}
+
+void MainViewModel::custom_group_add_path(std::string_view id, std::string_view path) {
+    if (path.empty()) return;
+    for (auto& g : env_.settings().custom_sidebar_groups) {
+        if (g.id != id) continue;
+        if (std::find(g.paths.begin(), g.paths.end(), std::string(path)) == g.paths.end()) {
+            g.paths.emplace_back(path);
+            env_.save_settings();
+            rebuild_sidebar();
+        }
+        return;
+    }
+}
+
+void MainViewModel::custom_group_remove_path(std::string_view id, size_t path_index) {
+    for (auto& g : env_.settings().custom_sidebar_groups) {
+        if (g.id != id) continue;
+        if (path_index < g.paths.size()) {
+            g.paths.erase(g.paths.begin() + static_cast<std::ptrdiff_t>(path_index));
+            env_.save_settings();
+            rebuild_sidebar();
+        }
+        return;
+    }
+}
+
+void MainViewModel::custom_group_begin_edit(std::string_view id) {
+    for (const auto& g : env_.settings().custom_sidebar_groups) {
+        if (g.id == id) {
+            custom_group_edit_id_ = g.id;
+            custom_group_edit_buffer_ = g.title;
+            return;
+        }
+    }
+}
+
+void MainViewModel::custom_group_end_edit(bool commit) {
+    if (commit && !custom_group_edit_id_.empty()) {
+        custom_group_rename(custom_group_edit_id_, custom_group_edit_buffer_);
+    }
+    custom_group_edit_id_.clear();
+    custom_group_edit_buffer_.clear();
+}
+
 void MainViewModel::rebuild_sidebar() {
     sidebar_groups_.clear();
     const core::SidebarConfig& cfg = env_.sidebar();
@@ -1772,7 +1893,7 @@ void MainViewModel::rebuild_sidebar() {
         // §3.7: the Appearance toggles are a hard override, even when sidebar.json enables a group
         if (gspec.id == "system"  && !env_.settings().show_sidebar_system) continue;
         if (gspec.id == "network" && !env_.settings().show_sidebar_network) continue;
-        SidebarGroup grp{gspec.id, gspec.title, gspec.collapsed, {}};
+        SidebarGroup grp{gspec.id, gspec.title, gspec.collapsed, "", {}};
         for (const auto& item : gspec.items) {
             if (!item.visible) continue;
             grp.nodes.push_back({item.label, item.icon, item.path, -1.0, "", item.color_hex});
@@ -1798,23 +1919,34 @@ void MainViewModel::rebuild_sidebar() {
         sidebar_groups_.push_back(std::move(grp));
     }
 
+    // §10 (v0.0.7): user-created custom sidebar groups (settings.json) — appended after configured groups.
+    for (const auto& cg : env_.settings().custom_sidebar_groups) {
+        if (!cg.visible) continue;
+        SidebarGroup grp{cg.id, cg.title, cg.collapsed, cg.icon, {}};
+        for (const auto& p2 : cg.paths) {
+            grp.nodes.push_back({core::PathUtils::file_name(p2).empty() ? p2 : core::PathUtils::file_name(p2),
+                                 "folder", p2, -1.0, p2, ""});
+        }
+        sidebar_groups_.push_back(std::move(grp));
+    }
+
     // Fallback: if sidebar.json has no groups (fresh install), build the classic layout.
     if (sidebar_groups_.empty()) {
         if (!env_.settings().pinned_folders.empty()) {
-            SidebarGroup pin{"pinned", "Pinned", false, {}};
+            SidebarGroup pin{"pinned", "Pinned", false, "", {}};
             for (const auto& pf : env_.settings().pinned_folders) {
                 pin.nodes.push_back({core::PathUtils::file_name(pf), "pin", pf, -1.0, pf, ""});
             }
             sidebar_groups_.push_back(std::move(pin));
         }
-        SidebarGroup qa{"quick_access", "Quick Access", false, {}};
+        SidebarGroup qa{"quick_access", "Quick Access", false, "", {}};
         for (const auto& q : quick_links_) {
             if (q.target_path == "shell:NetworkPlacesFolder" || q.target_path == "shell:RecycleBinFolder") continue;
             qa.nodes.push_back({q.label, q.icon, q.target_path, -1.0, "", ""});
         }
         sidebar_groups_.push_back(std::move(qa));
         if (env_.settings().show_sidebar_system) {
-            SidebarGroup drv{"drives", "Drives", false, {}};
+            SidebarGroup drv{"drives", "Drives", false, "", {}};
             for (const auto& d : drives_) {
                 const std::string sub = core::FileEntry::format_bytes(d.free_bytes) + " free of " +
                                         core::FileEntry::format_bytes(d.total_bytes);
@@ -1823,7 +1955,7 @@ void MainViewModel::rebuild_sidebar() {
             sidebar_groups_.push_back(std::move(drv));
         }
         if (env_.settings().show_sidebar_network) {
-            SidebarGroup sys{"system", "System & Network", false, {
+            SidebarGroup sys{"system", "System & Network", false, "", {
                 {"Network",     "network", "shell:NetworkPlacesFolder", -1.0, "", ""},
                 {"Recycle Bin", "trash",   "shell:RecycleBinFolder",    -1.0, "", ""}
             }};
@@ -1843,6 +1975,7 @@ void MainViewModel::rebuild_sidebar() {
 void MainViewModel::toggle_sidebar_group(size_t index) {
     if (index >= sidebar_groups_.size()) return;
     const std::string id = sidebar_groups_[index].id;
+    if (id.rfind("cg-", 0) == 0) { custom_group_toggle_collapsed(id); return; }   // §10: collapse state lives in settings.json for custom groups
     sidebar_groups_[index].collapsed = !sidebar_groups_[index].collapsed;
     env_.sidebar().toggle_group_collapsed(id);
     env_.save_sidebar();

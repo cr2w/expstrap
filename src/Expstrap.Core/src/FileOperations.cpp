@@ -1278,6 +1278,28 @@ bool AppSettings::from_json_string(std::string_view text, AppSettings& out, std:
             if (v.is_string()) s.approved_plugin_hashes[k] = v.as_string();
         }
     }
+    if (root.contains("customSidebarGroups") && root.get("customSidebarGroups").is_array()) {
+        // §10 (v0.0.7): user-created sidebar groups.
+        for (const auto& v : root.get("customSidebarGroups").as_array()) {
+            if (!v.is_object()) continue;
+            CustomSidebarGroup g;
+            g.id        = v.get_string("id", "");
+            g.title     = v.get_string("title", "Custom Group");
+            g.icon      = v.get_string("icon", "folder");
+            g.visible   = v.get_bool("visible", true);
+            g.collapsed = v.get_bool("collapsed", false);
+            if (v.contains("paths") && v.get("paths").is_array()) {
+                for (const auto& pth : v.get("paths").as_array()) {
+                    if (pth.is_string()) g.paths.push_back(pth.as_string());
+                }
+            }
+            if (g.id.empty()) {
+                static uint64_t restored_seq = 0;
+                g.id = std::string("cg-restored-") + std::to_string(++restored_seq);
+            }
+            s.custom_sidebar_groups.push_back(std::move(g));
+        }
+    }
     if (root.contains("folderMemory") && root.get("folderMemory").is_object()) {
         for (const auto& [k, v] : root.get("folderMemory").as_object()) {
             if (!v.is_object()) continue;
@@ -1474,6 +1496,21 @@ std::string AppSettings::to_json_string(int indent) const {
         fm[k] = std::move(e);
     }
     root["folderMemory"] = std::move(fm);
+
+    JsonValue::Array csg;
+    for (const auto& g : custom_sidebar_groups) {
+        JsonValue j = JsonValue::Object{};
+        j["id"]        = g.id;
+        j["title"]     = g.title;
+        j["icon"]      = g.icon;
+        j["visible"]   = g.visible;
+        j["collapsed"] = g.collapsed;
+        JsonValue::Array pa;
+        for (const auto& pth : g.paths) pa.emplace_back(pth);
+        j["paths"] = std::move(pa);
+        csg.push_back(std::move(j));
+    }
+    root["customSidebarGroups"] = std::move(csg);
 
     JsonValue fio = JsonValue::Object{};
     for (const auto& [k, v] : folder_icon_overrides) fio[k] = v;

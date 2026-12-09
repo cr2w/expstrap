@@ -689,6 +689,27 @@ void test_settings_matrix_adaptive_theme_and_security() {
         CHECK_EQ(migrated3.folder_memory["D:\\legacy"].filter, std::string("archives"));
     }
 
+    // 1c. §10 (0.0.7): custom sidebar groups round-trip with pinned paths
+    {
+        AppSettings ss;
+        CustomSidebarGroup g;
+        g.id = "cg-1"; g.title = "Work"; g.icon = "drive"; g.visible = true; g.collapsed = true;
+        g.paths = {"D:\\Work", "D:\\Projects"};
+        CustomSidebarGroup g2;
+        g2.id = "cg-2"; g2.title = "Hidden Group"; g2.icon = ""; g2.visible = false;
+        ss.custom_sidebar_groups = {g, g2};
+        AppSettings rr;
+        CHECK_TRUE(AppSettings::from_json_string(ss.to_json_string(2), rr));
+        CHECK_EQ(rr.custom_sidebar_groups.size(), size_t(2));
+        CHECK_EQ(rr.custom_sidebar_groups[0].id, std::string("cg-1"));
+        CHECK_EQ(rr.custom_sidebar_groups[0].title, std::string("Work"));
+        CHECK_EQ(rr.custom_sidebar_groups[0].icon, std::string("drive"));
+        CHECK_EQ(rr.custom_sidebar_groups[0].collapsed, true);
+        CHECK_EQ(rr.custom_sidebar_groups[0].paths.size(), size_t(2));
+        CHECK_EQ(rr.custom_sidebar_groups[1].visible, false);
+        CHECK_EQ(rr.custom_sidebar_groups[1].icon, std::string(""));
+    }
+
     // 2. §3.3 OKLCH Adaptive Theme generator across dark, light, and high-contrast presets
     const RgbaColor seed_orange{217, 119, 6, 255};
     const auto ad_dark  = ThemeDefinition::generate_adaptive_theme(seed_orange, "dark");

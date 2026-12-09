@@ -231,6 +231,17 @@ struct FolderMemoryEntry {
     int64_t     touched_ms = 0;       // last-touch epoch ms (LRU eviction key)
 };
 
+/// §10 (v0.0.7): a user-created sidebar group, persisted in settings.json as `customSidebarGroups`.
+/// `icon` is a built-in vector icon id or "" (none) — no external image files.
+struct CustomSidebarGroup {
+    std::string id;             // app-generated, stable ("cg-<ms>-<seq>")
+    std::string title;
+    std::string icon = "folder";
+    bool        visible   = true;
+    bool        collapsed = false;
+    std::vector<std::string> paths;
+};
+
 struct AppSettings {
     int schema_version                = 2;
 
@@ -386,6 +397,8 @@ struct AppSettings {
     /// Capped LRU (kFolderMemoryCap entries, evicted by `touched_ms`), persisted in settings.json as `folderMemory`.
     std::unordered_map<std::string, FolderMemoryEntry> folder_memory;
     std::unordered_map<std::string, std::string> folder_icon_overrides; // §3.5 normalized folder -> tint hex or icon preset
+    /// §10 (v0.0.7): user-created sidebar groups (see CustomSidebarGroup).
+    std::vector<CustomSidebarGroup> custom_sidebar_groups;
     std::vector<ToolbarButtonSpec> toolbar_buttons = ToolbarButtonSpec::default_toolbar();
     std::vector<KeybindingSpec> keybindings        = KeybindingSpec::default_keybindings();
     std::vector<remote::SftpProfile> sftp_profiles;

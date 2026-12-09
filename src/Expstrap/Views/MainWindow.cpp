@@ -2184,8 +2184,13 @@ void MainWindow::render_sidebar(float x, float y, float w, float h) {
         const auto& grp = groups[gi];
         if (cy + 24.0f > y + h) break;
 
+        float hdr_x = x + 12.0f;
+        if (!grp.icon.empty()) {
+            draw_vector_icon(br, grp.icon, x + 10.0f, cy + 2.0f, 17.0f, th.colors.text_muted);
+            hdr_x = x + 34.0f;
+        }
         const std::string hdr = (grp.collapsed ? "> " : "v ") + grp.title;
-        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_muted, hdr, {x + 12.0f, cy, x + w - 8.0f, cy + 22.0f});
+        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_muted, hdr, {hdr_x, cy, x + w - 8.0f, cy + 22.0f});
         hit_zones_.push_back({HitZone::Kind::SidebarGroupToggle, x, cy, w, 22.0f, gi, {}, false, 0});
         cy += 24.0f;
 
@@ -3467,8 +3472,40 @@ void MainWindow::render_settings_window(ID2D1SolidColorBrush* br, float win_w, f
                 cy += 28.0f;
             }
         }
+        // §10 (v0.0.7): custom sidebar groups — show/hide here, manage in the panel (rename, icon, pinned paths, reorder, delete).
+        {
+            const auto& cgs = vm_.env().settings().custom_sidebar_groups;
+            if (!cgs.empty()) {
+                draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, "Custom Groups",
+                               {body.left, cy + 2.0f, body.right - 8.0f, cy + 22.0f});
+                cy += 24.0f;
+                for (size_t gi = 0; gi < cgs.size(); ++gi) {
+                    const auto& g = cgs[gi];
+                    const D2D1_RECT_F row{body.left, cy, body.right - 8.0f, cy + 24.0f};
+                    const bool vis = g.visible;
+                    draw_rect_themed(rt_, br, th, row, 3.0f, vis ? th.colors.surface : th.colors.background, &th.colors.border);
+                    if (!g.icon.empty()) draw_vector_icon(br, g.icon, row.left + 8.0f, row.top + 3.0f, 16.0f, th.colors.text_secondary);
+                    draw_utf8_text(rt_, fmt_small_, br, vis ? th.colors.text_primary : th.colors.text_muted,
+                                   g.title + "  (" + std::to_string(g.paths.size()) + " pinned)",
+                                   {row.left + (g.icon.empty() ? 10.0f : 30.0f), row.top, row.right - 140.0f, row.bottom});
+                    const D2D1_RECT_F vis_b{row.right - 124.0f, row.top + 2.0f, row.right - 88.0f, row.bottom - 2.0f};
+                    draw_rect_themed(rt_, br, th, vis_b, 3.0f, vis ? th.colors.accent : th.colors.surface_alt, &th.colors.border);
+                    draw_utf8_text(rt_, fmt_small_, br, vis ? core::RgbaColor{255,255,255,255} : th.colors.text_muted,
+                                   vis ? "shown" : "hidden", {vis_b.left + 3.0f, vis_b.top, vis_b.right, vis_b.bottom});
+                    hit_zones_.push_back({HitZone::Kind::CustomGroupVis, vis_b.left, vis_b.top, vis_b.right - vis_b.left, vis_b.bottom - vis_b.top, 0, g.id, false, 0});
+                    cy += 28.0f;
+                }
+            }
+            const D2D1_RECT_F mgr_b{body.left, cy + 2.0f, body.left + 220.0f, cy + 28.0f};
+            draw_rect_themed(rt_, br, th, mgr_b, 4.0f, th.colors.surface_alt, &th.colors.accent);
+            draw_utf8_text(rt_, fmt_body_, br, th.colors.text_primary,
+                           cgs.empty() ? "+ New Custom Group..." : "Manage Custom Groups...",
+                           {mgr_b.left + 12.0f, mgr_b.top, mgr_b.right, mgr_b.bottom});
+            hit_zones_.push_back({HitZone::Kind::CustomGroupManage, mgr_b.left, mgr_b.top, 220.0f, 26.0f, 0, {}, false, 0});
+            cy += 34.0f;
+        }
         draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted,
-                       "Tip: edit expstrap/data/sidebar.json for full pin/rename/reorder control (pinned folders + home tiles).",
+                       "Tip: edit expstrap/data/sidebar.json for full pin/rename/reorder control (pinned folders + home tiles). Custom groups live in settings.json.",
                        {body.left, cy + 2.0f, body.right - 8.0f, cy + 20.0f});
         cy += 26.0f;
         const D2D1_RECT_F te_card{body.left, cy, body.right - 8.0f, cy + 56.0f};
@@ -4520,6 +4557,101 @@ void MainWindow::render_active_overlay(float win_w, float win_h) {
         draw_utf8_text(rt_, fmt_bold_, br, {255, 255, 255, 255}, "Done",
                        {done_btn.left + 34.0f, done_btn.top, done_btn.right, done_btn.bottom});
         hit_zones_.push_back({HitZone::Kind::OverlayCloseBtn, done_btn.left, done_btn.top, 120.0f, 30.0f, 0, {}, false, 0});
+    } else if (ov == vm::ActiveOverlay::CustomSidebarGroups) {
+        // §10 (v0.0.7): manage user-created sidebar groups — rename, icon, pinned paths, order, delete.
+        const auto& cgs = vm_.env().settings().custom_sidebar_groups;
+        const float pw = 600.0f;
+        float content_h = 0.0f;
+        for (const auto& g : cgs) content_h += 46.0f + static_cast<float>(g.paths.size()) * 21.0f;
+        const float ph = std::clamp(152.0f + content_h, 236.0f, std::min(620.0f, win_h - 36.0f));
+        const float px = (win_w - pw) * 0.5f, py = (win_h - ph) * 0.5f;
+        draw_rect_themed(rt_, br, th, {px, py, px + pw, py + ph}, th.metrics.corner_radius + 2.0f, th.colors.surface, &th.colors.border);
+        draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, "S I D E B A R",
+                       {px + 20.0f, py + 12.0f, px + 300.0f, py + 28.0f});
+        draw_utf8_text(rt_, fmt_title_, br, th.colors.text_primary, "Custom Groups",
+                       {px + 20.0f, py + 24.0f, px + 400.0f, py + 54.0f});
+        const D2D1_RECT_F x_btn{px + pw - 44.0f, py + 18.0f, px + pw - 14.0f, py + 44.0f};
+        draw_rect_themed(rt_, br, th, x_btn, 4.0f, th.colors.surface_alt, &th.colors.border);
+        draw_utf8_text(rt_, fmt_body_, br, th.colors.text_primary, "X", {x_btn.left, x_btn.top, x_btn.right, x_btn.bottom});
+        hit_zones_.push_back({HitZone::Kind::OverlayCloseBtn, x_btn.left, x_btn.top, 30.0f, 26.0f, 0, {}, false, 0});
+        draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary,
+                       "One icon per group · click the icon to cycle · click the title to rename · saved instantly",
+                       {px + 20.0f, py + 56.0f, px + pw - 20.0f, py + 74.0f});
+
+        const float body_bottom = py + ph - 52.0f;
+        const D2D1_RECT_F rows_clip{px, py + 76.0f, px + pw, body_bottom};
+        rt_->PushAxisAlignedClip(rows_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        float ry = py + 82.0f;
+        for (size_t i = 0; i < cgs.size() && ry < body_bottom; ++i) {
+            const auto& g = cgs[i];
+            const bool editing = (vm_.custom_group_edit_id() == g.id);
+            // icon cycle button
+            const D2D1_RECT_F icon_b{px + 16.0f, ry + 2.0f, px + 16.0f + 30.0f, ry + 32.0f};
+            draw_rect_themed(rt_, br, th, icon_b, 4.0f, th.colors.input_bg, &th.colors.border);
+            if (!g.icon.empty()) draw_vector_icon(br, g.icon, icon_b.left + 6.0f, icon_b.top + 5.0f, 18.0f, th.colors.accent);
+            else draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, "—", {icon_b.left, icon_b.top, icon_b.right, icon_b.bottom});
+            hit_zones_.push_back({HitZone::Kind::CustomGroupIconCycle, icon_b.left, icon_b.top, 30.0f, 30.0f, 0, g.id, false, 0});
+            // title field (click to rename inline)
+            const D2D1_RECT_F title_b{icon_b.right + 8.0f, ry + 2.0f, icon_b.right + 8.0f + 214.0f, ry + 32.0f};
+            draw_rect_themed(rt_, br, th, title_b, 4.0f, th.colors.input_bg, editing ? &th.colors.accent : &th.colors.border);
+            const std::string shown = editing ? (vm_.custom_group_edit_buffer() + "|") : g.title;
+            draw_utf8_text(rt_, editing ? fmt_bold_ : fmt_body_, br, th.colors.text_primary, shown,
+                           {title_b.left + 10.0f, title_b.top, title_b.right - 6.0f, title_b.bottom});
+            hit_zones_.push_back({HitZone::Kind::CustomGroupTitleEdit, title_b.left, title_b.top, title_b.right - title_b.left, 30.0f, 0, g.id, false, 0});
+            // add-folder button
+            const D2D1_RECT_F addf_b{title_b.right + 8.0f, ry + 2.0f, title_b.right + 8.0f + 96.0f, ry + 32.0f};
+            draw_rect_themed(rt_, br, th, addf_b, 4.0f, th.colors.surface_alt, &th.colors.border);
+            draw_utf8_text(rt_, fmt_small_, br, th.colors.text_primary, "+ Folder",
+                           {addf_b.left + 16.0f, addf_b.top, addf_b.right, addf_b.bottom});
+            hit_zones_.push_back({HitZone::Kind::CustomGroupAddFolder, addf_b.left, addf_b.top, 96.0f, 30.0f, 0, g.id, false, 0});
+            // order + delete
+            const float bx = addf_b.right + 10.0f;
+            const D2D1_RECT_F up_b{bx, ry + 2.0f, bx + 26.0f, ry + 32.0f};
+            const D2D1_RECT_F dn_b{bx + 30.0f, ry + 2.0f, bx + 56.0f, ry + 32.0f};
+            const D2D1_RECT_F del_b{bx + 60.0f, ry + 2.0f, bx + 86.0f, ry + 32.0f};
+            draw_rect_themed(rt_, br, th, up_b, 4.0f, th.colors.surface_alt, &th.colors.border);
+            draw_rect_themed(rt_, br, th, dn_b, 4.0f, th.colors.surface_alt, &th.colors.border);
+            draw_rect_themed(rt_, br, th, del_b, 4.0f, th.colors.surface_alt, &core::RgbaColor{200, 80, 80, 255});
+            br->SetColor(to_d2d(th.colors.text_primary));
+            const float ucy = (up_b.top + up_b.bottom) * 0.5f, dcx = (dn_b.left + dn_b.right) * 0.5f;
+            rt_->DrawLine({up_b.left + 6.0f, ucy + 3.0f}, {(up_b.left + up_b.right) * 0.5f, ucy - 4.0f}, br, 1.8f);
+            rt_->DrawLine({(up_b.left + up_b.right) * 0.5f, ucy - 4.0f}, {up_b.right - 6.0f, ucy + 3.0f}, br, 1.8f);
+            rt_->DrawLine({dn_b.left + 6.0f, ucy - 3.0f}, {dcx, ucy + 4.0f}, br, 1.8f);
+            rt_->DrawLine({dcx, ucy + 4.0f}, {dn_b.right - 6.0f, ucy - 3.0f}, br, 1.8f);
+            draw_utf8_text(rt_, fmt_small_, br, core::RgbaColor{225, 110, 110, 255}, "X", del_b);
+            hit_zones_.push_back({HitZone::Kind::CustomGroupUp, up_b.left, up_b.top, 26.0f, 30.0f, 0, g.id, false, 0});
+            hit_zones_.push_back({HitZone::Kind::CustomGroupDown, dn_b.left, dn_b.top, 26.0f, 30.0f, 0, g.id, false, 0});
+            hit_zones_.push_back({HitZone::Kind::CustomGroupDelete, del_b.left, del_b.top, 26.0f, 30.0f, 0, g.id, false, 0});
+            ry += 40.0f;
+            // pinned path sub-rows
+            for (size_t pi = 0; pi < g.paths.size() && ry + 20.0f <= body_bottom; ++pi) {
+                const std::string& pth = g.paths[pi];
+                const D2D1_RECT_F pr{px + 54.0f, ry, px + pw - 16.0f, ry + 19.0f};
+                draw_vector_icon(br, "folder", pr.left, pr.top + 2.0f, 13.0f, th.colors.text_muted);
+                std::string disp = pth;
+                if (disp.size() > 52) disp = "..." + disp.substr(disp.size() - 49);
+                draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary, disp,
+                               {pr.left + 20.0f, pr.top, pr.right - 30.0f, pr.bottom});
+                const D2D1_RECT_F rm_b{pr.right - 22.0f, pr.top, pr.right, pr.bottom};
+                draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, "x", rm_b);
+                hit_zones_.push_back({HitZone::Kind::CustomGroupRemovePath, rm_b.left, rm_b.top, 22.0f, 19.0f, pi, g.id, false, 0});
+                ry += 21.0f;
+            }
+            ry += 6.0f;
+        }
+        rt_->PopAxisAlignedClip();
+
+        const float fy = py + ph - 44.0f;
+        const D2D1_RECT_F new_b{px + 20.0f, fy, px + 20.0f + 170.0f, fy + 30.0f};
+        draw_rect_themed(rt_, br, th, new_b, 4.0f, th.colors.surface_alt, &th.colors.accent);
+        draw_utf8_text(rt_, fmt_body_, br, th.colors.text_primary, "+ New Group",
+                       {new_b.left + 14.0f, new_b.top, new_b.right, new_b.bottom});
+        hit_zones_.push_back({HitZone::Kind::CustomGroupAdd, new_b.left, new_b.top, 170.0f, 30.0f, 0, {}, false, 0});
+        const D2D1_RECT_F done_b{px + pw - 140.0f, fy, px + pw - 20.0f, fy + 30.0f};
+        draw_rect_themed(rt_, br, th, done_b, 4.0f, th.colors.accent);
+        draw_utf8_text(rt_, fmt_bold_, br, {255, 255, 255, 255}, "Done",
+                       {done_b.left + 36.0f, done_b.top, done_b.right, done_b.bottom});
+        hit_zones_.push_back({HitZone::Kind::OverlayCloseBtn, done_b.left, done_b.top, 120.0f, 30.0f, 0, {}, false, 0});
     } else if (ov == vm::ActiveOverlay::ContextMenuEditor) {
         const float pw = 660.0f, ph = 440.0f;
         const float px = (win_w - pw) * 0.5f, py = (win_h - ph) * 0.5f;
@@ -5245,6 +5377,59 @@ void MainWindow::on_left_click(float px, float py, bool double_click, bool ctrl,
             case HitZone::Kind::HomeCustomizeReset:
                 vm_.reset_home_cards();
                 return;
+            case HitZone::Kind::CustomGroupManage:
+                vm_.set_overlay(vm::ActiveOverlay::CustomSidebarGroups);
+                return;
+            case HitZone::Kind::CustomGroupVis:
+                vm_.custom_group_toggle_visible(it->payload);
+                return;
+            case HitZone::Kind::CustomGroupTitleEdit:
+                if (vm_.custom_group_edit_id() == it->payload) vm_.custom_group_end_edit(true);
+                else vm_.custom_group_begin_edit(it->payload);
+                return;
+            case HitZone::Kind::CustomGroupIconCycle:
+                vm_.custom_group_end_edit(false);
+                vm_.custom_group_cycle_icon(it->payload);
+                return;
+            case HitZone::Kind::CustomGroupUp:
+                vm_.custom_group_move(it->payload, -1);
+                return;
+            case HitZone::Kind::CustomGroupDown:
+                vm_.custom_group_move(it->payload, +1);
+                return;
+            case HitZone::Kind::CustomGroupDelete:
+                vm_.custom_group_end_edit(false);
+                vm_.custom_group_remove(it->payload);
+                return;
+            case HitZone::Kind::CustomGroupAdd:
+                vm_.custom_group_end_edit(false);
+                vm_.custom_group_add();
+                return;
+            case HitZone::Kind::CustomGroupAddFolder: {
+                const std::string gid = it->payload;
+                IFileOpenDialog* dlg = nullptr;
+                if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&dlg))) && dlg) {
+                    DWORD opts = 0;
+                    dlg->GetOptions(&opts);
+                    dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+                    if (SUCCEEDED(dlg->Show(hwnd_))) {
+                        IShellItem* res_item = nullptr;
+                        if (SUCCEEDED(dlg->GetResult(&res_item)) && res_item) {
+                            PWSTR fpath = nullptr;
+                            if (SUCCEEDED(res_item->GetDisplayName(SIGDN_FILESYSPATH, &fpath)) && fpath) {
+                                vm_.custom_group_add_path(gid, win::wide_to_utf8(fpath));
+                                CoTaskMemFree(fpath);
+                            }
+                            res_item->Release();
+                        }
+                    }
+                    dlg->Release();
+                }
+                return;
+            }
+            case HitZone::Kind::CustomGroupRemovePath:
+                vm_.custom_group_remove_path(it->payload, it->index);
+                return;
             case HitZone::Kind::HomeOpenFolderBtn: {
                 IFileOpenDialog* dlg = nullptr;
                 if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&dlg))) && dlg) {
@@ -5663,6 +5848,23 @@ void MainWindow::on_key_down(WPARAM vk, bool ctrl, bool shift, bool alt) {
         return;
     }
 
+    if (vm_.active_overlay() == vm::ActiveOverlay::CustomSidebarGroups) {
+        if (vk == VK_ESCAPE) {
+            if (!vm_.custom_group_edit_id().empty()) vm_.custom_group_end_edit(false);
+            else vm_.set_overlay(vm::ActiveOverlay::None);
+            return;
+        }
+        if (vk == VK_RETURN) { vm_.custom_group_end_edit(true); return; }
+        if (vk == VK_BACK) {
+            if (!vm_.custom_group_edit_id().empty()) {
+                auto& buf = vm_.custom_group_edit_buffer();
+                if (!buf.empty()) utf8_pop_back(buf);
+            }
+            return;
+        }
+        return;
+    }
+
     if (vm_.active_overlay() == vm::ActiveOverlay::ThemeEditor) {
         auto& te = vm_.theme_editor_ui();
         if (vk == VK_ESCAPE) {
@@ -5866,6 +6068,8 @@ void MainWindow::on_char_input(wchar_t ch) {
         vm_.settings_ui().editing_buffer += utf8;
     } else if (vm_.active_overlay() == vm::ActiveOverlay::SettingsWindow && vm_.settings_ui().search_focused) {
         vm_.settings_ui().search_query += utf8;
+    } else if (vm_.active_overlay() == vm::ActiveOverlay::CustomSidebarGroups) {
+        if (!vm_.custom_group_edit_id().empty()) vm_.custom_group_edit_buffer() += utf8;
     } else if (vm_.active_overlay() == vm::ActiveOverlay::ThemeEditor) {
         auto& te = vm_.theme_editor_ui();
         if (te.name_editing) te.name_buffer += utf8;

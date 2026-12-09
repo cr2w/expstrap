@@ -4,13 +4,13 @@
 
 <h1 align="center">expstrap</h1>
 
-<p align="center"><strong>fast, lightweight, portable windows explorer replacement</strong> · native c++20 + direct2d · zero telemetry · <code>0.0.6</code></p>
+<p align="center"><strong>fast, lightweight, portable windows explorer replacement</strong> · native c++20 + direct2d · zero telemetry · <code>0.0.7</code></p>
 
 <p align="center">
   <img src="docs/screenshots/cold-start.gif" width="640" alt="expstrap cold start — opens to the home page in milliseconds (capture from an earlier build)" />
 </p>
 
-<p align="center"><sub>cold start, captured on an earlier build — the 0.0.6 ui adds the remade theme editor, icon recoloring and drag &amp; drop polish described below</sub></p>
+<p align="center"><sub>cold start, captured on an earlier build — the 0.0.7 ui adds Adaptive Studio, custom sidebar groups and Home-page customization described below</sub></p>
 
 ## why expstrap
 
@@ -50,7 +50,7 @@
 
 ## run portable
 
-1. download `expstrap-0.0.6-win-x64.zip` or `expstrap-0.0.6-win-arm64.zip` from [releases](https://github.com/shipri/expstrap/releases).
+1. download `expstrap-0.0.7-win-x64.zip` or `expstrap-0.0.7-win-arm64.zip` from [releases](https://github.com/shipri/expstrap/releases).
 2. extract anywhere — no installer, no admin.
 3. double-click `expstrap.exe`.
 
@@ -97,7 +97,7 @@ docs:
 - [x] `0.0.5` — GitHub update check + in-app auto-update, preview pane audio transport, archive/app previews, single-view picker, reworked first-run setup
 - [x] `0.0.5.5` — single-instance `wm_copydata` forwarding, toolbar filter menu, retry-as-admin on file-op failures, type-to-search unification, adaptive single-submenu, in-app theme editor v1
 - [x] `0.0.6` — rename editor v2, drag & drop visuals + dwell navigation, per-folder filters, sort icons menu, theme editor remake, icon recoloring, exact file-op errors + windows-gui handoff, native verb merging (run as administrator / 7-zip), folder trees in the info panel, pinned folders (drag or right-click), updater temp cleanup
-- [ ] `0.0.7` — adaptive studio (live OKLCH seed → whole-app repaint, saved into settings), remade advanced token editor (SV-square + hue picker, hex & R/G/B fields, scrollable token list), theme cards render each palette's own font & button style, type-to-search/backspace latch fixes, press-flash feedback, dwell-to-navigate tuning
+- [x] `0.0.7` — adaptive studio (live OKLCH seed → whole-app repaint, saved into settings), remade advanced token editor (SV-square + hue picker, hex & R/G/B fields, scrollable token list), theme cards render each palette's own font & button style, per-folder sort/filter/view memory (LRU, 200 cap), Quick View window removed (right panel owns the preview), custom sidebar groups (settings.json), Home-page card customize, type-to-search/backspace latch fixes, dwell-to-navigate tuning
 - [ ] `0.1.0-beta` — indexed content search, cloud provider status badges, multi-tab workspace profiles
 
 see [`CHANGELOG.md`](CHANGELOG.md) for the full per-release history.

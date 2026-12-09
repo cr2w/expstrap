@@ -5,7 +5,37 @@ All notable changes to `expstrap` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.0.6] - 2026-12-07
+## [0.0.7] - 2026-12-09
+
+Stable release. The 0.0.6 feedback batch continued and closed out: Adaptive Studio (live whole-app theme from any seed), the remade Advanced token editor, per-folder memory of sort/filter/view, custom sidebar groups, Home-page customization, and the final removal of the floating Quick View window. Windows runtime behavior is not fully smoke-tested — items marked “implemented” ship without manual verification.
+
+### Added
+- **Adaptive Studio (Appearance → Adaptive Theme + Theme Editor → Adaptive):** pick any seed color (swatches, SV-square + hue strip, or typed hex/RGB) and every open window repaints live as you drag. Variant chips (Auto / Light / Dark) select the preset; Save commits `adaptiveSeedHex` / `adaptivePreset` to `settings.json`. Adaptive derives the full palette with OKLCH and ships as its own Appearance section.
+- **Per-folder memory (§3.8):** the sort column + direction, quick filter and view mode (details/list/grid/tiles) are remembered per folder and restored on re-entry. LRU-capped at 200 folders in `settings.json` (`folderMemory`); the legacy `perFolderFilters` map migrates automatically on first load. `behavior.remember_filter` renamed semantically to *Remember Folder State* (same setting key).
+- **Custom sidebar groups (Settings → Appearance → Custom Groups):** create your own sidebar groups — rename inline, cycle a built-in vector icon (or none — no external image files), pin any folders via the folder picker, reorder, hide/show (Appearance), delete. The Manage panel (`Custom Groups → Manage…`) does everything in place; collapse state, visibility, icon and pinned paths persist in `settings.json` (`customSidebarGroups`).
+- **Home page customize:** a `Customize` button on the Home page opens the card customizer — tick to show/hide quick-access cards, arrows reorder them, `Reset to default` restores the factory layout. Order + hidden set persist in `settings.json` (`homeCardOrder` / `homeHiddenCards`).
+- **Advanced Theme Editor remake:** HSV picker (SV-square + hue strip), hex and per-channel R/G/B fields with Tab cycling (hex → R → G → B), and a scrollable, clipped token list (mouse wheel) instead of the unscrollable 2-column grid.
+- **Theme gallery cards:** each saved theme renders its live sample with its own font (semi-bold cache) and button radius / border width / bevel from the palette’s metrics.
+- **Type-to-search / Backspace latch:** plain-printable characters start incremental search only when nothing else claims them; after any search activity, Backspace deletes search text (never ascends the folder) until you leave the search box.
+
+### Changed
+- **Quick View window removed for good:** the floating preview window is deleted — the right-hand Info/Preview panel IS the preview (folder tree, scrollable/selectable/copyable text, zoomable images, audio/video transport). `Space` toggles the panel; `view:quick_view` / `file:quick_view` command ids remain as deprecated aliases that pin and open the panel.
+- **Sort menu write-through:** choosing a sort column/direction from the toolbar menu or `view:details|list|grid|tiles` commands now counts as a per-folder memory touch (along with folder-size sort).
+- **IFEO toggle (Integration → system-wide explorer redirect):** the UAC consent prompt now appears only when the HKLM state actually has to change; enabling/disabling when the registry already agrees is a no-op with an explanation in the banner. (IFEO is machine-wide by Windows design — the admin helper and UAC stay.)
+- **Dwell-to-navigate:** hold ≥880 ms shows the "Open …" label; auto-entry fires at 1100 ms (was 750 ms).
+- **Version strings & packaging:** `0.0.7` everywhere (CMake project, resources, `--version`, About descriptor, portable packaging, README, CI fallback).
+
+### Fixed
+- **Theme Editor → Advanced:** token rows painted underneath the pinned Live Preview strip because the 2-column grid overflowed its bounds — the list is now clipped to its own scroll viewport.
+- **Press-feedback flash:** accent fill blooms and fades (0.34·k alpha, k = clamp(1 − t/0.28)); no border ring.
+- **Stale Quick View declaration** in `MainWindow.hpp` (`render_quick_view_popup`) removed — the window does not exist anymore.
+
+### Notes
+- **Real screenshots** for the README are still pending (no capture environment in the build sandbox).
+- Windows runtime is not fully smoke-tested; the file-op error handoff (§9), submenu expansion (§19), drag & drop visuals (§5), IFEO elevation flow and the new Custom Groups / Home Customize panels in particular need a real-machine pass.
+- Stable channel (`releases/latest`) points at this release; the pre-release channel remains separate.
+
+## [0.0.6] - 2026-12-09
 
 The 18-point feedback batch (plus the context-menu submenu regression fix). Rename editor, type-to-search, drag & drop, filter persistence, sorting, Theme Editor remake with icon recoloring, exact file-op errors, native shell verbs in the menu, Quick View upgrades, pinned-folder shortcuts, and the updater temp-dir cleanup. Windows runtime behavior is not fully smoke-tested — items marked “implemented” ship without manual verification.
 

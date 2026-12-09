@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Stages and packages the self-contained portable expstrap distribution (v0.0.6):
+Stages and packages the self-contained portable expstrap distribution (v0.0.7):
 
 expstrap-<version>-win-<arch>/
 ├─ expstrap.exe
@@ -133,7 +133,7 @@ SEEDED_CONTEXT_MENU = {
     ],
 }
 
-PORTABLE_README_TXT = """expstrap 0.0.6 (Portable Edition)
+PORTABLE_README_TXT = """expstrap 0.0.7 (Portable Edition)
 =======================================
 
 Quick Start:
@@ -197,7 +197,7 @@ def find_artifact(bin_dir: Path, filename: str) -> Path:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Package portable expstrap release archive.")
     parser.add_argument("--build-dir", required=True, help="CMake build directory containing bin/expstrap.exe")
-    parser.add_argument("--version", default="0.0.6", help="Release version (e.g. 0.0.6)")
+    parser.add_argument("--version", default="0.0.7", help="Release version (e.g. 0.0.7)")
     parser.add_argument("--arch", default="x64", help="Target architecture (x64 or arm64)")
     parser.add_argument("--out-dir", default="dist", help="Output directory for zip archives")
     parser.add_argument("--include-src", action="store_true", help="Also build expstrap-<version>-src.zip")
@@ -298,18 +298,15 @@ def main() -> int:
         "Fast, lightweight, zero-bloat Windows Explorer replacement. Portable-only: extract anywhere and run `expstrap.exe` — no installer, no admin rights, and zero mandatory registry writes.",
         "",
         f"### Key Fixes & Highlights in `{args.version}`",
-        "- **Heads-up:** `0.0.6-unstable` is an *unstable* feedback-batch release — rename editor v2, drag & drop polish, theme editor remake with icon recoloring, exact file-operation errors, native shell-verb merging, quick-view upgrades and update channels. **Windows runtime behavior is not yet smoke-tested — run at your own risk.**",
-        "- **Rename editor v2:** real in-place input — caret movement, mouse-drag selection, double-click word select, multi-byte (Cyrillic/CJK) safe Backspace (no more “deletes half a letter”).",
-        "- **Type-to-search:** Space no longer starts search (Space opens Quick View); every other printable character — letters, digits, symbols — starts an incremental search.",
-        "- **Drag & drop:** visible drag ghost + drop-target highlight with destination badge; ~750 ms dwell-to-navigate on folder rows; dropping back into the source folder no longer creates “Copy of …”.",
-        "- **Per-folder filters** are remembered and restored per folder; the size/sort button opens a sorting dropdown with matching icons; optional toggleable column headers.",
-        "- **Theme Editor remake + recolorable icons:** segmented Simple/Advanced control, one-click OKLCH seed swatches, per-token swatches, live mini-chrome preview; paint file/folder/archive/drive/sidebar glyphs with one color (theme accent or custom hex) — Settings → Appearance → Recolor File Icons.",
-        "- **Honest file-operation errors:** every failure now carries the real underlying reason; when unknown, expstrap says it is unstable for that operation and can hand it off to the default Windows GUI instead of failing silently.",
-        "- **Context menu:** native shell verbs (Run as administrator, 7-Zip, Open as administrator) are merged, not shadowed; 7-Zip / Send To submenus now expand on hover — the harvest-then-never-expand bug is fixed.",
-        "- **Quick View:** folders show a real file tree; text previews are scrollable and selectable/copyable (Ctrl+C).",
-        "- **Pin your own folders** by dragging onto the Pinned sidebar group or right-click → pin.",
-        "- **Update channels (Settings → About):** Stable (GitHub Latest release only) vs Pre-release (unstable builds, separate download channel); switching re-checks immediately.",
-        "- **Updater temp cleanup:** the temp folder used for an in-app update is removed after the swap.",
+        "- **Adaptive Studio:** pick any seed color (or type a seed hex) and every open window repaints live — Save commits your Adaptive theme to `settings.json`; Adaptive is now its own Appearance section alongside Simple/Advanced Theme Editor modes.",
+        "- **Per-folder memory:** the sort column + direction, filter and view mode are remembered per folder and restored on re-entry (LRU-capped at 200 folders in `settings.json` as `folderMemory`; legacy `perFolderFilters` migrates automatically).",
+        "- **Quick View window removed:** the floating preview window is gone — the right-hand Info/Preview panel is the preview (folder trees, scrollable/selectable text, images, media transport). Space still toggles it.",
+        "- **Custom sidebar groups:** create your own sidebar groups (Settings → Appearance → Custom Groups, or the Manage panel) — rename inline, cycle one built-in vector icon (or none), pin any folders via a folder picker, reorder, hide/show, delete. Stored in `settings.json` (`customSidebarGroups`).",
+        "- **Home page customize:** the new Customize button on the Home page lets you pin/unpin and reorder the quick-access cards; the hidden set and order persist in `settings.json` (`homeCardOrder` / `homeHiddenCards`).",
+        "- **Floating drag & dwell:** hovering a folder row while dragging auto-enters it after ~1100 ms; dropped items never create “Copy of …” inside the source folder.",
+        "- **Explorer integration:** Win+E replacement, context verb, double-click override (HKCU, no admin) and the opt-in system-wide IFEO redirect (one UAC consent, machine-wide — requires an admin helper by design).",
+        "- **Honest file-operation errors** carry the real underlying reason and can hand off to the Windows GUI; native shell verbs (Run as administrator / 7-Zip) are merged, not shadowed; submenus expand on hover.",
+        "- **Update channels (Settings → About):** Stable (GitHub Latest only) vs Pre-release; switching re-checks immediately.",
         "",
         "### SHA-256 Checksums",
         "```text",

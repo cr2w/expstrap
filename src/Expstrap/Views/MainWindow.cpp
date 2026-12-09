@@ -34,8 +34,9 @@ constexpr UINT WM_EXPSTRAP_ACTIVATE_EXISTING = WM_APP + 45; // single-instance a
 constexpr UINT_PTR TIMER_SUBMENU_HOVER = 0xE571;
 constexpr UINT_PTR TIMER_PREVIEW_DEBOUNCE = 0xE572;
 constexpr UINT_PTR TIMER_FS_DEBOUNCE      = 0xE573;
-constexpr UINT_PTR TIMER_QUICKVIEW_MEDIA   = 0xE574;
+constexpr UINT_PTR TIMER_PANEL_MEDIA   = 0xE574;
 constexpr UINT_PTR TIMER_DWELL            = 0xE575;
+constexpr UINT_PTR TIMER_PRESS_FADE      = 0xE576;
 constexpr int  HOTKEY_GLOBAL_SUMMON   = 0xE570;
 
 // Optional low-level Win+E hook (ONLY installed when user explicitly enables Settings -> Integration -> Intercept Win+E!)
@@ -153,36 +154,38 @@ float MainWindow::measure_text_width(IDWriteTextFormat* fmt, std::string_view ut
     return w;
 }
 
-void MainWindow::close_quickview_media() {
+void MainWindow::close_panel_media() {
 #if defined(_WIN32)
-    if (hwnd_) KillTimer(hwnd_, TIMER_QUICKVIEW_MEDIA);
+    if (hwnd_) KillTimer(hwnd_, TIMER_PANEL_MEDIA);
 #endif
     quickview_media_.close();
     media_open_attempted_for_.clear();
     media_open_failed_ = false;
 }
 
-void MainWindow::sync_quickview_media(const D2D1_RECT_F& stage) {
+void MainWindow::sync_panel_media(const D2D1_RECT_F& stage) {
     auto& qv = vm_.quick_view();
+    const auto& pv = vm_.current_preview();
+    const std::string target = vm_.preview_target_path();
 #if defined(_WIN32)
-    const bool is_video = qv.data.type == core::PreviewType::Video || qv.data.type == core::PreviewType::AudioVideo;
-    const bool is_audio = qv.data.type == core::PreviewType::Audio;
-    if (!is_video && !is_audio) { close_quickview_media(); return; }
-    if (is_video && !vm_.env().settings().preview_video) { close_quickview_media(); return; }
+    const bool is_video = pv.type == core::PreviewType::Video || pv.type == core::PreviewType::AudioVideo;
+    const bool is_audio = pv.type == core::PreviewType::Audio;
+    if (!is_video && !is_audio) { close_panel_media(); return; }
+    if (is_video && !vm_.env().settings().preview_video) { close_panel_media(); return; }
 
-    if (media_open_attempted_for_ != qv.target_path) {
-        close_quickview_media();
-        media_open_attempted_for_ = qv.target_path;
+    if (media_open_attempted_for_ != target) {
+        close_panel_media();
+        media_open_attempted_for_ = target;
         media_open_failed_ = false;
         qv.media_volume = qv.media_volume <= 0.0f ? 0.85f : qv.media_volume;
-        const bool ok = quickview_media_.open(qv.target_path, is_video, hwnd_,
+        const bool ok = quickview_media_.open(target, is_video, hwnd_,
                                               static_cast<int>(stage.left), static_cast<int>(stage.top),
                                               static_cast<int>(stage.right - stage.left),
                                               static_cast<int>(stage.bottom - stage.top));
         if (ok) {
             quickview_media_.set_volume(static_cast<int>(qv.media_volume * 1000.0f));
             quickview_media_.set_mute(qv.media_muted);
-            SetTimer(hwnd_, TIMER_QUICKVIEW_MEDIA, 250, nullptr);
+            SetTimer(hwnd_, TIMER_PANEL_MEDIA, 250, nullptr);
         } else {
             media_open_failed_ = true;
         }
@@ -813,7 +816,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
             } else if (file_drag_maybe_) {
                 file_drag_maybe_ = false;
             }
-            if (qv_text_selecting_ && vm_.quick_view().open && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) {
+            if (qv_text_selecting_ && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) {
                 if (auto hit = qv_text_hit_at(mouse_x_, mouse_y_)) {
                     vm_.quick_view().text_sel_cursor = *hit;
                     InvalidateRect(hwnd_, nullptr, FALSE);
@@ -821,10 +824,6 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
                 }
             } else {
                 qv_text_selecting_ = false;
-            }
-            if (dragging_quick_view_ && vm_.quick_view().open) {
-                vm_.quick_view().pos_x = std::max(8.0f, mouse_x_ - qv_drag_off_x_);
-                vm_.quick_view().pos_y = std::max(40.0f, mouse_y_ - qv_drag_off_y_);
             }
             // Submenu ~150 ms hover intent detection (§2.6)
             if (vm_.is_context_menu_open()) {
@@ -851,8 +850,8 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_TIMER: {
-            if (wp == TIMER_QUICKVIEW_MEDIA) {
-                if (vm_.quick_view().open && quickview_media_.is_open()) {
+            if (wp == TIMER_PANEL_MEDIA) {
+                if (quickview_media_.is_open()) {
                     const uint64_t len = quickview_media_.duration_ms();
                     const uint64_t pos = quickview_media_.position_ms();
                     if (quickview_media_.at_end()) {
@@ -863,7 +862,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
                     }
                     InvalidateRect(hwnd_, nullptr, FALSE);
                 } else {
-                    KillTimer(hwnd_, TIMER_QUICKVIEW_MEDIA);
+                    KillTimer(hwnd_, TIMER_PANEL_MEDIA);
                 }
                 return 0;
             }
@@ -882,6 +881,15 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (wp == TIMER_DWELL) {
                 dwell_navigate_tick();
+                return 0;
+            }
+            if (wp == TIMER_PRESS_FADE) {
+                const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - press_feedback_.start).count();
+                if (!press_feedback_.active || t >= 0.30) {
+                    press_feedback_.active = false;
+                    KillTimer(hwnd_, TIMER_PRESS_FADE);
+                }
+                InvalidateRect(hwnd_, nullptr, FALSE);
                 return 0;
             }
             if (wp == TIMER_SUBMENU_HOVER) {
@@ -906,7 +914,6 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_LBUTTONUP: {
             qv_text_selecting_ = false;
-            dragging_quick_view_ = false;
             file_drag_maybe_ = false;
             scrollbar_drag_ = false;   // §12: release the scrollbar thumb
             press_feedback_.active = false;   // §21: release the global press highlight
@@ -915,24 +922,29 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_MOUSEWHEEL: {
             const short delta = GET_WHEEL_DELTA_WPARAM(wp);
-            if (vm_.quick_view().open) {
+            // §17 (v0.0.7): the wheel drives the right-hand Info/Preview panel when the cursor is over it.
+            if (vm_.env().settings().show_preview_pane && vm_.active_overlay() == vm::ActiveOverlay::None
+                && mouse_x_ >= preview_pane_rect_.left && mouse_x_ <= preview_pane_rect_.right
+                && mouse_y_ >= preview_pane_rect_.top && mouse_y_ <= preview_pane_rect_.bottom) {
                 auto& qv = vm_.quick_view();
-                if (mouse_x_ >= qv.pos_x && mouse_x_ <= qv.pos_x + qv.width &&
-                    mouse_y_ >= qv.pos_y && mouse_y_ <= qv.pos_y + qv.height) {
-                    if (qv.data.type == core::PreviewType::Image) {
-                        qv.image_zoom = std::clamp(qv.image_zoom + (delta > 0 ? 0.15f : -0.15f), 0.25f, 5.0f);
-                    } else if (qv.data.type == core::PreviewType::Text || qv.data.type == core::PreviewType::LyricsLrc) {
-                        const size_t max_line = qv.data.text_lines.empty() ? 0 : qv.data.text_lines.size() - 1;
-                        qv.text_scroll_line = std::clamp(qv.text_scroll_line + (delta > 0 ? -3 : 3), 0, static_cast<int>(max_line));
-                    } else if (qv.data.type == core::PreviewType::Folder) {
-                        const size_t max_line = qv.data.archive_entries.empty() ? 0 : qv.data.archive_entries.size() - 1;
-                        qv.text_scroll_line = std::clamp(qv.text_scroll_line + (delta > 0 ? -2 : 2), 0, static_cast<int>(max_line));
-                    } else {
-                        qv.text_scroll_line = std::max(0, qv.text_scroll_line + (delta > 0 ? -3 : 3));
-                    }
-                    InvalidateRect(hwnd_, nullptr, FALSE);
-                    return 0;
+                const auto& pv = vm_.current_preview();
+                if (pv.type == core::PreviewType::Image && vm_.env().settings().preview_images) {
+                    qv.image_zoom = std::clamp(qv.image_zoom + (delta > 0 ? 0.15f : -0.15f), 0.25f, 5.0f);
+                } else if (pv.type == core::PreviewType::Text && !pv.text_lines.empty()) {
+                    const size_t max_line = pv.text_lines.size() - 1;
+                    qv.text_scroll_line = std::clamp(qv.text_scroll_line + (delta > 0 ? -3 : 3), 0, static_cast<int>(max_line));
+                } else if (pv.type == core::PreviewType::LyricsLrc && !pv.lrc_lines.empty()) {
+                    const size_t max_line = pv.lrc_lines.size() - 1;
+                    qv.text_scroll_line = std::clamp(qv.text_scroll_line + (delta > 0 ? -3 : 3), 0, static_cast<int>(max_line));
+                } else if (pv.type == core::PreviewType::Folder && !pv.archive_entries.empty()) {
+                    const size_t max_line = pv.archive_entries.size() - 1;
+                    qv.text_scroll_line = std::clamp(qv.text_scroll_line + (delta > 0 ? -2 : 2), 0, static_cast<int>(max_line));
+                } else if (pv.type == core::PreviewType::Archive && !pv.archive_entries.empty()) {
+                    const size_t max_line = pv.archive_entries.size() - 1;
+                    qv.text_scroll_line = std::clamp(qv.text_scroll_line + (delta > 0 ? -3 : 3), 0, static_cast<int>(max_line));
                 }
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
             }
             if (vm_.active_overlay() == vm::ActiveOverlay::SettingsWindow) {
                 vm_.settings_ui().scroll_y = std::max(0.0f, vm_.settings_ui().scroll_y - static_cast<float>(delta) * 0.5f);
@@ -965,7 +977,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
                 press_feedback_.active = false;
                 for (auto it = hit_zones_.rbegin(); it != hit_zones_.rend(); ++it) {
                     if (zone_index_of(hit_zones_, it) < overlay_zone_base_) continue;
-                    if (it->contains(mx, my)) { press_feedback_.zone = *it; press_feedback_.active = true; break; }
+                    if (it->contains(mx, my)) { press_feedback_.zone = *it; press_feedback_.active = true; press_feedback_.start = std::chrono::steady_clock::now(); SetTimer(hwnd_, TIMER_PRESS_FADE, 16, nullptr); break; }
                 }
             }
             on_left_click(
@@ -1089,7 +1101,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
                     }
                     external_drop_row_ = home ? kNoExternalDropRow
                                        : row_index_under(static_cast<float>(client.x), static_cast<float>(client.y));
-                    // §5 (v0.0.6): dwell ~750 ms over a folder row auto-navigates into it (like Explorer).
+                    // §5 (v0.0.6): dwell ~1100 ms over a folder row auto-navigates into it, with a fill bar on the ghost card (like Explorer).
                     {
                         const bool over_folder = external_drop_row_ != kNoExternalDropRow
                             && static_cast<size_t>(external_drop_row_) < vm_.focused_pane().items.size()
@@ -1284,8 +1296,8 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
             KillTimer(hwnd_, TIMER_SUBMENU_HOVER);
             KillTimer(hwnd_, TIMER_PREVIEW_DEBOUNCE);
             KillTimer(hwnd_, TIMER_FS_DEBOUNCE);
-            KillTimer(hwnd_, TIMER_QUICKVIEW_MEDIA);
-            close_quickview_media();
+            KillTimer(hwnd_, TIMER_PANEL_MEDIA);
+            close_panel_media();
             UnregisterHotKey(hwnd_, HOTKEY_GLOBAL_SUMMON);
             shell::FilePickerInterceptor::instance().stop(); // §5: unhook file-picker interception promptly
             shell::FileDialogInjection::instance().unregister_hook(); // §5 (Method 2): drop the global hook promptly
@@ -1326,8 +1338,8 @@ inline size_t qv_line_offset(const std::vector<std::string>& lines, size_t line_
 
 std::optional<size_t> MainWindow::qv_text_hit_at(float mx, float my) {
     const auto& qv = vm_.quick_view();
-    if (!qv.open) return std::nullopt;
-    const auto& lines = qv.data.text_lines;
+    const auto& pv = vm_.current_preview();
+    const auto& lines = pv.text_lines;
     if (lines.empty()) return std::nullopt;
     const D2D1_RECT_F stage{qv_text_stage_.left, qv_text_stage_.top, qv_text_stage_.right, qv_text_stage_.bottom};
     if (mx < stage.left || mx > stage.right || my < stage.top || my > stage.bottom) return std::nullopt;
@@ -1386,7 +1398,7 @@ void MainWindow::dwell_navigate_tick() {
         return;
     }
     const auto now = std::chrono::steady_clock::now();
-    if (now - dwell_since_ < std::chrono::milliseconds(750)) return;
+    if (now - dwell_since_ < std::chrono::milliseconds(1100)) { InvalidateRect(hwnd_, nullptr, FALSE); return; }
     const auto& pane = vm_.focused_pane();
     if (static_cast<size_t>(dwell_row_) >= pane.items.size()) { dwell_row_ = -1; return; }
     const auto& e = pane.items[static_cast<size_t>(dwell_row_)];
@@ -1556,10 +1568,8 @@ void MainWindow::render_frame() {
         }
     }
 
-    if (vm_.quick_view().open) {
-        render_quick_view_popup(sz.width, sz.height);
-    } else {
-        close_quickview_media();
+    if (!vm_.env().settings().show_preview_pane) {
+        close_panel_media();
     }
     render_view_dropdown(sz.width, sz.height);
     render_filter_dropdown(sz.width, sz.height);
@@ -1629,7 +1639,7 @@ void MainWindow::render_frame() {
             if (dwell_row_ >= 0 && !dwell_fired_) {
                 const auto held_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - dwell_since_).count();
-                if (held_ms >= 620) { line1 = std::string("Open ") + target_leaf + "\u2026"; }
+                if (held_ms >= 880) { line1 = std::string("Open ") + target_leaf + "\u2026"; }
             }
         }
         if (line2.size() > 46) line2 = "\u2026" + line2.substr(line2.size() - 45);
@@ -1655,7 +1665,7 @@ void MainWindow::render_frame() {
             if (dwell_row_ >= 0 && !dwell_fired_) {
                 const auto held = std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - dwell_since_).count();
-                const float frac = std::clamp(static_cast<float>(held) / 750.0f, 0.0f, 1.0f);
+                const float frac = std::clamp(static_cast<float>(held) / 1100.0f, 0.0f, 1.0f);
                 if (frac > 0.03f) {
                     c_br->SetColor(to_d2d(th.colors.accent));
                     const D2D1_RECT_F bar{card.left + 3.0f, card.bottom - 4.5f,
@@ -1701,16 +1711,29 @@ void MainWindow::render_frame() {
         if (br) br->Release();
     }
 
-    // §21: global press feedback — translucent darken + accent stroke over the pressed control (while held)
+    // §21 (v0.0.6): press animation = accent fill flash that blooms and fades (no border ring).
     if (press_feedback_.active) {
         const auto& pz = press_feedback_.zone;
-        if (pz.kind != HitZone::Kind::None && pz.w > 0.0f && pz.h > 0.0f) {
+        const auto elapsed = std::chrono::steady_clock::now() - press_feedback_.start;
+        const float k = std::clamp(1.0f - static_cast<float>(std::chrono::duration<double>(elapsed).count()) / 0.28f, 0.0f, 1.0f);
+        if (k <= 0.0f) {
+            press_feedback_.active = false;
+        } else if (pz.kind != HitZone::Kind::None && pz.w > 0.0f && pz.h > 0.0f) {
             ID2D1SolidColorBrush* pbr = nullptr;
-            if (rt_->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.30f), &pbr) == S_OK && pbr) {
+            if (rt_->CreateSolidColorBrush(to_d2d(th.colors.accent), &pbr) == S_OK && pbr) {
+                // translucent accent fill that fades out smoothly
+                const float a = 0.34f * k;
+                D2D1_COLOR_F col = to_d2d(th.colors.accent);
+                col.a = a;
+                pbr->SetColor(col);
                 const D2D1_RECT_F pr{pz.x, pz.y, pz.x + pz.w, pz.y + pz.h};
-                rt_->FillRoundedRectangle({pr, 4.0f, 4.0f}, pbr);
-                pbr->SetColor(to_d2d(th.colors.accent));
-                rt_->DrawRoundedRectangle({pr, 4.0f, 4.0f}, pbr, 1.5f);
+                const float rr = std::max(3.0f, 4.0f + (1.0f - k) * 3.0f);  // subtle bloom outward while fading
+                rt_->FillRoundedRectangle({pr, rr, rr}, pbr);
+                // soft highlight band sweeping downward as the flash dies out
+                D2D1_COLOR_F hl = col; hl.a = a * 0.55f; pbr->SetColor(hl);
+                const float band_h = std::max(6.0f, pr.bottom - pr.top);
+                const float band_top = pr.bottom - band_h * k;
+                rt_->FillRoundedRectangle({{pr.left, band_top, pr.right, pr.bottom}, rr, rr}, pbr);
                 pbr->Release();
             }
         }
@@ -2198,13 +2221,9 @@ void MainWindow::render_pane(vm::TabState& pane, bool is_right_pane, float x, fl
         const D2D1_RECT_F rrect{rx, ry, rx + rw, ry + row_h - 1.0f};
 
         const bool selected = pane.selected_indices.count(idx) > 0;
-        const auto& qv_state = vm_.quick_view();
-        const bool qv_open = qv_state.open;
         const bool modal_up = vm_.is_context_menu_open()
             || vm_.active_overlay() != vm::ActiveOverlay::None
-            || vm_.is_customize_mode()
-            || (qv_open && mouse_x_ >= qv_state.pos_x && mouse_x_ <= qv_state.pos_x + qv_state.width
-                && mouse_y_ >= qv_state.pos_y && mouse_y_ <= qv_state.pos_y + qv_state.height);
+            || vm_.is_customize_mode();
         const bool hovered  = !modal_up
             && mouse_x_ >= rrect.left && mouse_x_ <= rrect.right && mouse_y_ >= rrect.top && mouse_y_ <= rrect.bottom;
 
@@ -2374,6 +2393,10 @@ void MainWindow::render_pane(vm::TabState& pane, bool is_right_pane, float x, fl
 }
 
 void MainWindow::render_preview_pane(float x, float y, float w, float h) {
+    // §17 (v0.0.7): the floating Quick View window was REMOVED. This right-hand Info/Preview
+    // panel IS the preview — every preview type (folder contents, archives, binary summaries,
+    // zoomable images, selectable text, LRC, audio/video transport) renders right here.
+    preview_pane_rect_ = D2D1_RECT_F{x, y, x + w, y + h};
     const auto& th = vm_.env().active_theme();
     ID2D1SolidColorBrush* br = nullptr;
     rt_->CreateSolidColorBrush(to_d2d(th.colors.surface), &br);
@@ -2382,6 +2405,10 @@ void MainWindow::render_preview_pane(float x, float y, float w, float h) {
     rt_->FillRectangle({x, y, x + w, y + h}, br);
     br->SetColor(to_d2d(th.colors.border));
     rt_->DrawLine({x, y}, {x, y + h}, br, 1.0f);
+
+    const auto& pv = vm_.current_preview();
+    // Default: no text stage (stamped only for text-like previews below)
+    qv_text_stage_ = QVTextStage{};
 
     // §15: explicit close button (persistent hide; Space / Alt+P toggles back)
     const D2D1_RECT_F pclose{x + w - 30.0f, y + 10.0f, x + w - 8.0f, y + 30.0f};
@@ -2395,59 +2422,92 @@ void MainWindow::render_preview_pane(float x, float y, float w, float h) {
         hit_zones_.push_back({HitZone::Kind::PreviewPaneClose, pclose.left, pclose.top, 22.0f, 20.0f, 0, {}, false, 0});
     }
 
-    const auto& pv = vm_.current_preview();
     if (pv.type == core::PreviewType::None) {
-        const std::string& space_mode = vm_.env().settings().spacebar_action;
-        const char* hint = (space_mode == "quick-view")
-            ? "Select a file and press Space to Quick View"
-            : (space_mode == "off")
-                ? "Select a file to preview it here"
-                : "Select a file — Space toggles this panel";
-        draw_utf8_text(rt_, fmt_body_, br, th.colors.text_muted, hint,
+        draw_utf8_text(rt_, fmt_body_, br, th.colors.text_muted,
+                       "Select a file or folder to preview it here",
                        {x + 16.0f, y + 24.0f, x + w - 16.0f, y + 56.0f});
         br->Release();
         return;
     }
 
     float cy = y + 14.0f;
-    draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, pv.title, {x + 14.0f, cy, x + w - 14.0f, cy + 24.0f});
+    draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, pv.title, {x + 14.0f, cy, x + w - 40.0f, cy + 24.0f});
     cy += 24.0f;
     draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, pv.subtitle, {x + 14.0f, cy, x + w - 14.0f, cy + 20.0f});
     cy += 26.0f;
 
+    const bool is_media = (pv.type == core::PreviewType::Video || pv.type == core::PreviewType::AudioVideo ||
+                           pv.type == core::PreviewType::Audio);
     const bool video_pane_ok = (pv.type == core::PreviewType::Video || pv.type == core::PreviewType::AudioVideo)
         && vm_.env().settings().preview_video;
-    // §22: preview_images gates image poster frames in the info pane
+    const bool audio_pane_ok = (pv.type == core::PreviewType::Audio || pv.type == core::PreviewType::AudioVideo);
     const bool image_pane_ok = (pv.type == core::PreviewType::Image) && vm_.env().settings().preview_images;
-    if ((image_pane_ok || video_pane_ok) && !pv.image_path.empty()) {
+    auto& qv = vm_.quick_view();
+
+    // ---------- Image (zoomable via wheel / +/-, pan via drag? keep wheel-zoom + pan offsets) ----------
+    if (image_pane_ok && !pv.image_path.empty()) {
         shell::RgbaIconBitmap bmp;
-        if (vm_.thumbnails().try_get_or_request_thumbnail_async(pv.image_path, 256, bmp, shell::ThumbnailPriority::Visible, false) && bmp.width > 0 && bmp.height > 0) {
-            const float max_w = w - 28.0f;
-            const float scale = std::min(1.0f, max_w / static_cast<float>(bmp.width));
-            const float dw = bmp.width * scale;
-            const float dh = bmp.height * scale;
-            draw_bgra_bitmap(bmp, {x + 14.0f, cy, x + 14.0f + dw, cy + dh});
-            cy += dh + 12.0f;
+        if (vm_.thumbnails().try_get_or_request_thumbnail_async(pv.image_path, 512, bmp, shell::ThumbnailPriority::Visible, false) && bmp.width > 0 && bmp.height > 0) {
+            const D2D1_RECT_F stage{x + 14.0f, cy, x + w - 14.0f, y + h - 56.0f};
+            rt_->PushAxisAlignedClip(stage, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            const float fit = std::min(stage.right - stage.left, stage.bottom - stage.top) /
+                              static_cast<float>(std::max(bmp.width, bmp.height));
+            const float dw = static_cast<float>(bmp.width) * fit * qv.image_zoom;
+            const float dh = static_cast<float>(bmp.height) * fit * qv.image_zoom;
+            const float ix = (stage.left + stage.right - dw) * 0.5f + qv.image_pan_x;
+            const float iy = (stage.top + stage.bottom - dh) * 0.5f + qv.image_pan_y;
+            draw_bgra_bitmap(bmp, {ix, iy, ix + dw, iy + dh});
+            rt_->PopAxisAlignedClip();
+            cy = stage.bottom + 4.0f;
+            // zoom footer row
+            const float fy = y + h - 46.0f;
+            char zlbl[48];
+            std::snprintf(zlbl, sizeof(zlbl), "Zoom: %d%% (mouse wheel)", static_cast<int>(qv.image_zoom * 100.0f));
+            draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary, zlbl,
+                           {x + 14.0f, fy, x + w - 104.0f, fy + 26.0f});
+            const D2D1_RECT_F zm_out{x + w - 100.0f, fy, x + w - 60.0f, fy + 26.0f};
+            const D2D1_RECT_F zm_in {x + w - 54.0f,  fy, x + w - 14.0f, fy + 26.0f};
+            draw_rect_themed(rt_, br, th, zm_out, 4.0f, th.colors.surface_alt, &th.colors.border);
+            draw_rect_themed(rt_, br, th, zm_in,  4.0f, th.colors.surface_alt, &th.colors.border);
+            draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, "  -", zm_out);
+            draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, "  +", zm_in);
+            hit_zones_.push_back({HitZone::Kind::PreviewZoomOut, zm_out.left, zm_out.top, 40.0f, 26.0f, 0, {}, false, 0});
+            hit_zones_.push_back({HitZone::Kind::PreviewZoomIn,  zm_in.left,  zm_in.top,  40.0f, 26.0f, 0, {}, false, 0});
         }
+    } else if (pv.type == core::PreviewType::Image && !vm_.env().settings().preview_images) {
+        draw_utf8_text(rt_, fmt_body_, br, th.colors.text_muted,
+                       "Image preview disabled in Settings (previewImages).",
+                       {x + 16.0f, cy, x + w - 16.0f, cy + 40.0f});
     }
 
-    // Font specimen (§4.21): pangrams rendered in the body face
-    if (pv.type == core::PreviewType::Font && vm_.env().settings().preview_fonts && !pv.text_body.empty()) {
-        float ty = cy;
-        const float line_h = 20.0f;
-        size_t pos = 0;
-        while (pos < pv.text_body.size() && ty + line_h <= y + h - 8.0f) {
-            const size_t nl = pv.text_body.find('\n', pos);
-            const std::string line = pv.text_body.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
-            draw_utf8_text(rt_, fmt_body_, br, th.colors.text_primary, line, {x + 14.0f, ty, x + w - 14.0f, ty + line_h});
-            ty += line_h + 2.0f;
-            if (nl == std::string::npos) break;
-            pos = nl + 1;
+    // ---------- Video (MCI child window paints into a stage) ----------
+    if (pv.type == core::PreviewType::Video || (pv.type == core::PreviewType::AudioVideo && pv.audio_waveform.empty())) {
+        const D2D1_RECT_F stage{x + 14.0f, cy, x + w - 14.0f, cy + 190.0f};
+        draw_rect_themed(rt_, br, th, stage, 4.0f, th.colors.background, &th.colors.border);
+        if (!video_pane_ok) {
+            draw_utf8_text(rt_, fmt_body_, br, th.colors.text_muted,
+                           "Video preview disabled in Settings (previewVideo).",
+                           {stage.left + 16.0f, stage.top + 20.0f, stage.right - 16.0f, stage.top + 48.0f});
+            close_panel_media();
+        } else if (media_open_failed_) {
+            sync_panel_media(stage);
+            draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary,
+                           "Video codec unsupported on this PC",
+                           {stage.left + 16.0f, stage.top + 14.0f, stage.right - 16.0f, stage.top + 40.0f});
+            draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted,
+                           "Tried the built-in Windows MCI decoder. Install a codec or open the file in your default player.",
+                           {stage.left + 16.0f, stage.top + 42.0f, stage.right - 16.0f, stage.top + 90.0f});
+        } else {
+            sync_panel_media(stage);
+            if (!quickview_media_.is_open()) {
+                draw_utf8_text(rt_, fmt_body_, br, th.colors.text_muted, "Loading video...",
+                               {stage.left + 16.0f, stage.top + 18.0f, stage.right - 16.0f, stage.top + 44.0f});
+            }
         }
-        cy = ty + 4.0f;
+        cy = stage.bottom + 10.0f;
     }
 
-    // Audio waveform visualizer (§2.5)
+    // ---------- Audio waveform ----------
     if ((pv.type == core::PreviewType::Audio || pv.type == core::PreviewType::AudioVideo)
         && vm_.env().settings().preview_audio_waveform && !pv.audio_waveform.empty()) {
         const float wx = x + 14.0f, ww = w - 28.0f, wh = 56.0f;
@@ -2460,435 +2520,249 @@ void MainWindow::render_preview_pane(float x, float y, float w, float h) {
             rt_->DrawLine({bx, cy + wh * 0.5f - amp}, {bx, cy + wh * 0.5f + amp}, br, std::max(1.2f, step - 1.5f));
         }
         cy += wh + 10.0f;
+    } else if (audio_pane_ok && pv.audio_waveform.empty() && vm_.env().settings().preview_audio_waveform) {
+        // No waveform data (e.g. unsupported container) — keep space minimal
     }
 
-    // §19: inline transport for audio — play/pause + volume — so the right panel is self-sufficient.
-    if (pv.type == core::PreviewType::Audio || pv.type == core::PreviewType::AudioVideo) {
-        const std::string& ppath = vm_.preview_target_path();
+    // ---------- Transport (audio / video): play, time, scrub, mute, volume ----------
+    if (is_media) {
+        const std::string ppath = vm_.preview_target_path();
         const bool panel_media_open = quickview_media_.is_open() && !panel_media_path_.empty() && panel_media_path_ == ppath;
-        const bool playing = panel_media_open && quickview_media_.is_playing();
-        const float ty = cy + 2.0f;
-        const D2D1_RECT_F pp{x + 14.0f, ty, x + 52.0f, ty + 30.0f};
-        draw_rect_themed(rt_, br, th, pp, 4.0f, th.colors.accent, &th.colors.border);
-        draw_vector_icon(br, playing ? "pause" : "play", pp.left + 11.0f, pp.top + 7.0f, 15.0f, core::RgbaColor{255,255,255,255});
-        hit_zones_.push_back({HitZone::Kind::PreviewPlayPause, pp.left, pp.top, 38.0f, 30.0f, 0, {}, false, 0});
-
-        auto& qv = vm_.quick_view();
+        const bool is_playing = panel_media_open && quickview_media_.is_playing();
         if (qv.media_volume <= 0.0f) qv.media_volume = 0.85f;
-        const int pct = static_cast<int>(qv.media_volume * 100.0f + 0.5f);
-        const D2D1_RECT_F vdn{x + 62.0f, ty, x + 88.0f, ty + 30.0f};
-        const D2D1_RECT_F vup{x + w - 14.0f - 26.0f, ty, x + w - 14.0f, ty + 30.0f};
-        draw_rect_themed(rt_, br, th, vdn, 4.0f, th.colors.surface_alt, &th.colors.border);
-        draw_rect_themed(rt_, br, th, vup, 4.0f, th.colors.surface_alt, &th.colors.border);
-        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, " -", vdn);
-        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, " +", vup);
-        hit_zones_.push_back({HitZone::Kind::PreviewVolDown, vdn.left, vdn.top, 26.0f, 30.0f, 0, {}, false, 0});
-        hit_zones_.push_back({HitZone::Kind::PreviewVolUp,   vup.left, vup.top, 26.0f, 30.0f, 0, {}, false, 0});
-        // Volume track between the buttons
-        const D2D1_RECT_F track{x + 96.0f, ty + 12.0f, x + w - 48.0f, ty + 18.0f};
-        draw_rect_themed(rt_, br, th, track, 3.0f, th.colors.surface_alt, &th.colors.border);
-        const float fw = (track.right - track.left) * std::clamp(qv.media_volume, 0.0f, 1.0f);
-        draw_rect_themed(rt_, br, th, {track.left, track.top, track.left + fw, track.bottom}, 3.0f, th.colors.accent);
-        char vol_lbl[32];
-        std::snprintf(vol_lbl, sizeof(vol_lbl), "Vol %d%%", pct);
-        draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, vol_lbl,
-                       {track.left, track.bottom + 2.0f, track.right, track.bottom + 20.0f});
-        cy = ty + 44.0f;
-    }
+        const float ty = cy + 2.0f;
 
-    for (const auto& [k, v] : pv.metadata_kv) {
-        draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary, k + ": " + v,
-                       {x + 14.0f, cy, x + w - 14.0f, cy + 18.0f});
-        cy += 20.0f;
-    }
+        const D2D1_RECT_F pp{x + 14.0f, ty, x + 50.0f, ty + 30.0f};
+        draw_rect_themed(rt_, br, th, pp, 4.0f, th.colors.accent, &th.colors.border);
+        draw_vector_icon(br, is_playing ? "pause" : "play", pp.left + 10.0f, pp.top + 7.0f, 15.0f, core::RgbaColor{255, 255, 255, 255});
+        hit_zones_.push_back({HitZone::Kind::PreviewPlayPause, pp.left, pp.top, 36.0f, 30.0f, 0, {}, false, 0});
 
-    if (pv.type == core::PreviewType::Archive && !pv.archive_entries.empty() && cy + 40.0f < y + h) {
-        const D2D1_RECT_F box{x + 12.0f, cy + 6.0f, x + w - 12.0f, y + h - 12.0f};
-        draw_rect_themed(rt_, br, th, box, 4.0f, th.colors.background, &th.colors.border);
-        float ly = box.top + 8.0f;
-        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_secondary, "Archive contents", {box.left + 10.0f, ly, box.right - 10.0f, ly + 20.0f});
-        ly += 22.0f;
-        for (const auto& line : pv.archive_entries) {
-            if (ly + 18.0f > box.bottom - 6.0f) break;
-            draw_utf8_text(rt_, fmt_small_, br, th.colors.text_primary, line, {box.left + 10.0f, ly, box.right - 10.0f, ly + 17.0f});
-            ly += 17.5f;
-        }
-    } else if (pv.type == core::PreviewType::LyricsLrc && !pv.lrc_lines.empty() && cy + 40.0f < y + h) {
-        const D2D1_RECT_F box{x + 12.0f, cy + 6.0f, x + w - 12.0f, y + h - 12.0f};
-        draw_rect_themed(rt_, br, th, box, 4.0f, th.colors.background, &th.colors.border);
-        float ly = box.top + 8.0f;
-        for (size_t i = 0; i < pv.lrc_lines.size() && ly + 18.0f < box.bottom - 6.0f; ++i) {
-            const int sec = static_cast<int>(pv.lrc_lines[i].time_ms / 1000);
-            char ts[24];
-            std::snprintf(ts, sizeof(ts), "[%02d:%02d] ", sec / 60, sec % 60);
-            draw_utf8_text(rt_, fmt_small_, br, th.colors.accent, ts, {box.left + 8.0f, ly, box.left + 64.0f, ly + 18.0f});
-            draw_utf8_text(rt_, fmt_small_, br, th.colors.text_primary, pv.lrc_lines[i].lyric_text, {box.left + 64.0f, ly, box.right - 8.0f, ly + 18.0f});
-            ly += 19.0f;
-        }
-    } else if (!pv.text_body.empty() && cy + 40.0f < y + h) {
-        if (vm_.env().settings().preview_text_and_lrc) {
-            const D2D1_RECT_F box{x + 12.0f, cy + 6.0f, x + w - 12.0f, y + h - 12.0f};
-            draw_rect_themed(rt_, br, th, box, 4.0f, th.colors.background, &th.colors.border);
-            const size_t limit_mb = static_cast<size_t>(std::max(1, vm_.env().settings().preview_size_limit_mb));
-            const size_t limit_bytes = limit_mb * 1024ull * 1024ull;
-            const std::string body_txt = pv.text_body.size() > limit_bytes
-                ? pv.text_body.substr(0, limit_bytes) + "\n... (truncated at preview size limit)"
-                : pv.text_body.substr(0, 2800);
-            draw_utf8_text(rt_, fmt_mono_, br, th.colors.text_primary,
-                           body_txt,
-                           {box.left + 8.0f, box.top + 6.0f, box.right - 8.0f, box.bottom - 6.0f});
-        } else {
-            draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted,
-                           "Text preview disabled in Settings (previewTextAndLrc).",
-                           {x + 14.0f, cy + 8.0f, x + w - 14.0f, cy + 32.0f});
-        }
-    }
-
-    br->Release();
-}
-
-void MainWindow::render_quick_view_popup(float win_w, float win_h) {
-    // Floating "Quick View" movable interactive preview window (video, image, audio, .lrc, text)
-    auto& qv = vm_.quick_view();
-    const auto& th = vm_.env().active_theme();
-    ID2D1SolidColorBrush* br = nullptr;
-    rt_->CreateSolidColorBrush(to_d2d(th.colors.surface), &br);
-    if (!br) return;
-
-    qv.pos_x = std::clamp(qv.pos_x, 8.0f, std::max(8.0f, win_w - qv.width - 8.0f));
-    qv.pos_y = std::clamp(qv.pos_y, 38.0f, std::max(38.0f, win_h - qv.height - 28.0f));
-    const D2D1_RECT_F box{qv.pos_x, qv.pos_y, qv.pos_x + qv.width, qv.pos_y + qv.height};
-
-    // §7 FIX: the popup swallows ALL mouse input in its rect. Without this, clicks/hover fell
-    // through to the file list behind it (selection changes, hover highlight) which made Quick
-    // View unusable. Buttons/sliders pushed later win over this blocker (reverse zone iteration).
-    hit_zones_.push_back({HitZone::Kind::QuickViewBlocker, box.left, box.top, box.right - box.left, box.bottom - box.top, 0, {}, false, 0});
-
-    // Subtle elevation shadow + crisp themed card
-    br->SetColor(D2D1::ColorF(0, 0, 0, 0.35f));
-    rt_->FillRoundedRectangle({{box.left + 4, box.top + 6, box.right + 4, box.bottom + 6}, th.metrics.corner_radius, th.metrics.corner_radius}, br);
-    draw_rect_themed(rt_, br, th, box, th.metrics.corner_radius, th.colors.surface, &th.colors.accent);
-
-    // Draggable header bar
-    const D2D1_RECT_F hdr{box.left, box.top, box.right, box.top + 34.0f};
-    draw_rect_themed(rt_, br, th, hdr, th.metrics.corner_radius, th.colors.surface_alt);
-    draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary,
-                   "Quick View  \u2014  " + qv.data.title,
-                   {hdr.left + 12.0f, hdr.top, hdr.right - 140.0f, hdr.bottom});
-
-    const D2D1_RECT_F ext_btn{hdr.right - 114.0f, hdr.top + 5.0f, hdr.right - 38.0f, hdr.bottom - 5.0f};
-    draw_rect_themed(rt_, br, th, ext_btn, 4.0f, th.colors.surface, &th.colors.border);
-    draw_utf8_text(rt_, fmt_small_, br, th.colors.text_primary, "Open App", {ext_btn.left + 10.0f, ext_btn.top, ext_btn.right, ext_btn.bottom});
-    hit_zones_.push_back({HitZone::Kind::QuickViewOpenExternal, ext_btn.left, ext_btn.top, 76.0f, 24.0f, 0, qv.target_path, false, 0});
-
-    const D2D1_RECT_F cls_btn{hdr.right - 32.0f, hdr.top + 5.0f, hdr.right - 6.0f, hdr.bottom - 5.0f};
-    draw_rect_themed(rt_, br, th, cls_btn, 4.0f, th.colors.surface, &th.colors.border);
-    draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, " X", cls_btn);
-    hit_zones_.push_back({HitZone::Kind::QuickViewClose, cls_btn.left, cls_btn.top, 26.0f, 24.0f, 0, {}, false, 0});
-    hit_zones_.push_back({HitZone::Kind::QuickViewDragHeader, hdr.left, hdr.top, hdr.right - hdr.left - 120.0f, 34.0f, 0, {}, false, 0});
-
-    float cy = hdr.bottom + 8.0f;
-    draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, qv.data.subtitle, {box.left + 14.0f, cy, box.right - 14.0f, cy + 18.0f});
-    cy += 22.0f;
-
-    const D2D1_RECT_F stage{box.left + 12.0f, cy, box.right - 12.0f, box.bottom - 42.0f};
-    draw_rect_themed(rt_, br, th, stage, 4.0f, th.colors.background, &th.colors.border);
-    rt_->PushAxisAlignedClip(stage, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-
-    if (qv.data.type == core::PreviewType::Image) {
-        shell::RgbaIconBitmap bmp;
-        if (vm_.thumbnails().try_get_or_request_thumbnail_async(qv.target_path, 512, bmp, shell::ThumbnailPriority::Visible, false) && bmp.width > 0 && bmp.height > 0) {
-            const float fit = std::min((stage.right - stage.left - 16.0f) / bmp.width, (stage.bottom - stage.top - 16.0f) / bmp.height);
-            const float dw = bmp.width * fit * qv.image_zoom;
-            const float dh = bmp.height * fit * qv.image_zoom;
-            const float ix = (stage.left + stage.right - dw) * 0.5f + qv.image_pan_x;
-            const float iy = (stage.top + stage.bottom - dh) * 0.5f + qv.image_pan_y;
-            draw_bgra_bitmap(bmp, {ix, iy, ix + dw, iy + dh});
-        }
-    } else if (qv.data.type == core::PreviewType::Video ||
-              (qv.data.type == core::PreviewType::AudioVideo && qv.data.audio_waveform.empty())) {
-        if (!vm_.env().settings().preview_video) {
-            draw_utf8_text(rt_, fmt_body_, br, th.colors.text_muted,
-                           "Video preview disabled in Settings (previewVideo).",
-                           {stage.left + 16.0f, stage.top + 20.0f, stage.right - 16.0f, stage.top + 48.0f});
-            sync_quickview_media(stage);
-        } else if (media_open_failed_) {
-            sync_quickview_media(stage);
-            draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary,
-                           "Video codec unsupported on this PC",
-                           {stage.left + 16.0f, stage.top + 18.0f, stage.right - 16.0f, stage.top + 44.0f});
-            draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted,
-                           "Tried the built-in Windows MCI decoder (mpegvideo + auto). Install the codec (e.g. K-Lite / Windows Media Feature Pack) or press 'Open App' to play in your default player.",
-                           {stage.left + 16.0f, stage.top + 48.0f, stage.right - 16.0f, stage.top + 96.0f});
-            float my = stage.bottom - 74.0f;
-            for (const auto& [k, v] : qv.data.metadata_kv) {
-                if (my + 16.0f > stage.bottom - 4.0f) break;
-                draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary, k + ": " + v, {stage.left + 14.0f, my, stage.right - 14.0f, my + 16.0f});
-                my += 17.0f;
-            }
-        } else {
-            // MCI child window paints the actual video into `stage`; keep it clean behind.
-            sync_quickview_media(stage);
-            if (!quickview_media_.is_open()) {
-                draw_utf8_text(rt_, fmt_body_, br, th.colors.text_muted, "Loading video...",
-                               {stage.left + 16.0f, stage.top + 18.0f, stage.right - 16.0f, stage.top + 44.0f});
-            }
-        }
-    } else if (qv.data.type == core::PreviewType::Audio ||
-              (qv.data.type == core::PreviewType::AudioVideo && !qv.data.audio_waveform.empty())) {
-        sync_quickview_media(stage);
-        if (vm_.env().settings().preview_audio_waveform && !qv.data.audio_waveform.empty()) {
-        const float ww = stage.right - stage.left - 28.0f;
-        const float wy = (stage.top + stage.bottom) * 0.5f;
-        br->SetColor(to_d2d(th.colors.accent));
-        const float step = ww / static_cast<float>(qv.data.audio_waveform.size());
-        for (size_t i = 0; i < qv.data.audio_waveform.size(); ++i) {
-            const float amp = std::max(3.0f, qv.data.audio_waveform[i] * 80.0f);
-            const float bx  = stage.left + 14.0f + i * step;
-            rt_->DrawLine({bx, wy - amp}, {bx, wy + amp}, br, std::max(1.5f, step - 1.5f));
-        }
-        } else {
-            draw_utf8_text(rt_, fmt_title_, br, th.colors.text_primary,
-                           (qv.data.media_codec.empty() ? "Audio" : qv.data.media_codec),
-                           {stage.left + 18.0f, stage.top + 24.0f, stage.right - 18.0f, stage.top + 64.0f});
-            draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted,
-                           "Use the play button below to listen.",
-                           {stage.left + 18.0f, stage.top + 70.0f, stage.right - 18.0f, stage.top + 96.0f});
-        }
-    } else if (qv.data.type == core::PreviewType::Folder) {
-        // §16 (v0.0.6): Quick View on a folder shows the tree inside it (scrollable with the wheel).
-        const auto& lines = qv.data.archive_entries;
-        const int start_i = std::max(0, qv.text_scroll_line);
-        float ly = stage.top + 10.0f;
-        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, "Folder contents",
-                       {stage.left + 12.0f, ly, stage.right - 12.0f, ly + 22.0f});
-        ly += 26.0f;
-        const float line_h = 16.5f;
-        for (size_t i = static_cast<size_t>(start_i); i < lines.size() && ly + line_h < stage.bottom - 44.0f; ++i, ly += line_h) {
-            const bool is_dir = lines[i].compare(0, 6, "[dir] ") == 0 || lines[i].compare(7, 6, "[dir] ") == 0;
-            draw_utf8_text(rt_, fmt_small_, br, is_dir ? th.colors.accent : th.colors.text_secondary,
-                           lines[i], {stage.left + 12.0f, ly, stage.right - 12.0f, ly + line_h});
-        }
-        float my = stage.bottom - 44.0f;
-        for (const auto& [k, v] : qv.data.metadata_kv) {
-            if (my + 16.0f > stage.bottom - 6.0f) break;
-            draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, k + ":  " + v,
-                           {stage.left + 12.0f, my, stage.right - 12.0f, my + 16.0f});
-            my += 16.5f;
-        }
-    } else if (qv.data.type == core::PreviewType::Archive) {
-        float ay = stage.top + 10.0f;
-        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, "Archive contents",
-                       {stage.left + 12.0f, ay, stage.right - 12.0f, ay + 22.0f});
-        ay += 24.0f;
-        for (const auto& line : qv.data.archive_entries) {
-            if (ay + 17.0f > stage.bottom - 44.0f) break;
-            draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary, line,
-                           {stage.left + 12.0f, ay, stage.right - 12.0f, ay + 16.0f});
-            ay += 16.5f;
-        }
-        for (const auto& [k, v] : qv.data.metadata_kv) {
-            if (ay + 16.0f > stage.bottom - 44.0f) break;
-            draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, k + ": " + v,
-                           {stage.left + 12.0f, ay, stage.right - 12.0f, ay + 15.0f});
-            ay += 15.5f;
-        }
-        const D2D1_RECT_F open_btn{stage.left + 12.0f, stage.bottom - 38.0f, stage.left + 210.0f, stage.bottom - 10.0f};
-        draw_rect_themed(rt_, br, th, open_btn, 5.0f, th.colors.accent);
-        draw_utf8_text(rt_, fmt_bold_, br, {255,255,255,255}, "Open Archive in expstrap",
-                       {open_btn.left + 14.0f, open_btn.top, open_btn.right, open_btn.bottom});
-        hit_zones_.push_back({HitZone::Kind::OpenArchiveBtn, open_btn.left, open_btn.top, open_btn.right - open_btn.left, 28.0f, 0, {}, false, 0});
-    } else if (qv.data.type == core::PreviewType::BinarySummary) {
-        // §14: executables/apps — icon + version info (PE resources), never a hex dump
-        shell::RgbaIconBitmap app_bmp;
-        bool got_app_icon = vm_.thumbnails().try_get_or_request_thumbnail_async(
-            qv.target_path, 48, app_bmp, shell::ThumbnailPriority::Visible, false) && app_bmp.width > 0;
-        float ay = stage.top + 12.0f;
-        if (got_app_icon) {
-            draw_bgra_bitmap(app_bmp, {stage.left + 16.0f, ay, stage.left + 16.0f + 48.0f, ay + 48.0f});
-        }
-        const float tx = stage.left + (got_app_icon ? 76.0f : 16.0f);
-        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary,
-                       core::PathUtils::file_name(qv.target_path),
-                       {tx, ay, stage.right - 12.0f, ay + 24.0f});
-        draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted,
-                       qv.data.subtitle,
-                       {tx, ay + 22.0f, stage.right - 12.0f, ay + 42.0f});
-        ay += 56.0f;
-        for (const auto& [k, v] : qv.data.metadata_kv) {
-            if (ay + 18.0f > stage.bottom - 8.0f) break;
-            draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary, k + ":  " + v,
-                           {stage.left + 16.0f, ay, stage.right - 12.0f, ay + 17.0f});
-            ay += 18.0f;
-        }
-    } else if (qv.data.type == core::PreviewType::Font) {
-        if (!vm_.env().settings().preview_fonts) {
-            draw_utf8_text(rt_, fmt_body_, br, th.colors.text_muted,
-                           "Font specimen preview disabled in Settings (previewFonts).",
-                           {stage.left + 16.0f, stage.top + 20.0f, stage.right - 16.0f, stage.top + 48.0f});
-        } else {
-            float fy2 = stage.top + 12.0f;
-            draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary,
-                           "AaBbCcDdEeFfGgHhIiJjKkLlMmNnOoPp 0123456789",
-                           {stage.left + 14.0f, fy2, stage.right - 14.0f, fy2 + 34.0f});
-            fy2 += 40.0f;
-            size_t pos = 0;
-            while (pos < qv.data.text_body.size() && fy2 + 24.0f < stage.bottom - 96.0f) {
-                const size_t nl = qv.data.text_body.find('\n', pos);
-                const std::string line = qv.data.text_body.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
-                draw_utf8_text(rt_, fmt_body_, br, th.colors.text_secondary, line,
-                               {stage.left + 14.0f, fy2, stage.right - 14.0f, fy2 + 24.0f});
-                fy2 += 26.0f;
-                if (nl == std::string::npos) break;
-                pos = nl + 1;
-            }
-            float my = stage.bottom - 90.0f;
-            for (const auto& [k, v] : qv.data.metadata_kv) {
-                if (my + 16.0f > stage.bottom - 6.0f) break;
-                draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary, k + ": " + v, {stage.left + 14.0f, my, stage.right - 14.0f, my + 16.0f});
-                my += 17.0f;
-            }
-        }
-    } else if (qv.data.type == core::PreviewType::LyricsLrc && !qv.data.lrc_lines.empty()) {
-        float ly = stage.top + 10.0f;
-        for (size_t i = static_cast<size_t>(qv.text_scroll_line); i < qv.data.lrc_lines.size() && ly + 20.0f < stage.bottom - 6.0f; ++i) {
-            const int sec = static_cast<int>(qv.data.lrc_lines[i].time_ms / 1000);
-            char ts[24];
-            std::snprintf(ts, sizeof(ts), "[%02d:%02d]", sec / 60, sec % 60);
-            draw_utf8_text(rt_, fmt_small_, br, th.colors.accent, ts, {stage.left + 12.0f, ly, stage.left + 72.0f, ly + 20.0f});
-            draw_utf8_text(rt_, fmt_body_, br, th.colors.text_primary, qv.data.lrc_lines[i].lyric_text, {stage.left + 76.0f, ly, stage.right - 10.0f, ly + 20.0f});
-            ly += 21.0f;
-        }
-    } else {
-        // §17 (v0.0.6): scrollable + selectable mono text (mouse wheel scrolls; drag selects; Ctrl+C copies).
-        const auto& lines = qv.data.text_lines;
-        if (lines.empty()) {
-            draw_utf8_text(rt_, fmt_body_, br, th.colors.text_muted,
-                           "No inline text preview available for this file.",
-                           {stage.left + 10.0f, stage.top + 8.0f, stage.right - 10.0f, stage.bottom - 8.0f});
-        } else {
-            const float char_w = std::max(1.0f, measure_text_width(fmt_mono_, "0"));
-            const float line_h = 17.0f;
-            const float tx0 = stage.left + 10.0f, ty0 = stage.top + 8.0f;
-            qv_text_stage_ = QVTextStage{stage.left, stage.top, stage.right, stage.bottom};   // §17: remember the stage rect for hit-testing / selection during drag
-            const size_t vis = static_cast<size_t>(std::max(1.0f, (stage.bottom - 8.0f - ty0) / line_h));
-            const size_t total = lines.size();
-            const size_t max_start = total > vis ? total - vis : 0;
-            const size_t start = std::min<size_t>(static_cast<size_t>(std::max(0, qv.text_scroll_line)), max_start);
-            const size_t end = std::min(total, start + vis);
-            const size_t sel_a = (qv.text_sel_anchor == SIZE_MAX) ? SIZE_MAX : std::min(qv.text_sel_anchor, qv.text_sel_cursor);
-            const size_t sel_b = (qv.text_sel_anchor == SIZE_MAX) ? 0 : std::max(qv.text_sel_anchor, qv.text_sel_cursor);
-            rt_->PushAxisAlignedClip(stage, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            float ly = ty0;
-            size_t off = qv_line_offset(lines, start);
-            for (size_t i = start; i < end; ++i, ly += line_h) {
-                const std::string& ln = lines[i];
-                const size_t ls = off, le = off + ln.size();
-                if (sel_a != SIZE_MAX && sel_b > sel_a && sel_b > ls && sel_a < le) {
-                    const size_t fa = std::max(sel_a, ls), fb = std::min(sel_b, le);
-                    const size_t ca = qv_cp_count(std::string_view(ln).substr(0, fa - ls));
-                    const size_t cb = qv_cp_count(std::string_view(ln).substr(0, fb - ls));
-                    br->SetColor(to_d2d(th.colors.selection_bg));
-                    rt_->FillRectangle({tx0 + ca * char_w, ly, tx0 + cb * char_w, ly + line_h}, br);
-                }
-                draw_utf8_text(rt_, fmt_mono_, br, th.colors.text_primary, ln, {tx0, ly, stage.right - 10.0f, ly + line_h});
-                off = le + 1; // join newline
-            }
-            // caret at the selection anchor (collapsed selection = both equal)
-            if (sel_a != SIZE_MAX && sel_a == sel_b) {
-                size_t li = 0, lo2 = 0;
-                while (li < lines.size()) {
-                    const size_t ln_end = lo2 + lines[li].size() + 1;
-                    if (sel_a < ln_end) break;
-                    lo2 = ln_end; ++li;
-                }
-                if (li >= start && li < end) {
-                    const size_t col_bytes = sel_a - lo2;
-                    const size_t col_cp = qv_cp_count(std::string_view(lines[li]).substr(0, col_bytes));
-                    const float cx = std::min(tx0 + col_cp * char_w, stage.right - 4.0f);
-                    br->SetColor(to_d2d(th.colors.accent));
-                    rt_->DrawLine({cx, ty0 + (li - start) * line_h + 1.5f}, {cx, ty0 + (li - start) * line_h + line_h - 1.5f}, br, 1.6f);
-                }
-            }
-            rt_->PopAxisAlignedClip();
-            // thin scrollbar thumb on the right edge
-            if (total > vis) {
-                const float sb_top = ty0, sb_h = stage.bottom - 8.0f - ty0;
-                const float thumb_h = std::max(16.0f, sb_h * (static_cast<float>(vis) / static_cast<float>(total)));
-                const float thumb_y = sb_top + (max_start == 0 ? 0.0f : (static_cast<float>(start) / static_cast<float>(max_start)) * (sb_h - thumb_h));
-                br->SetColor(to_d2d(th.colors.text_muted));
-                rt_->FillRectangle({stage.right - 4.5f, thumb_y, stage.right - 2.0f, thumb_y + thumb_h}, br);
-            }
-        }
-    }
-
-    rt_->PopAxisAlignedClip();
-
-    // Interactive footer controls (Zoom +/- for images, Scrub bar for video/audio, Wheel scroll hint for text)
-    const float fy = box.bottom - 34.0f;
-    if (qv.data.type == core::PreviewType::Image) {
-        char zlbl[48];
-        std::snprintf(zlbl, sizeof(zlbl), "Zoom: %d%% (Mouse Wheel)", static_cast<int>(qv.image_zoom * 100.0f));
-        draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary, zlbl, {box.left + 14.0f, fy, box.left + 220.0f, box.bottom - 6.0f});
-        const D2D1_RECT_F zm_out{box.right - 92.0f, fy + 2.0f, box.right - 54.0f, box.bottom - 6.0f};
-        const D2D1_RECT_F zm_in {box.right - 48.0f, fy + 2.0f, box.right - 12.0f, box.bottom - 6.0f};
-        draw_rect_themed(rt_, br, th, zm_out, 4.0f, th.colors.surface_alt, &th.colors.border);
-        draw_rect_themed(rt_, br, th, zm_in,  4.0f, th.colors.surface_alt, &th.colors.border);
-        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, "  -", zm_out);
-        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, "  +", zm_in);
-        hit_zones_.push_back({HitZone::Kind::QuickViewZoomOut, zm_out.left, zm_out.top, 38.0f, 26.0f, 0, {}, false, 0});
-        hit_zones_.push_back({HitZone::Kind::QuickViewZoomIn,  zm_in.left,  zm_in.top,  36.0f, 26.0f, 0, {}, false, 0});
-    } else if (qv.data.type == core::PreviewType::AudioVideo || qv.data.type == core::PreviewType::Video ||
-               qv.data.type == core::PreviewType::Audio) {
-        // §2.5 Transport bar: play/pause + time + scrub + mute + volume (MCI-backed; works for real files)
-        const bool media_ok = quickview_media_.is_open();
-        const bool is_playing = media_ok && quickview_media_.is_playing();
-
-        const D2D1_RECT_F pp{box.left + 14.0f, fy + 2.0f, box.left + 56.0f, box.bottom - 6.0f};
-        draw_rect_themed(rt_, br, th, pp, 4.0f, media_ok ? th.colors.accent : th.colors.surface_alt, &th.colors.border);
-        draw_vector_icon(br, is_playing ? "pause" : "play", pp.left + 12.0f, pp.top + 4.0f, 16.0f,
-                         media_ok ? core::RgbaColor{255,255,255,255} : th.colors.text_muted);
-        hit_zones_.push_back({HitZone::Kind::QuickViewPlayPause, pp.left, pp.top, 42.0f, pp.bottom - pp.top, 0, {}, false, 0});
-
-        // Time label mm:ss / mm:ss
-        const uint64_t pos_ms = media_ok ? quickview_media_.position_ms() : 0;
-        const uint64_t len_ms = media_ok ? quickview_media_.duration_ms() : 0;
+        const uint64_t pos_ms = panel_media_open ? quickview_media_.position_ms() : 0;
+        const uint64_t len_ms = panel_media_open ? quickview_media_.duration_ms() : 0;
         char tbuf[64];
         std::snprintf(tbuf, sizeof(tbuf), "%u:%02u / %u:%02u",
             static_cast<unsigned>((pos_ms / 1000) / 60), static_cast<unsigned>((pos_ms / 1000) % 60),
             static_cast<unsigned>((len_ms / 1000) / 60), static_cast<unsigned>((len_ms / 1000) % 60));
         draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary, tbuf,
-                       {box.left + 64.0f, fy + 2.0f, box.left + 176.0f, box.bottom - 6.0f});
+                       {pp.right + 6.0f, ty, pp.right + 104.0f, ty + 30.0f});
 
-        // Scrub bar
-        const D2D1_RECT_F scrub{box.left + 182.0f, fy + 12.0f, box.right - 118.0f, fy + 22.0f};
+        // Mute toggle beside the time label, then vol - / vol + at the right edge
+        const D2D1_RECT_F mute{pp.right + 112.0f, ty, pp.right + 142.0f, ty + 30.0f};
+        draw_rect_themed(rt_, br, th, mute, 4.0f, qv.media_muted ? th.colors.selection_bg : th.colors.surface_alt, &th.colors.border);
+        draw_vector_icon(br, qv.media_muted ? "mute" : "volume", mute.left + 8.0f, mute.top + 7.0f, 15.0f, th.colors.text_primary);
+        hit_zones_.push_back({HitZone::Kind::PreviewMuteToggle, mute.left, mute.top, 30.0f, 30.0f, 0, {}, false, 0});
+        const D2D1_RECT_F vdn2{x + w - 66.0f, ty, x + w - 40.0f, ty + 30.0f};
+        const D2D1_RECT_F vup2{x + w - 40.0f, ty, x + w - 14.0f, ty + 30.0f};
+        draw_rect_themed(rt_, br, th, vdn2, 4.0f, th.colors.surface_alt, &th.colors.border);
+        draw_rect_themed(rt_, br, th, vup2, 4.0f, th.colors.surface_alt, &th.colors.border);
+        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, " -", vdn2);
+        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, " +", vup2);
+        hit_zones_.push_back({HitZone::Kind::PreviewVolDown, vdn2.left, vdn2.top, 26.0f, 30.0f, 0, {}, false, 0});
+        hit_zones_.push_back({HitZone::Kind::PreviewVolUp,   vup2.left, vup2.top, 26.0f, 30.0f, 0, {}, false, 0});
+
+        // Scrub bar across the next line
+        const float sy = ty + 38.0f;
+        const D2D1_RECT_F scrub{x + 14.0f, sy, x + w - 14.0f, sy + 12.0f};
         draw_rect_themed(rt_, br, th, scrub, 4.0f, th.colors.surface_alt, &th.colors.border);
-        const float ratio = media_ok && len_ms > 0
+        const float ratio = panel_media_open && len_ms > 0
             ? std::clamp(static_cast<float>(pos_ms) / static_cast<float>(len_ms), 0.0f, 1.0f)
             : std::clamp(qv.video_scrub_ratio, 0.0f, 1.0f);
         const float fill = (scrub.right - scrub.left) * std::max(0.02f, ratio);
         draw_rect_themed(rt_, br, th, {scrub.left, scrub.top, scrub.left + fill, scrub.bottom}, 4.0f, th.colors.accent);
-        hit_zones_.push_back({HitZone::Kind::QuickViewScrubBar, scrub.left, fy + 4.0f, scrub.right - scrub.left, 22.0f, 0, {}, false, 0});
+        hit_zones_.push_back({HitZone::Kind::PreviewScrubBar, scrub.left, sy - 4.0f, scrub.right - scrub.left, 20.0f, 0, {}, false, 0});
+        char vol_lbl[40];
+        std::snprintf(vol_lbl, sizeof(vol_lbl), "Vol %d%%", static_cast<int>(qv.media_volume * 100.0f + 0.5f));
+        draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, vol_lbl,
+                       {x + 14.0f, sy + 16.0f, x + w - 14.0f, sy + 34.0f});
+        cy = sy + 40.0f;
+    }
 
-        // Mute
-        const D2D1_RECT_F mbtn{box.right - 112.0f, fy + 2.0f, box.right - 78.0f, box.bottom - 6.0f};
-        draw_rect_themed(rt_, br, th, mbtn, 4.0f, qv.media_muted ? th.colors.selection_bg : th.colors.surface_alt, &th.colors.border);
-        draw_vector_icon(br, qv.media_muted ? "mute" : "volume", mbtn.left + 8.0f, mbtn.top + 4.0f, 14.0f, th.colors.text_primary);
-        hit_zones_.push_back({HitZone::Kind::QuickViewMuteToggle, mbtn.left, mbtn.top, 34.0f, mbtn.bottom - mbtn.top, 0, {}, false, 0});
-
-        // Volume - / +
-        const D2D1_RECT_F vdn{box.right - 72.0f, fy + 2.0f, box.right - 42.0f, box.bottom - 6.0f};
-        const D2D1_RECT_F vup{box.right - 38.0f, fy + 2.0f, box.right - 8.0f,  box.bottom - 6.0f};
-        draw_rect_themed(rt_, br, th, vdn, 4.0f, th.colors.surface_alt, &th.colors.border);
-        draw_rect_themed(rt_, br, th, vup, 4.0f, th.colors.surface_alt, &th.colors.border);
-        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, " -", vdn);
-        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, " +", vup);
-        hit_zones_.push_back({HitZone::Kind::QuickViewVolumeDown, vdn.left, vdn.top, 30.0f, vdn.bottom - vdn.top, 0, {}, false, 0});
-        hit_zones_.push_back({HitZone::Kind::QuickViewVolumeUp,   vup.left, vup.top, 30.0f, vup.bottom - vup.top, 0, {}, false, 0});
-    } else {
+    // ---------- Binary summary (icon + PE metadata) ----------
+    if (pv.type == core::PreviewType::BinarySummary) {
+        shell::RgbaIconBitmap app_bmp;
+        const std::string target = vm_.preview_target_path();
+        bool got_app_icon = !target.empty() &&
+            vm_.thumbnails().try_get_or_request_thumbnail_async(target, 48, app_bmp, shell::ThumbnailPriority::Visible, false) &&
+            app_bmp.width > 0;
+        float ay = cy + 4.0f;
+        if (got_app_icon) {
+            draw_bgra_bitmap(app_bmp, {x + 16.0f, ay, x + 16.0f + 48.0f, ay + 48.0f});
+        }
+        const float tx = x + (got_app_icon ? 76.0f : 16.0f);
+        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary,
+                       target.empty() ? pv.title : core::PathUtils::file_name(target),
+                       {tx, ay, x + w - 16.0f, ay + 24.0f});
         draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted,
-                       "Drag titlebar to move  |  Mouse wheel to scroll  |  Esc to close",
-                       {box.left + 14.0f, fy, box.right - 14.0f, box.bottom - 6.0f});
+                       pv.subtitle, {tx, ay + 24.0f, x + w - 16.0f, ay + 44.0f});
+        ay += 58.0f;
+        for (const auto& [k, v] : pv.metadata_kv) {
+            if (ay + 18.0f > y + h - 44.0f) break;
+            draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary, k + ":  " + v, {x + 16.0f, ay, x + w - 12.0f, ay + 18.0f});
+            ay += 18.0f;
+        }
+        if (!target.empty()) {
+            const D2D1_RECT_F open_btn{x + 14.0f, y + h - 42.0f, x + 190.0f, y + h - 14.0f};
+            draw_rect_themed(rt_, br, th, open_btn, 5.0f, th.colors.surface_alt, &th.colors.border);
+            draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_primary, "Open with…",
+                           {open_btn.left + 16.0f, open_btn.top, open_btn.right, open_btn.bottom});
+            hit_zones_.push_back({HitZone::Kind::PreviewOpenExternal, open_btn.left, open_btn.top,
+                                  open_btn.right - open_btn.left, 28.0f, 0, target, false, 0});
+        }
+        br->Release();
+        return;
+    }
+
+    // ---------- Metadata kv (all types) ----------
+    for (const auto& [k, v] : pv.metadata_kv) {
+        if (cy + 18.0f >= y + h - 8.0f) break;
+        draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary, k + ": " + v,
+                       {x + 14.0f, cy, x + w - 14.0f, cy + 18.0f});
+        cy += 20.0f;
+    }
+
+    // ---------- Folder (scrollable contents) ----------
+    if (pv.type == core::PreviewType::Folder && !pv.archive_entries.empty()) {
+        const D2D1_RECT_F box{x + 12.0f, cy + 4.0f, x + w - 12.0f, y + h - 12.0f};
+        draw_rect_themed(rt_, br, th, box, 4.0f, th.colors.background, &th.colors.border);
+        float ly = box.top + 8.0f;
+        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_secondary, "Folder contents",
+                       {box.left + 10.0f, ly, box.right - 10.0f, ly + 20.0f});
+        ly += 24.0f;
+        const float line_h = 16.5f;
+        const int start_i = std::clamp(qv.text_scroll_line, 0,
+                                       static_cast<int>(pv.archive_entries.size()) - 1);
+        for (size_t i = static_cast<size_t>(start_i); i < pv.archive_entries.size() && ly + line_h < box.bottom - 4.0f;
+             ++i, ly += line_h) {
+            const std::string& line = pv.archive_entries[i];
+            const bool is_dir = line.compare(0, 6, "[dir] ") == 0 || line.compare(7, 6, "[dir] ") == 0;
+            draw_utf8_text(rt_, fmt_small_, br, is_dir ? th.colors.accent : th.colors.text_secondary,
+                           line, {box.left + 10.0f, ly, box.right - 8.0f, ly + line_h});
+        }
+        const float sb_h = box.bottom - 4.0f - (box.top + 32.0f);
+        if (sb_h > 20.0f && pv.archive_entries.size() > 1) {
+            const size_t total = pv.archive_entries.size();
+            const size_t max_start = total - 1;
+            const size_t start = static_cast<size_t>(std::clamp(qv.text_scroll_line, 0, static_cast<int>(max_start)));
+            const float thumb_h = std::max(16.0f, sb_h * (16.0f / (static_cast<float>(total) * line_h)) * 8.0f);
+            const float frac = max_start == 0 ? 0.0f : static_cast<float>(start) / static_cast<float>(max_start);
+            const float thumb_y = box.top + 32.0f + frac * std::max(0.0f, sb_h - thumb_h);
+            br->SetColor(to_d2d(th.colors.text_muted));
+            rt_->FillRectangle({box.right - 5.0f, thumb_y, box.right - 2.5f, thumb_y + thumb_h}, br);
+        }
+        br->Release();
+        return;
+    }
+
+    // ---------- Archive (scrollable contents + open button) ----------
+    if (pv.type == core::PreviewType::Archive && cy + 40.0f < y + h) {
+        const D2D1_RECT_F box{x + 12.0f, cy + 6.0f, x + w - 12.0f, y + h - 50.0f};
+        draw_rect_themed(rt_, br, th, box, 4.0f, th.colors.background, &th.colors.border);
+        float ly = box.top + 8.0f;
+        draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_secondary, "Archive contents",
+                       {box.left + 10.0f, ly, box.right - 10.0f, ly + 20.0f});
+        ly += 22.0f;
+        const float line_h = 16.5f;
+        const int start_i = std::clamp(qv.text_scroll_line, 0,
+                                       static_cast<int>(pv.archive_entries.size()) - 1);
+        for (size_t i = static_cast<size_t>(start_i); i < pv.archive_entries.size() && ly + line_h < box.bottom - 4.0f;
+             ++i, ly += line_h) {
+            draw_utf8_text(rt_, fmt_small_, br, th.colors.text_primary, pv.archive_entries[i],
+                           {box.left + 10.0f, ly, box.right - 8.0f, ly + line_h});
+        }
+        const D2D1_RECT_F open_btn{box.left + 2.0f, y + h - 42.0f, box.left + 200.0f, y + h - 14.0f};
+        draw_rect_themed(rt_, br, th, open_btn, 5.0f, th.colors.accent);
+        draw_utf8_text(rt_, fmt_bold_, br, {255, 255, 255, 255}, "Open Archive in expstrap",
+                       {open_btn.left + 14.0f, open_btn.top, open_btn.right, open_btn.bottom});
+        hit_zones_.push_back({HitZone::Kind::OpenArchiveBtn, open_btn.left, open_btn.top,
+                              open_btn.right - open_btn.left, 28.0f, 0, {}, false, 0});
+        br->Release();
+        return;
+    }
+
+    // ---------- LRC lyrics (scrollable) ----------
+    if (pv.type == core::PreviewType::LyricsLrc && !pv.lrc_lines.empty() && cy + 40.0f < y + h) {
+        const D2D1_RECT_F box{x + 12.0f, cy + 6.0f, x + w - 12.0f, y + h - 12.0f};
+        draw_rect_themed(rt_, br, th, box, 4.0f, th.colors.background, &th.colors.border);
+        float ly = box.top + 8.0f;
+        const int start_i = std::clamp(qv.text_scroll_line, 0, static_cast<int>(pv.lrc_lines.size()) - 1);
+        for (size_t i = static_cast<size_t>(start_i); i < pv.lrc_lines.size() && ly + 20.0f < box.bottom - 4.0f; ++i) {
+            const int sec = static_cast<int>(pv.lrc_lines[i].time_ms / 1000);
+            char ts[24];
+            std::snprintf(ts, sizeof(ts), "[%02d:%02d]", sec / 60, sec % 60);
+            draw_utf8_text(rt_, fmt_small_, br, th.colors.accent, ts, {box.left + 8.0f, ly, box.left + 64.0f, ly + 20.0f});
+            draw_utf8_text(rt_, fmt_body_, br, th.colors.text_primary, pv.lrc_lines[i].lyric_text, {box.left + 64.0f, ly, box.right - 8.0f, ly + 20.0f});
+            ly += 21.0f;
+        }
+        br->Release();
+        return;
+    }
+
+    // ---------- Text (scrollable, selectable, Ctrl+C copies) ----------
+    if (!pv.text_body.empty() && cy + 40.0f < y + h) {
+        if (!vm_.env().settings().preview_text_and_lrc) {
+            draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted,
+                           "Text preview disabled in Settings (previewTextAndLrc).",
+                           {x + 14.0f, cy + 8.0f, x + w - 14.0f, cy + 32.0f});
+            br->Release();
+            return;
+        }
+        const auto& lines = pv.text_lines.empty() ? std::vector<std::string>{pv.text_body} : pv.text_lines;
+        const D2D1_RECT_F stage{x + 12.0f, cy + 6.0f, x + w - 12.0f, y + h - 12.0f};
+        draw_rect_themed(rt_, br, th, stage, 4.0f, th.colors.background, &th.colors.border);
+        const float char_w = std::max(1.0f, measure_text_width(fmt_mono_, "0"));
+        const float line_h = 17.0f;
+        const float tx0 = stage.left + 10.0f, ty0 = stage.top + 8.0f;
+        qv_text_stage_ = QVTextStage{stage.left, stage.top, stage.right, stage.bottom};
+        const size_t vis = static_cast<size_t>(std::max(1.0f, (stage.bottom - 8.0f - ty0) / line_h));
+        const size_t total = lines.size();
+        const size_t max_start = total > vis ? total - vis : 0;
+        const size_t start = std::min<size_t>(static_cast<size_t>(std::max(0, qv.text_scroll_line)), max_start);
+        const size_t end = std::min(total, start + vis);
+        const size_t sel_a = (qv.text_sel_anchor == SIZE_MAX) ? SIZE_MAX : std::min(qv.text_sel_anchor, qv.text_sel_cursor);
+        const size_t sel_b = (qv.text_sel_anchor == SIZE_MAX) ? 0 : std::max(qv.text_sel_anchor, qv.text_sel_cursor);
+        rt_->PushAxisAlignedClip(stage, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        float ly = ty0;
+        size_t off = qv_line_offset(lines, start);
+        for (size_t i = start; i < end; ++i, ly += line_h) {
+            const std::string& ln = lines[i];
+            const size_t ls = off, le = off + ln.size();
+            if (sel_a != SIZE_MAX && sel_b > sel_a && sel_b > ls && sel_a < le) {
+                const size_t fa = std::max(sel_a, ls), fb = std::min(sel_b, le);
+                const size_t ca = qv_cp_count(std::string_view(ln).substr(0, fa - ls));
+                const size_t cb = qv_cp_count(std::string_view(ln).substr(0, fb - ls));
+                br->SetColor(to_d2d(th.colors.selection_bg));
+                rt_->FillRectangle({tx0 + ca * char_w, ly, tx0 + cb * char_w, ly + line_h}, br);
+            }
+            draw_utf8_text(rt_, fmt_mono_, br, th.colors.text_primary, ln, {tx0, ly, stage.right - 10.0f, ly + line_h});
+            off = le + 1; // join newline
+        }
+        // caret at the selection anchor (collapsed selection = both equal)
+        if (sel_a != SIZE_MAX && sel_a == sel_b) {
+            size_t li = 0, lo2 = 0;
+            while (li < lines.size()) {
+                const size_t ln_end = lo2 + lines[li].size() + 1;
+                if (sel_a < ln_end) break;
+                lo2 = ln_end; ++li;
+            }
+            if (li >= start && li < end) {
+                const size_t col_bytes = sel_a - lo2;
+                const size_t col_cp = qv_cp_count(std::string_view(lines[li]).substr(0, col_bytes));
+                const float cx = std::min(tx0 + col_cp * char_w, stage.right - 4.0f);
+                br->SetColor(to_d2d(th.colors.accent));
+                rt_->DrawLine({cx, ty0 + (li - start) * line_h + 1.5f}, {cx, ty0 + (li - start) * line_h + line_h - 1.5f}, br, 1.6f);
+            }
+        }
+        rt_->PopAxisAlignedClip();
+        // thin scrollbar thumb on the right edge
+        if (total > vis) {
+            const float sb_top = ty0, sb_h = stage.bottom - 8.0f - ty0;
+            const float thumb_h = std::max(16.0f, sb_h * (static_cast<float>(vis) / static_cast<float>(total)));
+            const float thumb_y = sb_top + (max_start == 0 ? 0.0f : (static_cast<float>(start) / static_cast<float>(max_start)) * (sb_h - thumb_h));
+            br->SetColor(to_d2d(th.colors.text_muted));
+            rt_->FillRectangle({stage.right - 4.5f, thumb_y, stage.right - 2.0f, thumb_y + thumb_h}, br);
+        }
+        br->Release();
+        return;
     }
 
     br->Release();
@@ -4437,11 +4311,12 @@ void MainWindow::on_left_click(float px, float py, bool double_click, bool ctrl,
     }
 
     search_focused_ = false;
+    search_backspace_latch_ = false;
     vm_.settings_ui().search_focused = false;
 
     // §17 (v0.0.6): mouse-down inside the Quick View text stage starts a text selection.
-    if (vm_.quick_view().open && (vm_.quick_view().data.type == core::PreviewType::Text ||
-                                  vm_.quick_view().data.type == core::PreviewType::LyricsLrc)) {
+    const auto pv_type_now = vm_.current_preview().type;
+    if (pv_type_now == core::PreviewType::Text || pv_type_now == core::PreviewType::LyricsLrc) {
         if (auto pos = qv_text_hit_at(px, py)) {
             auto& qv = vm_.quick_view();
             qv.text_sel_anchor = *pos;
@@ -4514,18 +4389,10 @@ void MainWindow::on_left_click(float px, float py, bool double_click, bool ctrl,
                 }
                 return;
             }
-            case HitZone::Kind::QuickViewDragHeader:
-                dragging_quick_view_ = true;
-                qv_drag_off_x_ = px - vm_.quick_view().pos_x;
-                qv_drag_off_y_ = py - vm_.quick_view().pos_y;
-                return;
-            case HitZone::Kind::QuickViewClose:
-                vm_.close_quick_view();
-                return;
-            case HitZone::Kind::QuickViewZoomIn:
+            case HitZone::Kind::PreviewZoomIn:
                 vm_.quick_view().image_zoom = std::clamp(vm_.quick_view().image_zoom + 0.25f, 0.25f, 5.0f);
                 return;
-            case HitZone::Kind::QuickViewZoomOut:
+            case HitZone::Kind::PreviewZoomOut:
                 vm_.quick_view().image_zoom = std::clamp(vm_.quick_view().image_zoom - 0.25f, 0.25f, 5.0f);
                 return;
             case HitZone::Kind::SidebarGroupToggleVis: {
@@ -4555,14 +4422,8 @@ void MainWindow::on_left_click(float px, float py, bool double_click, bool ctrl,
                 }
                 return;
             }
-            case HitZone::Kind::QuickViewBlocker:
-                return; // §7: swallow clicks inside the popup so the file list behind never sees them
-            case HitZone::Kind::QuickViewPlayPause:
-                if (quickview_media_.is_open()) quickview_media_.toggle();
-                return;
             case HitZone::Kind::OpenArchiveBtn: {
-                const std::string target = vm_.quick_view().target_path;
-                (void)vm_.close_quick_view();
+                const std::string target = vm_.preview_target_path();
                 if (!target.empty()) vm_.open_archive_path(target);
                 return;
             }
@@ -4612,25 +4473,14 @@ void MainWindow::on_left_click(float px, float py, bool double_click, bool ctrl,
                 if (quickview_media_.is_open()) quickview_media_.set_volume(static_cast<int>(qv.media_volume * 1000.0f));
                 return;
             }
-            case HitZone::Kind::QuickViewMuteToggle: {
+            case HitZone::Kind::PreviewMuteToggle: {
                 auto& qv = vm_.quick_view();
                 qv.media_muted = !qv.media_muted;
                 if (quickview_media_.is_open()) quickview_media_.set_mute(qv.media_muted);
                 return;
             }
-            case HitZone::Kind::QuickViewVolumeDown: {
-                auto& qv = vm_.quick_view();
-                qv.media_volume = std::clamp(qv.media_volume - 0.1f, 0.0f, 1.0f);
-                if (quickview_media_.is_open()) quickview_media_.set_volume(static_cast<int>(qv.media_volume * 1000.0f));
-                return;
-            }
-            case HitZone::Kind::QuickViewVolumeUp: {
-                auto& qv = vm_.quick_view();
-                qv.media_volume = std::clamp(qv.media_volume + 0.1f, 0.0f, 1.0f);
-                if (quickview_media_.is_open()) quickview_media_.set_volume(static_cast<int>(qv.media_volume * 1000.0f));
-                return;
-            }
-            case HitZone::Kind::QuickViewScrubBar: {
+
+            case HitZone::Kind::PreviewScrubBar: {
                 auto& qv = vm_.quick_view();
                 const float ratio = std::clamp((px - it->x) / std::max(1.0f, it->w), 0.0f, 1.0f);
                 qv.video_scrub_ratio = ratio;
@@ -4643,7 +4493,7 @@ void MainWindow::on_left_click(float px, float py, bool double_click, bool ctrl,
             case HitZone::Kind::PreviewPaneClose:
                 vm_.set_right_panel_visible(false);
                 return;
-            case HitZone::Kind::QuickViewOpenExternal:
+            case HitZone::Kind::PreviewOpenExternal:
                 shell::ShellContextMenuExtractor::execute_shell_command(hwnd_, it->payload, "", "", false);
                 return;
             case HitZone::Kind::CustomizeZoneTarget:
@@ -5172,15 +5022,14 @@ void MainWindow::on_key_down(WPARAM vk, bool ctrl, bool shift, bool alt) {
             return;
         }
         if (vm_.is_customize_mode()) { vm_.toggle_customize_mode(); return; }
-        if (vm_.quick_view().open) { vm_.close_quick_view(); return; }
         if (vm_.active_overlay() == vm::ActiveOverlay::ConfirmPermanentDelete) { vm_.confirm_pending_permanent_delete(false); return; }
         if (vm_.active_overlay() == vm::ActiveOverlay::FileOpErrorDialog) { vm_.set_overlay(vm::ActiveOverlay::None); return; }
         if (vm_.active_overlay() == vm::ActiveOverlay::UntrustedCommandPrompt) { vm_.set_overlay(vm::ActiveOverlay::None); return; }
         if (vm_.active_overlay() != vm::ActiveOverlay::None) { vm_.set_overlay(vm::ActiveOverlay::None); return; }
         if (vm_.address_edit_mode()) { vm_.set_address_edit_mode(false); return; }
         if (vm_.focused_pane().is_renaming) { vm_.cancel_inline_rename(); return; }
-        if (vm_.focused_pane().type_to_search_active) { vm_.clear_search_bar(); return; }
-        if (search_focused_) { search_focused_ = false; return; }
+        if (vm_.focused_pane().type_to_search_active) { vm_.clear_search_bar(); search_backspace_latch_ = false; search_input_.clear(); return; }
+        if (search_focused_) { search_focused_ = false; search_backspace_latch_ = false; return; }
         vm_.clear_selection();
         return;
     }
@@ -5307,14 +5156,14 @@ void MainWindow::on_key_down(WPARAM vk, bool ctrl, bool shift, bool alt) {
     }
 
     if (search_focused_) {
-        if (vk == VK_RETURN) { vm_.run_search(search_input_); search_focused_ = false; }
-        else if (vk == VK_BACK && !search_input_.empty()) { utf8_pop_back(search_input_); vm_.run_search(search_input_); }
-        return;
+        if (vk == VK_RETURN) { vm_.run_search(search_input_); search_focused_ = false; search_backspace_latch_ = false; }
+        else if (vk == VK_BACK) { if (!search_input_.empty()) { utf8_pop_back(search_input_); vm_.run_search(search_input_); } search_backspace_latch_ = true; }
+        return; // swallowed like before — the box keeps keyboard focus
     }
 
     // §17 (v0.0.6): Quick View text selection (Ctrl+C copy) — the preview pane owns the keyboard only for this chord.
-    if (vm_.quick_view().open && ctrl && (vk == 'C' || vk == 'c')) {
-        const std::string sel = vm_.quick_view_text_selected_text();
+    if (ctrl && (vk == 'C' || vk == 'c')) {
+        const std::string sel = vm_.preview_text_selected_text();   // non-empty only when a preview text selection exists
         if (!sel.empty()) { shell::Win32ShellFileOperation::clipboard_set_text(hwnd_, sel); return; }
     }
 
@@ -5347,8 +5196,15 @@ void MainWindow::on_key_down(WPARAM vk, bool ctrl, bool shift, bool alt) {
         return; // every other chord is inert while renaming (no more leaked shortcuts)
     }
 
-    if (vk == VK_BACK && vm_.focused_pane().type_to_search_active) {
-        vm_.backspace_type_to_search();
+    if (vk == VK_BACK && (vm_.focused_pane().type_to_search_active || search_backspace_latch_)) {
+        if (vm_.focused_pane().type_to_search_active) {
+            vm_.backspace_type_to_search();
+            search_input_ = vm_.focused_pane().search_query_text;   // mirror into the box (same look as focused search)
+            search_focused_ = true;                                 // keep the caret in the box — focus ring moves, the mouse does not
+            return;
+        }
+        if (!search_input_.empty()) { utf8_pop_back(search_input_); vm_.run_search(search_input_); }
+        search_focused_ = true; // stay in search context; swallow — never ascend folders
         return;
     }
     // Type-to-search / an active folder filter are typing contexts for Space: the keystroke must
@@ -5423,6 +5279,7 @@ void MainWindow::on_key_down(WPARAM vk, bool ctrl, bool shift, bool alt) {
 
     auto& pane = vm_.focused_pane();
     if (vk == VK_RETURN && !pane.selected_indices.empty()) {
+        search_backspace_latch_ = false;
         vm_.activate_item(pane.focused_index, ctrl);
         return;
     }
@@ -5461,13 +5318,18 @@ void MainWindow::on_char_input(wchar_t ch) {
         vm_.update_autocomplete();
     } else if (search_focused_) {
         search_input_ += utf8;
+        search_backspace_latch_ = true;
         vm_.run_search(search_input_); // §10: live results as you type, no Enter required
     } else if (vm_.focused_pane().is_renaming) {
         vm_.rename_text_input(utf8);
     } else if (vm_.active_overlay() == vm::ActiveOverlay::None && !vm_.is_context_menu_open()
-               && !vm_.quick_view().open && !vm_.is_customize_mode() && !vm_.focused_pane().is_home()) {
-        // §1 type-to-search: typing in the file list filters it instantly (like Explorer's incremental search)
+               && !vm_.is_customize_mode() && !vm_.focused_pane().is_home()) {
+        // §1 type-to-search: typing in the file list filters it instantly (like Explorer's incremental search).
+        // §5 (v0.0.6): keep the toolbar search box in sync — same look (accent ring + caret), focus moves there, the mouse stays put.
         vm_.append_type_to_search_utf8(utf8);
+        search_input_ = vm_.focused_pane().search_query_text;
+        search_backspace_latch_ = true;
+        search_focused_ = true;
         return;
     }
 }

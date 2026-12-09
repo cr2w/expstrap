@@ -281,8 +281,8 @@ struct AppSettings {
     bool ask_before_permanent_delete  = true;
     int multi_delete_confirm_threshold = 5;
     bool tree_auto_expand             = true;
-    bool spacebar_quick_view          = true;
-    std::string spacebar_action       = "toggle-info"; // §1.4 & §4.5: "toggle-info" (Space toggles right Info/Preview pane), "quick-view", "off"
+    bool spacebar_quick_view          = true;   // deprecated (Quick View removed in 0.0.7) — kept so old settings.json still round-trips
+    std::string spacebar_action       = "toggle-info"; // §1.4 & §4.5: "toggle-info" (Space toggles right Info/Preview panel) or "off"
     std::string default_open_filter   = "all";       // §3.8: "all", "files", "folders", "images", "videos", "audio", "documents", "archives"
     bool remember_last_filter         = true;        // §3.8 remember last filter per folder
     bool type_to_search               = true;        // §3.1 typing in folder starts search

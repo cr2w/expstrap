@@ -768,7 +768,7 @@ void MainViewModel::activate_item(size_t index, bool in_new_tab) {
         std::string err;
         if (parts.valid && core::archive::ArchiveVirtualFs::extract_single_entry_to_cache(
                 core::PathUtils::from_utf8(parts.archive_path), parts.inner_dir, env_.cache_dir() / "archive", extracted, &err)) {
-            open_quick_view_for_path(core::PathUtils::to_utf8(extracted));
+            show_preview_for_path(core::PathUtils::to_utf8(extracted));
         } else {
             status_message_ = "Archive extract: " + err;
         }
@@ -777,14 +777,14 @@ void MainViewModel::activate_item(size_t index, bool in_new_tab) {
 
     // §0.3 SAFETY RULE: Open `.lrc` in Quick View if no external player registered, and never invoke broken shell IDList handlers!
     if (item.extension == ".lrc") {
-        open_quick_view_for_path(item.full_path);
+        show_preview_for_path(item.full_path);
         return;
     }
 
     if (!shell::ShellContextMenuExtractor::execute_shell_command(
             hwnd_, item.full_path, "", pane.current_path, false)) {
-        // Fallback smoothly to Quick View if Windows has no file association for this extension
-        open_quick_view_for_path(item.full_path);
+        // Fallback smoothly to the Info panel if Windows has no file association for this extension
+        show_preview_for_path(item.full_path);
     }
 }
 
@@ -1786,16 +1786,16 @@ void MainViewModel::start_update_check(bool user_initiated) {
     }).detach();
 }
 
-std::string MainViewModel::quick_view_text_selected_text() const {
-    const auto& qv = quick_view_;
-    const auto& lines = qv.data.text_lines;
+std::string MainViewModel::preview_text_selected_text() const {
+    const auto& qv = preview_interaction_;
+    const auto& lines = preview_.text_lines;
     if (qv.text_sel_anchor == SIZE_MAX || qv.text_sel_cursor == SIZE_MAX) return {};
     const size_t a = std::min(qv.text_sel_anchor, qv.text_sel_cursor);
     const size_t b = std::max(qv.text_sel_anchor, qv.text_sel_cursor);
     if (b <= a) return {};
     // Offsets match the renderer exactly: line i occupies [off, off + len), joined with single '\n'.
     std::string joined;
-    joined.reserve(qv.data.text_body.size() + lines.size());
+    joined.reserve(preview_.text_body.size() + lines.size());
     for (size_t i = 0; i < lines.size(); ++i) {
         if (i) joined += '\n';
         joined += lines[i];
@@ -1864,14 +1864,13 @@ void MainViewModel::restart_to_apply_update() {
 void MainViewModel::handle_spacebar_shortcut() {
     const std::string& action = env_.settings().spacebar_action;
     if (action == "off") return;
-    if (action == "quick-view") {
-        if (!focused_pane().selected_indices.empty()) {
-            open_quick_view_for_index(*focused_pane().selected_indices.begin());
-        }
-        return;
-    }
-    // Default "toggle-info": Space toggles the right Info/Preview pane.
+    // §17 (v0.0.7): the floating Quick View window is gone — the right-hand Info/Preview
+    // panel IS the preview. Space toggles it (any legacy "quick-view" setting was folded in on load).
     toggle_right_panel();
+}
+
+void MainViewModel::clear_preview_override() {
+    // No persistent override exists in 0.0.7 (windowed Quick View removed); kept as a no-op for API stability.
 }
 
 void MainViewModel::refresh_preview() {
@@ -2062,7 +2061,7 @@ void MainViewModel::invoke_context_menu_entry(
     else if (entry.id == "std:properties") cmd_open_properties();
     else if (entry.id == "std:quick_view") {
         if (!last_menu_ctx_.selected_paths.empty()) {
-            open_quick_view_for_path(last_menu_ctx_.selected_paths.front());
+            show_preview_for_path(last_menu_ctx_.selected_paths.front());
         }
     } else if (entry.id == "std:multi_rename") open_multi_rename();
     else if (entry.id == "std:edit_context_menu") set_overlay(ActiveOverlay::ContextMenuEditor);
@@ -2091,7 +2090,20 @@ void MainViewModel::confirm_untrusted_command(bool trust_permanently) {
         hwnd_, inv.executable, inv.arguments, inv.working_directory, inv.run_as_admin);
 }
 
-void MainViewModel::open_quick_view_for_index(size_t index, int anchor_x, int anchor_y) {
+void MainViewModel::reset_preview_interaction_for_target() {
+    auto& st = preview_interaction_;
+    st.image_zoom        = 1.0f;
+    st.image_pan_x       = 0.0f;
+    st.image_pan_y       = 0.0f;
+    st.video_scrub_ratio = 0.0f;
+    st.media_volume      = 0.85f;
+    st.media_muted       = false;
+    st.text_scroll_line  = 0;
+    st.text_sel_anchor   = SIZE_MAX;
+    st.text_sel_cursor   = SIZE_MAX;
+}
+
+void MainViewModel::show_preview_for_index(size_t index) {
     const TabState& pane = focused_pane();
     if (index >= pane.items.size()) return;
     std::string path = pane.items[index].full_path;
@@ -2104,39 +2116,21 @@ void MainViewModel::open_quick_view_for_index(size_t index, int anchor_x, int an
             path = core::PathUtils::to_utf8(extracted);
         }
     }
-    open_quick_view_for_path(path, anchor_x, anchor_y);
+    show_preview_for_path(path);
 }
 
-void MainViewModel::open_quick_view_for_path(std::string_view file_path, int anchor_x, int anchor_y) {
+void MainViewModel::show_preview_for_path(std::string_view file_path) {
     if (file_path.empty()) return;
+    // Right-hand Info/Preview panel IS the preview now (floating Quick View removed in 0.0.7).
+    reset_preview_interaction_for_target();
+    set_right_panel_visible(true);
+    preview_target_path_ = std::string(file_path);
     try {
-        quick_view_.target_path       = std::string(file_path);
-        quick_view_.data              = core::PreviewInspector::inspect_path(core::PathUtils::from_utf8(file_path));
-        quick_view_.image_zoom        = 1.0f;
-        quick_view_.image_pan_x       = 0.0f;
-        quick_view_.image_pan_y       = 0.0f;
-        quick_view_.video_scrub_ratio = 0.0f;
-        quick_view_.video_playing     = true;
-        quick_view_.media_position_sec = 0.0f;
-        quick_view_.media_volume      = 0.85f;
-        quick_view_.media_muted       = false;
-        quick_view_.codec_notice.clear();
-        quick_view_.text_scroll_line  = 0;
-        quick_view_.text_sel_anchor   = SIZE_MAX;
-        quick_view_.text_sel_cursor   = SIZE_MAX;
-        if (anchor_x >= 0 && anchor_y >= 0) {
-            quick_view_.pos_x = std::max(32.0f, static_cast<float>(anchor_x) - 180.0f);
-            quick_view_.pos_y = std::max(56.0f, static_cast<float>(anchor_y) - 90.0f);
-        }
-        quick_view_.open = true;
-        status_message_ = "Quick View: " + core::PathUtils::file_name(file_path);
+        preview_ = core::PreviewInspector::inspect_path(core::PathUtils::from_utf8(std::string(file_path)));
     } catch (...) {
-        quick_view_.open = false;
+        preview_ = {};
     }
-}
-
-void MainViewModel::close_quick_view() noexcept {
-    quick_view_.open = false;
+    status_message_ = "Preview: " + core::PathUtils::file_name(std::string(file_path));
 }
 
 void MainViewModel::open_multi_rename() {
@@ -2691,7 +2685,6 @@ std::vector<core::CommandItem> MainViewModel::collect_all_commands() const {
         {"file:copy_path",        "Copy Full Path",                   "File",       "Ctrl+Shift+C"},
         {"file:copy_quoted_path", "Copy Path with Quotes",            "File",       ""},
         {"file:multi_rename",     "Multi-Rename Selected Items...",   "File",       "Ctrl+Shift+R"},
-        {"file:quick_view",       "Quick View Selected File",         "Preview",    "Space"},
         {"file:properties",       "Show Properties Dialog",           "File",       "Alt+Enter"},
         {"file:duplicates",       "Find Duplicate Files...",          "File",       ""},
         {"file:undo_history",     "Open Undo/Redo History",           "File",       ""},
@@ -2780,10 +2773,14 @@ void MainViewModel::execute_command_by_id(std::string_view cmd_id) {
     else if (cmd_id == "nav:duplicate_tab") duplicate_tab(active_tab_);
     else if (cmd_id == "nav:reopen_tab" || cmd_id == "nav:reopen_closed_tab") reopen_closed_tab();
     else if (cmd_id == "view:toggle_sidebar") toggle_sidebar_visibility();
-    else if (cmd_id == "view:toggle_info") handle_spacebar_shortcut(); // respects behavior.space_action (off/quick-view/toggle-info)
-    else if (cmd_id == "view:quick_view") {
+    else if (cmd_id == "view:toggle_info") handle_spacebar_shortcut(); // respects behavior.space_action (off/toggle-info)
+    else if (cmd_id == "view:quick_view" || cmd_id == "file:quick_view") {
+        // §17 (v0.0.7): kept as deprecated aliases — the floating Quick View window no longer exists;
+        // both ids now just pin + open the right-hand Info/Preview panel.
         if (!focused_pane().selected_indices.empty()) {
-            open_quick_view_for_index(*focused_pane().selected_indices.begin());
+            show_preview_for_index(*focused_pane().selected_indices.begin());
+        } else {
+            toggle_right_panel();
         }
     }
     else if (cmd_id == "view:customize_mode") toggle_customize_mode();
@@ -2830,9 +2827,14 @@ void MainViewModel::execute_command_by_id(std::string_view cmd_id) {
     else if (cmd_id == "file:copy_path") cmd_copy_path(false, false);
     else if (cmd_id == "file:copy_quoted_path") cmd_copy_path(true, false);
     else if (cmd_id == "file:multi_rename") open_multi_rename();
-    else if (cmd_id == "file:quick_view") {
+    else if (cmd_id == "view:toggle_info") handle_spacebar_shortcut(); // respects behavior.space_action (off/toggle-info)
+    else if (cmd_id == "view:quick_view" || cmd_id == "file:quick_view") {
+        // §17 (v0.0.7): kept as deprecated aliases — the floating Quick View window no longer exists;
+        // both ids now just pin + open the right-hand Info/Preview panel.
         if (!focused_pane().selected_indices.empty()) {
-            open_quick_view_for_index(*focused_pane().selected_indices.begin());
+            show_preview_for_index(*focused_pane().selected_indices.begin());
+        } else {
+            toggle_right_panel();
         }
     }
     else if (cmd_id == "file:properties") cmd_open_properties();

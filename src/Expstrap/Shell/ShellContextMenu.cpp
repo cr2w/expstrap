@@ -631,11 +631,11 @@ BuiltContextMenu ShellContextMenuExtractor::build_menu(
         return u;
     };
 
-    // Add "Quick View" + "Multi-Rename..." built-in actions on file/folder context menus!
+    // Add "Preview in Info Panel" + "Multi-Rename..." built-in actions on file/folder context menus!
     if (ctx.kind != core::MenuSelectionKind::Background) {
         UnifiedMenuItem qv;
         qv.id = "std:quick_view";
-        qv.label = "Quick View";
+        qv.label = "Preview in Info Panel";
         qv.shortcut_hint = "Space";
         qv.icon_glyph = "eye";
         qv.origin = MenuEntryOrigin::BuiltInStandard;

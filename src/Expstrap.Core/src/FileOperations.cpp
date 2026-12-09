@@ -1177,6 +1177,7 @@ bool AppSettings::from_json_string(std::string_view text, AppSettings& out, std:
     s.tree_auto_expand                = root.get_bool("treeAutoExpand", true);
     s.spacebar_quick_view             = root.get_bool("spacebarQuickView", true);
     s.spacebar_action                 = root.get_string("spacebarAction", "toggle-info");
+    if (s.spacebar_action == "quick-view") s.spacebar_action = "toggle-info"; // 0.0.7: Quick View removed — folders/files preview in the right panel
     s.default_open_filter             = root.get_string("defaultOpenFilter", "all");
     s.remember_last_filter            = root.get_bool("rememberLastFilter", true);
     s.type_to_search                  = root.get_bool("typeToSearch", true);

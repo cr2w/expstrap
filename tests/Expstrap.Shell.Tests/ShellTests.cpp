@@ -484,7 +484,7 @@ void test_fast_first_paint_menu_and_tag_submenu() {
     CHECK_TRUE(built.extraction_time_ms < 5.0);
     CHECK_TRUE(built.items.size() >= size_t(8));
 
-    // §2.1: Quick View + Multi-Rename built-ins must be present on file selections.
+    // §2.1: Preview-in-Info-Panel + Multi-Rename built-ins must be present on file selections.
     bool found_qv = false, found_mr = false, found_tag = false;
     for (const auto& mi : built.items) {
         if (mi.id == "std:quick_view") found_qv = true;

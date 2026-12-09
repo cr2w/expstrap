@@ -76,17 +76,13 @@ struct HitZone {
         MultiRenameField,
         MultiRenameToggle,
         MultiRenameApply,
-        QuickViewDragHeader,
-        QuickViewClose,
-        QuickViewZoomIn,
-        QuickViewZoomOut,
-        QuickViewScrubBar,
-        QuickViewOpenExternal,
-        QuickViewBlocker,
-        QuickViewPlayPause,
-        QuickViewMuteToggle,
-        QuickViewVolumeDown,
-        QuickViewVolumeUp,
+        PreviewZoomIn,
+        PreviewZoomOut,
+        PreviewScrubBar,
+        PreviewOpenExternal,
+        PreviewMuteToggle,
+        PreviewVolDown,
+        PreviewVolUp,
         PreviewPaneClose,
         SettingsDropdownOption,
         SidebarGroupToggleVis,
@@ -114,8 +110,6 @@ struct HitZone {
         UpdateToast,
         UpdateToastDismiss,
         PreviewPlayPause,
-        PreviewVolDown,
-        PreviewVolUp,
         OpenArchiveBtn,
         SortMenuBtn,
         SortMenuOption,
@@ -140,7 +134,7 @@ struct HitZone {
 // §21: short-lived press state for global button press feedback (cleared on button-up / after 180 ms)
 struct PressFeedbackState {
     HitZone zone{};
-    std::chrono::steady_clock::time_point until{};
+    std::chrono::steady_clock::time_point start{};   // §21 (v0.0.6): drives the fading fill-flash animation
     bool active = false;
 };
 
@@ -168,8 +162,12 @@ private:
 
     float mouse_x_ = -1.0f;
     float mouse_y_ = -1.0f;
+#if defined(_WIN32)
+    D2D1_RECT_F preview_pane_rect_{};   // §17 (v0.0.7): stored by render_preview_pane for wheel hit-testing
+#endif
     bool window_active_ = true;
     bool search_focused_ = false;
+    bool search_backspace_latch_ = false;  // §5 (v0.0.6): stay true after any search activity — Backspace deletes text, never ascends folders
     std::string search_input_;
 
     // Caption button rects for Win11 `HTMAXBUTTON` Snap Layouts flyout & hover glow
@@ -180,11 +178,6 @@ private:
     int pending_hover_depth_ = -1;
     size_t pending_hover_idx_ = 0;
     std::chrono::steady_clock::time_point hover_enter_time_{};
-
-    // Floating Quick View drag state
-    bool dragging_quick_view_ = false;
-    float qv_drag_off_x_ = 0.0f;
-    float qv_drag_off_y_ = 0.0f;
 
     // Quick View media playback (MCI child window; §2.5 real audio/video playback, 0.0.5)
     shell::MediaPlayback quickview_media_;
@@ -283,8 +276,8 @@ private:
     void render_settings_window(ID2D1SolidColorBrush* br, float win_w, float win_h);
     void render_multi_rename_dialog(ID2D1SolidColorBrush* br, float win_w, float win_h);
     void render_customize_overlay(float win_w, float win_h);
-    void sync_quickview_media(const D2D1_RECT_F& stage);
-    void close_quickview_media();
+    void sync_panel_media(const D2D1_RECT_F& stage);
+    void close_panel_media();
     float measure_text_width(IDWriteTextFormat* fmt, std::string_view utf8);
     void update_window_title();
     void render_view_dropdown(float win_w, float win_h);

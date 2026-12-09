@@ -98,7 +98,6 @@ enum class ActiveOverlay {
     CommandPalette,
     SettingsWindow,
     MultiRenameDialog,
-    QuickViewPopup,
     CustomizeModeOverlay,
     ThemeEditor,
     ContextMenuEditor,
@@ -113,26 +112,18 @@ enum class ActiveOverlay {
     ConfirmPermanentDelete  // 0.0.5 destructive-action confirmation (§delete_to_recycle_bin)
 };
 
-struct QuickViewState {
-    bool open = false;
-    std::string target_path;
-    core::PreviewData data;
-    float pos_x = 220.0f;
-    float pos_y = 92.0f;
-    float width = 620.0f;
-    float height = 470.0f;
+/// §17 (v0.0.7): the floating Quick View window was removed — the right-hand Info/Preview
+/// panel IS the preview now. This struct carries the panel's interactive state
+/// (zoom/pan, audio volume, media scrub, scroll + text selection) for files shown there.
+struct PreviewInteractionState {
     float image_zoom = 1.0f;
     float image_pan_x = 0.0f;
     float image_pan_y = 0.0f;
-    float media_position_sec = 0.0f;
-    float media_duration_sec = 0.0f;
     float media_volume = 0.85f; // 0.0 .. 1.0
     bool media_muted = false;
-    bool video_playing = true;
     float video_scrub_ratio = 0.0f;
-    std::string codec_notice; // Non-empty when codec is unsupported cleanly (§1.1)
     int text_scroll_line = 0;
-    // §17 (v0.0.6): text selection inside the Quick View (byte offsets into the lines joined by '\n')
+    // §17 (v0.0.6): text selection inside the preview (byte offsets into lines joined by '\n')
     size_t text_sel_anchor = SIZE_MAX;
     size_t text_sel_cursor = SIZE_MAX;
 };
@@ -442,14 +433,15 @@ public:
     const std::string& preview_target_path() const noexcept { return preview_target_path_; }
     void refresh_preview();
 
-    QuickViewState& quick_view() noexcept { return quick_view_; }
-    const QuickViewState& quick_view() const noexcept { return quick_view_; }
-    void open_quick_view_for_index(size_t index, int anchor_x = -1, int anchor_y = -1);
-    void open_quick_view_for_path(std::string_view file_path, int anchor_x = -1, int anchor_y = -1);
-    void close_quick_view() noexcept;
+    PreviewInteractionState& quick_view() noexcept { return preview_interaction_; }   // interaction state of the right-hand Info panel (Quick View window removed in 0.0.7)
+    const PreviewInteractionState& quick_view() const noexcept { return preview_interaction_; }
+    void show_preview_for_index(size_t index);
+    void show_preview_for_path(std::string_view file_path);
+    void clear_preview_override();
+    void reset_preview_interaction_for_target();
 
     // Multi-Rename Dialog (`Ctrl+Shift+R`, §3.1)
-    std::string quick_view_text_selected_text() const;   // §17 (v0.0.6): Quick View text selection
+    std::string preview_text_selected_text() const;      // §17 (v0.0.6): preview-pane text selection
     /// §7 (v0.0.6): expand a lazy native submenu (7-Zip, Send To, …) in place.
     /// `path` = [depth0_index, depth1_index, …]; no-op for items without a pending lazy submenu.
     bool expand_context_menu_submenu(const std::vector<size_t>& path);
@@ -573,7 +565,7 @@ private:
     shell::BuiltContextMenu context_menu_model_;
 
     ActiveOverlay overlay_ = ActiveOverlay::None;
-    QuickViewState quick_view_;
+    PreviewInteractionState preview_interaction_;
     std::vector<std::string> pending_permanent_delete_;
     FileOpDialogState file_op_dialog_;
     UntrustedPromptState untrusted_prompt_;

@@ -87,7 +87,7 @@ docs:
 
 ## settings
 
-111 settings across 12 sections (plus a synthetic **All Settings** page), all searchable (`ctrl+,`): general, appearance (33), behavior, file operations, context menu, preview, search, performance, plugins, integration, advanced and about. multi-byte safe text fields, choice dropdowns, inline editors, per-folder persistence where it matters.
+120+ settings across 14 sections (plus a synthetic **All Settings** page), all searchable (`ctrl+,`): general, appearance (33), behavior, file operations, context menu, preview, search, performance, plugins, integration, advanced and about. multi-byte safe text fields, choice dropdowns, inline editors, per-folder persistence where it matters.
 
 ## roadmap
 

@@ -7,6 +7,8 @@
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <algorithm>
+#include <vector>
 
 namespace expstrap::core {
 
@@ -1270,9 +1272,25 @@ bool AppSettings::from_json_string(std::string_view text, AppSettings& out, std:
             if (v.is_string()) s.approved_plugin_hashes[k] = v.as_string();
         }
     }
-    if (root.contains("perFolderFilters") && root.get("perFolderFilters").is_object()) {
+    if (root.contains("folderMemory") && root.get("folderMemory").is_object()) {
+        for (const auto& [k, v] : root.get("folderMemory").as_object()) {
+            if (!v.is_object()) continue;
+            FolderMemoryEntry e;
+            e.column     = v.get_string("column", "");
+            e.ascending  = v.get_bool("ascending", true);
+            e.filter     = v.get_string("filter", "");
+            e.view       = v.get_string("view", "");
+            e.touched_ms = v.get_int64("touched", 0);
+            if (!e.column.empty() || !e.filter.empty() || !e.view.empty()) s.folder_memory[k] = std::move(e);
+        }
+    } else if (root.contains("perFolderFilters") && root.get("perFolderFilters").is_object()) {
+        // §3.8 (0.0.7): migrate the legacy filter-only map (v <= 0.0.6) into folder_memory.
         for (const auto& [k, v] : root.get("perFolderFilters").as_object()) {
-            if (v.is_string()) s.per_folder_filters[k] = v.as_string();
+            if (v.is_string()) {
+                FolderMemoryEntry e;
+                e.filter = v.as_string();
+                s.folder_memory[k] = std::move(e);
+            }
         }
     }
     if (root.contains("folderIconOverrides") && root.get("folderIconOverrides").is_object()) {
@@ -1430,9 +1448,19 @@ std::string AppSettings::to_json_string(int indent) const {
     for (const auto& [k, v] : approved_plugin_hashes) aph[k] = v;
     root["approvedPluginHashes"] = std::move(aph);
 
-    JsonValue pff = JsonValue::Object{};
-    for (const auto& [k, v] : per_folder_filters) pff[k] = v;
-    root["perFolderFilters"] = std::move(pff);
+    // §3.8 (0.0.7): persist the per-folder memory. The map is capped at kFolderMemoryCap at touch
+    // time (see MainViewModel::touch_folder_memory_), so to_json_string stays const-clean.
+    JsonValue fm = JsonValue::Object{};
+    for (const auto& [k, v] : folder_memory) {
+        JsonValue e = JsonValue::Object{};
+        e["column"]    = v.column;
+        e["ascending"] = v.ascending;
+        e["filter"]    = v.filter;
+        e["view"]      = v.view;
+        e["touched"]   = v.touched_ms;
+        fm[k] = std::move(e);
+    }
+    root["folderMemory"] = std::move(fm);
 
     JsonValue fio = JsonValue::Object{};
     for (const auto& [k, v] : folder_icon_overrides) fio[k] = v;

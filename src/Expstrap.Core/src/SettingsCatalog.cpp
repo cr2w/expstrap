@@ -367,7 +367,7 @@ const std::vector<SettingDescriptor>& SettingsCatalog::all_descriptors() {
         {"behavior.space_action",       "Behavior", "Spacebar Action in File List", "Toggle right Info/Preview panel ('toggle-info'), or disable ('off')", SettingControlKind::Choice, {"toggle-info", "off"}},
         {"behavior.type_to_search",     "Behavior", "Typing Starts Folder Search",  "Typing characters directly in a folder opens an inline search bar (Esc clears)", SettingControlKind::Toggle, {}},
         {"behavior.default_filter",     "Behavior", "Default Folder Filter",        "Initial filter mode when entering a folder", SettingControlKind::Choice, {"all", "files", "folders", "images", "videos", "audio", "documents", "archives"}},
-        {"behavior.remember_filter",    "Behavior", "Remember Filter Per Folder",   "Persist and restore the last active filter for each folder", SettingControlKind::Toggle, {}},
+        {"behavior.remember_filter",    "Behavior", "Remember Folder State",        "Persist and restore the sort column + direction, filter and view for each folder (LRU, capped at 200 folders). Disabling resets every folder to the default filter.", SettingControlKind::Toggle, {}},
 
         // 4. File operations (6)
         {"fileops.conflict_policy",     "File operations", "Default Conflict Resolution", "Action when destination file already exists", SettingControlKind::Choice, {"keep-both", "replace", "skip"}},

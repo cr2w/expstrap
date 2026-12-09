@@ -222,6 +222,15 @@ private:
 };
 
 /// @summary Portable schema-versioned settings stored at `expstrap/data/settings.json` (Schema v2 — 74 options).
+constexpr size_t kFolderMemoryCap = 200;   ///< LRU cap for per-folder view memory
+struct FolderMemoryEntry {
+    std::string column;               // sort column id ("" if unknown)
+    bool        ascending  = true;
+    std::string filter;               // quick-filter id ("" = unknown)
+    std::string view;                 // "details" | "list" | "grid" | "tiles" ("" = unknown)
+    int64_t     touched_ms = 0;       // last-touch epoch ms (LRU eviction key)
+};
+
 struct AppSettings {
     int schema_version                = 2;
 
@@ -369,7 +378,9 @@ struct AppSettings {
     std::vector<std::string> recent_folders;
     std::vector<std::string> hidden_context_verbs;
     std::unordered_map<std::string, std::string> approved_plugin_hashes; // §5 plugin_id -> sha256 hex approved by user
-    std::unordered_map<std::string, std::string> per_folder_filters;    // §3.8 normalized folder -> last filter
+    /// §3.8 (0.0.7): per-folder memory — last sort column/direction, quick filter and view mode.
+    /// Capped LRU (kFolderMemoryCap entries, evicted by `touched_ms`), persisted in settings.json as `folderMemory`.
+    std::unordered_map<std::string, FolderMemoryEntry> folder_memory;
     std::unordered_map<std::string, std::string> folder_icon_overrides; // §3.5 normalized folder -> tint hex or icon preset
     std::vector<ToolbarButtonSpec> toolbar_buttons = ToolbarButtonSpec::default_toolbar();
     std::vector<KeybindingSpec> keybindings        = KeybindingSpec::default_keybindings();

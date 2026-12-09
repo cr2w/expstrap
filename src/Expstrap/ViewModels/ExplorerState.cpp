@@ -172,18 +172,73 @@ const TabState& MainViewModel::focused_pane() const {
     return (dual_pane_ && right_pane_focused_) ? secondary_pane_ : active_tab();
 }
 
+// §3.8 (0.0.7): per-folder memory helpers (LRU-capped, persisted in settings.json as `folderMemory`).
+std::string home_view_to_string(core::ViewMode m) noexcept {
+    switch (m) {
+        case core::ViewMode::List:  return "list";
+        case core::ViewMode::Grid:  return "grid";
+        case core::ViewMode::Tiles: return "tiles";
+        case core::ViewMode::Details:
+        default:                    return "details";
+    }
+}
+
+void MainViewModel::touch_folder_memory_(const TabState& pane) {
+    if (!env_.settings().remember_last_filter) return;
+    if (pane.is_home()) return;
+    const std::string key = pane.current_path;
+    if (key.empty()) return;
+    core::FolderMemoryEntry e;
+    e.column     = pane.sort_spec.column_id;
+    e.ascending  = pane.sort_spec.ascending;
+    e.filter     = pane.active_filter;
+    e.view       = home_view_to_string(pane.view_mode);
+    e.touched_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::system_clock::now().time_since_epoch()).count();
+    auto& m = env_.settings().folder_memory;
+    m[key] = std::move(e);
+    if (m.size() > core::kFolderMemoryCap) {
+        std::vector<std::pair<int64_t, std::string>> by_touch;
+        by_touch.reserve(m.size());
+        for (const auto& [k2, v2] : m) by_touch.emplace_back(v2.touched_ms, k2);
+        std::sort(by_touch.begin(), by_touch.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        const size_t drop = m.size() - core::kFolderMemoryCap;
+        for (size_t i = 0; i < drop; ++i) m.erase(by_touch[i].second);
+    }
+    env_.save_settings();
+}
+
+void MainViewModel::apply_folder_memory_(TabState& pane) {
+    // Resets filter first, then applies remembered sort/filter/view for pane.current_path.
+    if (!env_.settings().remember_last_filter) {
+        pane.active_filter = env_.settings().default_open_filter;
+        return;
+    }
+    const auto& m = env_.settings().folder_memory;
+    const auto it = m.find(pane.current_path);
+    if (it == m.end()) {
+        pane.active_filter = env_.settings().default_open_filter;
+        return;
+    }
+    const auto& e = it->second;
+    if (!e.column.empty()) {
+        pane.sort_spec.column_id = e.column;
+        pane.sort_spec.ascending = e.ascending;
+    }
+    pane.active_filter = e.filter.empty() ? env_.settings().default_open_filter : e.filter;
+    if (e.view == "details")    pane.view_mode = core::ViewMode::Details;
+    else if (e.view == "list")  pane.view_mode = core::ViewMode::List;
+    else if (e.view == "grid")  pane.view_mode = core::ViewMode::Grid;
+    else if (e.view == "tiles") pane.view_mode = core::ViewMode::Tiles;
+}
+
 void MainViewModel::new_tab(std::string_view path) {
     TabState tab;
     const std::string resolved = core::PathUtils::resolve_address_input(
         path, shell::ShellEnumerator::user_profile_directory());
     tab.current_path = resolved.empty() ? "shell:Home" : resolved;
-    // §3.8: restore remembered per-folder filter when enabled.
-    if (env_.settings().remember_last_filter) {
-        const auto it = env_.settings().per_folder_filters.find(tab.current_path);
-        if (it != env_.settings().per_folder_filters.end() && !it->second.empty()) {
-            tab.active_filter = it->second;
-        }
-    }
+    // §3.8: restore remembered per-folder sort/filter/view when enabled.
+    apply_folder_memory_(tab);
     for (const auto& pc : plugin_host_.query_custom_columns()) {
         tab.columns.push_back(pc);
     }
@@ -530,11 +585,8 @@ void MainViewModel::reapply_filter_and_sort(TabState& pane) {
 void MainViewModel::set_active_filter(std::string_view filter_mode) {
     TabState& pane = focused_pane();
     pane.active_filter = std::string(filter_mode);
-    // §3.8: remember last filter per folder.
-    if (env_.settings().remember_last_filter && !pane.is_home()) {
-        env_.settings().per_folder_filters[pane.current_path] = pane.active_filter;
-        env_.save_settings();
-    }
+    // §3.8: remember last filter per folder (write-through to the folder memory).
+    touch_folder_memory_(pane);
     reapply_filter_and_sort(pane);
     status_message_ = "Filter: " + pane.active_filter;
 }
@@ -548,6 +600,7 @@ void MainViewModel::toggle_folder_sizes_view() {
         request_lazy_folder_sizes(pane);
     }
     reapply_filter_and_sort(pane);
+    touch_folder_memory_(pane);
 }
 
 void MainViewModel::request_lazy_folder_sizes(TabState& pane) {
@@ -619,6 +672,7 @@ void MainViewModel::apply_pending_folder_sizes() {
 void MainViewModel::navigate_to(std::string_view raw_input, bool push_history) {
     cancel_search();
     TabState& pane = focused_pane();
+    touch_folder_memory_(pane);   // §3.8: snapshot the outbound folder's sort/filter/view
     std::string resolved;
     if (core::archive::ArchiveVirtualFs::is_archive_uri(raw_input) ||
         core::remote::RemoteVirtualFs::is_remote_uri(raw_input)) {
@@ -635,15 +689,8 @@ void MainViewModel::navigate_to(std::string_view raw_input, bool push_history) {
     }
     pane.current_path = resolved;
     address_edit_mode_ = false;
-    // §3.8: restore remembered filter for the destination folder.
-    if (env_.settings().remember_last_filter) {
-        const auto it = env_.settings().per_folder_filters.find(resolved);
-        pane.active_filter = (it != env_.settings().per_folder_filters.end() && !it->second.empty())
-            ? it->second
-            : env_.settings().default_open_filter;
-    } else {
-        pane.active_filter = env_.settings().default_open_filter; // §3.8: no leak of the previous folder's filter
-    }
+    // §3.8: restore remembered sort/filter/view for the destination folder.
+    apply_folder_memory_(pane);
     load_pane_directory(pane);
     rebuild_sidebar();
     refresh_preview();
@@ -652,9 +699,11 @@ void MainViewModel::navigate_to(std::string_view raw_input, bool push_history) {
 void MainViewModel::go_back() {
     TabState& pane = focused_pane();
     if (pane.back_stack.empty()) return;
+    touch_folder_memory_(pane);   // §3.8: snapshot outbound folder
     pane.forward_stack.push_back(pane.current_path);
     pane.current_path = std::move(pane.back_stack.back());
     pane.back_stack.pop_back();
+    apply_folder_memory_(pane);
     load_pane_directory(pane);
     refresh_preview();
 }
@@ -662,9 +711,11 @@ void MainViewModel::go_back() {
 void MainViewModel::go_forward() {
     TabState& pane = focused_pane();
     if (pane.forward_stack.empty()) return;
+    touch_folder_memory_(pane);   // §3.8: snapshot outbound folder
     pane.back_stack.push_back(pane.current_path);
     pane.current_path = std::move(pane.forward_stack.back());
     pane.forward_stack.pop_back();
+    apply_folder_memory_(pane);
     load_pane_directory(pane);
     refresh_preview();
 }
@@ -1045,6 +1096,7 @@ void MainViewModel::toggle_sort_column(std::string_view col_id) {
         pane.sort_spec.ascending = true;
     }
     core::FileListEngine::sort_entries(pane.items, pane.sort_spec);
+    touch_folder_memory_(pane);   // §3.8: sort choice is part of the folder memory
 }
 
 void MainViewModel::toggle_column_visibility(std::string_view col_id) {
@@ -2314,6 +2366,19 @@ void MainViewModel::toggle_win_e_override(bool enable) {
 void MainViewModel::toggle_system_ifeo_redirect(bool enable) {
     const std::string exe_p = core::PathUtils::to_utf8(win::executable_directory() / "expstrap.exe");
     std::string err;
+    // §13 (v0.0.7): query HKLM first (read-only, no admin needed) and short-circuit the no-op cases —
+    // the UAC prompt now appears only when the registry state actually has to change. When an IFEO
+    // value really exists, removing it still requires one consent: Windows keeps IFEO machine-wide.
+    refresh_integration_status();
+    const bool currently_active = settings_ui_.integration_status.system_wide_ifeo_active;
+    if (enable == currently_active) {
+        env_.settings().system_ifeo_redirect = currently_active;
+        env_.save_settings();
+        settings_ui_.banner_note = enable
+            ? "explorer.exe IFEO redirect is already enabled."
+            : "explorer.exe IFEO redirect is not active — nothing to remove.";
+        return;
+    }
     if (integration_mgr_.apply_system_wide_ifeo_redirect(exe_p, enable, &err)) {
         env_.settings().system_ifeo_redirect = enable;
         settings_ui_.banner_note = enable
@@ -3031,10 +3096,10 @@ void MainViewModel::execute_command_by_id(std::string_view cmd_id) {
     else if (cmd_id == "view:focus_pane") { if (is_dual_pane()) set_right_pane_focused(!is_right_pane_focused()); }
     else if (cmd_id == "view:preview_pane") toggle_right_panel();
     else if (cmd_id == "view:sidebar") toggle_sidebar_visibility();
-    else if (cmd_id == "view:details") focused_pane().view_mode = core::ViewMode::Details;
-    else if (cmd_id == "view:list")    focused_pane().view_mode = core::ViewMode::List;
-    else if (cmd_id == "view:grid")    focused_pane().view_mode = core::ViewMode::Grid;
-    else if (cmd_id == "view:tiles")   focused_pane().view_mode = core::ViewMode::Tiles;
+    else if (cmd_id == "view:details") { focused_pane().view_mode = core::ViewMode::Details; remember_current_folder_state(); }
+    else if (cmd_id == "view:list")    { focused_pane().view_mode = core::ViewMode::List;    remember_current_folder_state(); }
+    else if (cmd_id == "view:grid")    { focused_pane().view_mode = core::ViewMode::Grid;    remember_current_folder_state(); }
+    else if (cmd_id == "view:tiles")   { focused_pane().view_mode = core::ViewMode::Tiles;   remember_current_folder_state(); }
     else if (cmd_id == "view:hidden") {
         env_.settings().show_hidden_files = !env_.settings().show_hidden_files;
         env_.save_settings();

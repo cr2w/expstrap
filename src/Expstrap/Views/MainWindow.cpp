@@ -5123,7 +5123,10 @@ void MainWindow::on_left_click(float px, float py, bool double_click, bool ctrl,
                 return;
             case HitZone::Kind::ViewMenuOption: {
                 auto& p = vm_.focused_pane();
-                if (it->index < 4) p.view_mode = static_cast<core::ViewMode>(it->index);
+                if (it->index < 4) {
+                    p.view_mode = static_cast<core::ViewMode>(it->index);
+                    vm_.remember_current_folder_state();
+                }
                 view_dropdown_open_ = false;
                 return;
             }

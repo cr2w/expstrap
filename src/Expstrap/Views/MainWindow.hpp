@@ -271,7 +271,6 @@ private:
     void render_home_view(float x, float y, float w, float h);
     void render_pane(vm::TabState& pane, bool is_right_pane, float x, float y, float w, float h);
     void render_preview_pane(float x, float y, float w, float h);
-    void render_quick_view_popup(float win_w, float win_h);
     std::optional<size_t> qv_text_hit_at(float mx, float my);         // §17 (v0.0.6): text position under the cursor in the Quick View text preview
     core::RgbaColor file_icon_tint(const core::RgbaColor& fallback) const;  // §8 (v0.0.6): icon recolor (theme-derived or custom hex), honouring the on/off toggle
     size_t pinned_sidebar_group_index() const;               // §18 (v0.0.6): index of the "pinned" sidebar group (SIZE_MAX when absent)

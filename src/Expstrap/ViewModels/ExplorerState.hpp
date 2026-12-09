@@ -333,6 +333,13 @@ public:
     void refresh_current();
 
     // Filter Dropdown & Folder Sizes (§3.8 & §3.9)
+    /// §3.8 (0.0.7): per-folder memory (LRU, capped at kFolderMemoryCap) — snapshot the outbound
+    /// folder's sort column/direction, quick filter and view mode; applied on re-entry when
+    /// `remember_last_filter` is on. Filter writes go through set_active_filter / sort / view changes.
+    void touch_folder_memory_(const TabState& pane);
+    void apply_folder_memory_(TabState& pane);
+    /// Public: snapshot the focused pane's current state into the folder memory (write-through).
+    void remember_current_folder_state() { touch_folder_memory_(focused_pane()); }
     void set_active_filter(std::string_view filter_mode);
     void reapply_filter_and_sort(TabState& pane);
     void toggle_folder_sizes_view();

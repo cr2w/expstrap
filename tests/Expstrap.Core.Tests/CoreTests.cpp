@@ -664,6 +664,31 @@ void test_settings_matrix_adaptive_theme_and_security() {
         CHECK_EQ(SettingsCatalog::format_value(reloaded, desc.id), before);
     }
 
+    // 1b. §3.8 (0.0.7): per-folder memory — capped LRU round-trip through settings.json
+    {
+        AppSettings ss;
+        for (int i = 0; i < 5; ++i) {
+            FolderMemoryEntry e;
+            e.column = i % 2 ? "size" : "modified";
+            e.ascending = (i % 2) == 0;
+            e.filter = "images";
+            e.view = "grid";
+            e.touched_ms = 1000 + i;
+            ss.folder_memory["C:\\f" + std::to_string(i)] = e;
+        }
+        AppSettings rr;
+        CHECK_TRUE(AppSettings::from_json_string(ss.to_json_string(2), rr));
+        CHECK_EQ(rr.folder_memory.size(), size_t(5));
+        CHECK_EQ(rr.folder_memory["C:\\f3"].column, std::string("size"));
+        CHECK_EQ(rr.folder_memory["C:\\f3"].ascending, false);
+        CHECK_EQ(rr.folder_memory["C:\\f3"].filter, std::string("images"));
+        CHECK_EQ(rr.folder_memory["C:\\f3"].view, std::string("grid"));
+        // legacy perFolderFilters migrates
+        AppSettings migrated3;
+        CHECK_TRUE(AppSettings::from_json_string(R"({"perFolderFilters":{"D:\\legacy":"archives"}})", migrated3));
+        CHECK_EQ(migrated3.folder_memory["D:\\legacy"].filter, std::string("archives"));
+    }
+
     // 2. §3.3 OKLCH Adaptive Theme generator across dark, light, and high-contrast presets
     const RgbaColor seed_orange{217, 119, 6, 255};
     const auto ad_dark  = ThemeDefinition::generate_adaptive_theme(seed_orange, "dark");

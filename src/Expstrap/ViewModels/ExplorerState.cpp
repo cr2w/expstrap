@@ -172,6 +172,95 @@ const TabState& MainViewModel::focused_pane() const {
     return (dual_pane_ && right_pane_focused_) ? secondary_pane_ : active_tab();
 }
 
+// §16 (v0.0.7): Home page card pin/unpin/reorder helpers.
+std::vector<shell::QuickLink> MainViewModel::full_home_cards() const {
+    const auto& s = env_.settings();
+    std::vector<const shell::QuickLink*> all;
+    all.reserve(quick_links_.size());
+    for (const auto& q : quick_links_) {
+        if (q.target_path == "shell:Home") continue;
+        all.push_back(&q);
+    }
+    // Effective full order: explicitly-ordered targets first (in saved sequence), then the rest.
+    std::vector<const shell::QuickLink*> effective;
+    effective.reserve(all.size());
+    std::vector<const shell::QuickLink*> rest = all;
+    for (const auto& wanted : s.home_card_order) {
+        for (auto it = rest.begin(); it != rest.end(); ++it) {
+            if ((*it)->target_path == wanted) {
+                effective.push_back(*it);
+                rest.erase(it);
+                break;
+            }
+        }
+    }
+    effective.insert(effective.end(), rest.begin(), rest.end());
+    std::vector<shell::QuickLink> out;
+    out.reserve(effective.size());
+    for (const auto* q : effective) out.push_back(*q);
+    return out;
+}
+
+std::vector<shell::QuickLink> MainViewModel::ordered_home_cards() const {
+    const auto& s = env_.settings();
+    const auto is_hidden = [&s](const std::string& p) {
+        return std::find(s.home_hidden_cards.begin(), s.home_hidden_cards.end(), p) != s.home_hidden_cards.end();
+    };
+    std::vector<shell::QuickLink> out;
+    for (auto& q : full_home_cards()) {
+        if (!is_hidden(q.target_path)) out.push_back(std::move(q));
+    }
+    return out;
+}
+
+void MainViewModel::toggle_home_card(std::string_view target_path) {
+    auto& hidden = env_.settings().home_hidden_cards;
+    const std::string key(target_path);
+    const auto it = std::find(hidden.begin(), hidden.end(), key);
+    if (it != hidden.end()) hidden.erase(it);
+    else hidden.push_back(key);
+    env_.save_settings();
+    if (repaint_cb_) repaint_cb_();
+}
+
+void MainViewModel::move_home_card(std::string_view target_path, int delta) {
+    // Build the effective full order (shown + hidden), swap the entry by delta, persist all keys.
+    const auto& s = env_.settings();
+    std::vector<std::string> order;
+    order.reserve(quick_links_.size() + s.home_card_order.size());
+    std::vector<std::string> rest;
+    for (const auto& q : quick_links_) {
+        if (q.target_path == "shell:Home") continue;
+        if (std::find(s.home_card_order.begin(), s.home_card_order.end(), q.target_path) == s.home_card_order.end()) {
+            rest.push_back(q.target_path);
+        }
+    }
+    for (const auto& wanted : s.home_card_order) {
+        for (const auto& q : quick_links_) {
+            if (q.target_path == wanted && q.target_path != "shell:Home") { order.push_back(wanted); break; }
+        }
+    }
+    order.insert(order.end(), rest.begin(), rest.end());
+    const auto it = std::find(order.begin(), order.end(), std::string(target_path));
+    if (it == order.end()) return;
+    const int idx = static_cast<int>(it - order.begin());
+    const int ni = std::clamp(idx + delta, 0, static_cast<int>(order.size()) - 1);
+    if (ni == idx) return;
+    // Swap step-by-step so multi-slot moves (delta magnitude > 1) work too.
+    const int step = (ni > idx) ? 1 : -1;
+    for (int i = idx; i != ni; i += step) std::swap(order[static_cast<size_t>(i)], order[static_cast<size_t>(i + step)]);
+    env_.settings().home_card_order = order;
+    env_.save_settings();
+    if (repaint_cb_) repaint_cb_();
+}
+
+void MainViewModel::reset_home_cards() {
+    env_.settings().home_card_order.clear();
+    env_.settings().home_hidden_cards.clear();
+    env_.save_settings();
+    if (repaint_cb_) repaint_cb_();
+}
+
 // §3.8 (0.0.7): per-folder memory helpers (LRU-capped, persisted in settings.json as `folderMemory`).
 std::string home_view_to_string(core::ViewMode m) noexcept {
     switch (m) {

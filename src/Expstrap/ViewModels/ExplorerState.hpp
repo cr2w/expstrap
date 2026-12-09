@@ -109,7 +109,8 @@ enum class ActiveOverlay {
     UndoHistoryDialog,      // §4.9 visual undo/redo stack inspector
     PerformancePanel,       // §2.5 live Performance & Diagnostics panel
     SessionsDialog,         // §4.2 save / switch named tab & split-view sessions
-    ConfirmPermanentDelete  // 0.0.5 destructive-action confirmation (§delete_to_recycle_bin)
+    ConfirmPermanentDelete, // 0.0.5 destructive-action confirmation (§delete_to_recycle_bin)
+    HomeCustomize           // §16 (0.0.7): pin/unpin/reorder Home page cards
 };
 
 /// §17 (v0.0.7): the floating Quick View window was removed — the right-hand Info/Preview
@@ -440,6 +441,13 @@ public:
     const std::vector<SidebarGroup>& sidebar_groups() const noexcept { return sidebar_groups_; }
     const std::vector<shell::DriveInfo>& drives() const noexcept { return drives_; }
     const std::vector<shell::QuickLink>& quick_links() const noexcept { return quick_links_; }
+    /// §16 (v0.0.7): Home cards honoring homeCardOrder/homeHiddenCards.
+    std::vector<shell::QuickLink> ordered_home_cards() const;
+    /// §16: effective full order including hidden cards (for the customize panel).
+    std::vector<shell::QuickLink> full_home_cards() const;
+    void toggle_home_card(std::string_view target_path);
+    void move_home_card(std::string_view target_path, int delta);
+    void reset_home_cards();
     void rebuild_sidebar();
     void toggle_sidebar_group(size_t index);
     void toggle_sidebar_visibility();

@@ -2239,14 +2239,19 @@ void MainWindow::render_home_view(float x, float y, float w, float h) {
     draw_rect_themed(rt_, br, th, open_btn, th.metrics.button_radius, th.colors.accent);
     draw_utf8_text(rt_, fmt_bold_, br, {255, 255, 255, 255}, "Open Folder...", {open_btn.left + 18.0f, open_btn.top, open_btn.right, open_btn.bottom});
     hit_zones_.push_back({HitZone::Kind::HomeOpenFolderBtn, open_btn.left, open_btn.top, 140.0f, 30.0f, 0, {}, false, 0});
+    // §16: secondary "Customize" button — reorder/pin/unpin the cards below.
+    const D2D1_RECT_F cust_btn{x + w - 276.0f, cy + 2.0f, x + w - 176.0f, cy + 32.0f};
+    draw_rect_themed(rt_, br, th, cust_btn, th.metrics.button_radius, th.colors.surface_alt, &th.colors.border);
+    draw_vector_icon(br, "gear", cust_btn.left + 10.0f, cust_btn.top + 7.0f, 16.0f, th.colors.text_secondary);
+    draw_utf8_text(rt_, fmt_body_, br, th.colors.text_primary, "Customize", {cust_btn.left + 32.0f, cust_btn.top, cust_btn.right, cust_btn.bottom});
+    hit_zones_.push_back({HitZone::Kind::HomeCustomizeBtn, cust_btn.left, cust_btn.top, 100.0f, 30.0f, 0, {}, false, 0});
     cy += 44.0f;
 
     draw_utf8_text(rt_, fmt_bold_, br, th.colors.text_secondary, "Quick Access", {x + 24.0f, cy, x + w, cy + 24.0f});
     cy += 28.0f;
 
     float cx = x + 24.0f;
-    for (const auto& q : vm_.quick_links()) {
-        if (q.target_path == "shell:Home") continue;
+    for (const auto& q : vm_.ordered_home_cards()) {
         const float cw = 158.0f, ch = 54.0f;
         if (cx + cw > x + w - 20.0f) {
             cx = x + 24.0f;
@@ -4440,6 +4445,81 @@ void MainWindow::render_active_overlay(float win_w, float win_h) {
         }
         }
         theme_editor_footer_done:;
+    } else if (ov == vm::ActiveOverlay::HomeCustomize) {
+        // §16 (v0.0.7): customize the Home page — pin/unpin cards, reorder them. Persists immediately.
+        const auto& cards = vm_.full_home_cards();
+        const auto& s = vm_.env().settings();
+        const float pw = 540.0f;
+        const float row_h = 44.0f;
+        const float ph = std::min(560.0f, 150.0f + static_cast<float>(cards.size()) * row_h);
+        const float px = (win_w - pw) * 0.5f, py = (win_h - ph) * 0.5f;
+        draw_rect_themed(rt_, br, th, {px, py, px + pw, py + ph}, th.metrics.corner_radius + 2.0f, th.colors.surface, &th.colors.border);
+        draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, "H O M E   P A G E",
+                       {px + 20.0f, py + 14.0f, px + 300.0f, py + 30.0f});
+        draw_utf8_text(rt_, fmt_title_, br, th.colors.text_primary, "Customize Home",
+                       {px + 20.0f, py + 26.0f, px + 400.0f, py + 56.0f});
+        const D2D1_RECT_F x_btn{px + pw - 46.0f, py + 18.0f, px + pw - 14.0f, py + 44.0f};
+        draw_rect_themed(rt_, br, th, x_btn, 4.0f, th.colors.surface_alt, &th.colors.border);
+        draw_utf8_text(rt_, fmt_body_, br, th.colors.text_primary, "X", {x_btn.left, x_btn.top, x_btn.right, x_btn.bottom});
+        hit_zones_.push_back({HitZone::Kind::OverlayCloseBtn, x_btn.left, x_btn.top, 32.0f, 26.0f, 0, {}, false, 0});
+
+        draw_utf8_text(rt_, fmt_small_, br, th.colors.text_secondary,
+                       "Tick a card to show it on Home; untick to hide. Arrows reorder.",
+                       {px + 20.0f, py + 58.0f, px + pw - 20.0f, py + 76.0f});
+
+        float ry = py + 82.0f;
+        const auto is_hidden = [&s](const std::string& p2) {
+            return std::find(s.home_hidden_cards.begin(), s.home_hidden_cards.end(), p2) != s.home_hidden_cards.end();
+        };
+        for (size_t i = 0; i < cards.size(); ++i) {
+            const auto& q = cards[i];
+            const bool hidden = is_hidden(q.target_path);
+            const D2D1_RECT_F row{px + 16.0f, ry, px + pw - 16.0f, ry + row_h - 6.0f};
+            draw_rect_themed(rt_, br, th, row, 5.0f, hidden ? th.colors.surface_alt : th.colors.surface, &th.colors.border);
+            // show/hide checkbox
+            const D2D1_RECT_F cb{row.left + 10.0f, row.top + (row.bottom - row.top - 20.0f) * 0.5f,
+                                 row.left + 30.0f, row.top + (row.bottom - row.top + 20.0f) * 0.5f};
+            draw_rect_themed(rt_, br, th, cb, 4.0f, hidden ? th.colors.input_bg : th.colors.accent,
+                             hidden ? &th.colors.border : nullptr);
+            if (!hidden) {
+                br->SetColor(to_d2d(core::RgbaColor{255, 255, 255, 255}));
+                rt_->DrawLine({cb.left + 4.0f, (cb.top + cb.bottom) * 0.5f}, {cb.left + 9.0f, cb.bottom - 5.0f}, br, 2.0f);
+                rt_->DrawLine({cb.left + 9.0f, cb.bottom - 5.0f}, {cb.right - 4.0f, cb.top + 5.0f}, br, 2.0f);
+            }
+            hit_zones_.push_back({HitZone::Kind::HomeCustomizeToggle, cb.left, cb.top, 24.0f, 22.0f, 0, q.target_path, false, 0});
+            draw_vector_icon(br, q.icon, row.left + 40.0f, row.top + 8.0f, 18.0f, hidden ? th.colors.text_muted : file_icon_tint(th.colors.accent));
+            draw_utf8_text(rt_, fmt_body_, br, hidden ? th.colors.text_muted : th.colors.text_primary, q.label,
+                           {row.left + 66.0f, row.top + 2.0f, row.right - 130.0f, row.top + 18.0f});
+            draw_utf8_text(rt_, fmt_small_, br, th.colors.text_muted, hidden ? "Hidden from Home" : "Shown on Home",
+                           {row.left + 66.0f, row.top + 18.0f, row.right - 130.0f, row.bottom});
+            // reorder arrows
+            const D2D1_RECT_F up_b{row.right - 96.0f, row.top + 5.0f, row.right - 52.0f, row.bottom - 5.0f};
+            const D2D1_RECT_F dn_b{row.right - 48.0f, row.top + 5.0f, row.right - 4.0f, row.bottom - 5.0f};
+            draw_rect_themed(rt_, br, th, up_b, 4.0f, th.colors.surface_alt, &th.colors.border);
+            draw_rect_themed(rt_, br, th, dn_b, 4.0f, th.colors.surface_alt, &th.colors.border);
+            const float ucx = (up_b.left + up_b.right) * 0.5f, ucy = (up_b.top + up_b.bottom) * 0.5f;
+            const float dcx = (dn_b.left + dn_b.right) * 0.5f, dcy = (dn_b.top + dn_b.bottom) * 0.5f;
+            br->SetColor(to_d2d(th.colors.text_primary));
+            rt_->DrawLine({ucx - 6.0f, ucy + 3.0f}, {ucx, ucy - 4.0f}, br, 2.0f);
+            rt_->DrawLine({ucx, ucy - 4.0f}, {ucx + 6.0f, ucy + 3.0f}, br, 2.0f);
+            rt_->DrawLine({dcx - 6.0f, dcy - 3.0f}, {dcx, dcy + 4.0f}, br, 2.0f);
+            rt_->DrawLine({dcx, dcy + 4.0f}, {dcx + 6.0f, dcy - 3.0f}, br, 2.0f);
+            hit_zones_.push_back({HitZone::Kind::HomeCustomizeUp, up_b.left, up_b.top, 44.0f, up_b.bottom - up_b.top, 0, q.target_path, false, 0});
+            hit_zones_.push_back({HitZone::Kind::HomeCustomizeDown, dn_b.left, dn_b.top, 44.0f, dn_b.bottom - dn_b.top, 0, q.target_path, false, 0});
+            ry += row_h;
+        }
+
+        const float fy = py + ph - 46.0f;
+        const D2D1_RECT_F reset_btn{px + 20.0f, fy, px + 20.0f + 170.0f, fy + 30.0f};
+        draw_rect_themed(rt_, br, th, reset_btn, 4.0f, th.colors.surface_alt, &th.colors.border);
+        draw_utf8_text(rt_, fmt_small_, br, th.colors.text_primary, "Reset to default",
+                       {reset_btn.left + 12.0f, reset_btn.top, reset_btn.right, reset_btn.bottom});
+        hit_zones_.push_back({HitZone::Kind::HomeCustomizeReset, reset_btn.left, reset_btn.top, 170.0f, 30.0f, 0, {}, false, 0});
+        const D2D1_RECT_F done_btn{px + pw - 140.0f, fy, px + pw - 20.0f, fy + 30.0f};
+        draw_rect_themed(rt_, br, th, done_btn, 4.0f, th.colors.accent);
+        draw_utf8_text(rt_, fmt_bold_, br, {255, 255, 255, 255}, "Done",
+                       {done_btn.left + 34.0f, done_btn.top, done_btn.right, done_btn.bottom});
+        hit_zones_.push_back({HitZone::Kind::OverlayCloseBtn, done_btn.left, done_btn.top, 120.0f, 30.0f, 0, {}, false, 0});
     } else if (ov == vm::ActiveOverlay::ContextMenuEditor) {
         const float pw = 660.0f, ph = 440.0f;
         const float px = (win_w - pw) * 0.5f, py = (win_h - ph) * 0.5f;
@@ -5149,6 +5229,21 @@ void MainWindow::on_left_click(float px, float py, bool double_click, bool ctrl,
             case HitZone::Kind::HomeCard:
                 vm_.close_context_menu();
                 vm_.navigate_to(it->payload, true);
+                return;
+            case HitZone::Kind::HomeCustomizeBtn:
+                vm_.set_overlay(vm::ActiveOverlay::HomeCustomize);
+                return;
+            case HitZone::Kind::HomeCustomizeToggle:
+                vm_.toggle_home_card(it->payload);
+                return;
+            case HitZone::Kind::HomeCustomizeUp:
+                vm_.move_home_card(it->payload, -1);
+                return;
+            case HitZone::Kind::HomeCustomizeDown:
+                vm_.move_home_card(it->payload, +1);
+                return;
+            case HitZone::Kind::HomeCustomizeReset:
+                vm_.reset_home_cards();
                 return;
             case HitZone::Kind::HomeOpenFolderBtn: {
                 IFileOpenDialog* dlg = nullptr;

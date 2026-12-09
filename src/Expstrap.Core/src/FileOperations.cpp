@@ -1255,6 +1255,12 @@ bool AppSettings::from_json_string(std::string_view text, AppSettings& out, std:
     for (const auto& v : root.get("recentFolders").as_array()) {
         if (v.is_string()) s.recent_folders.push_back(v.as_string());
     }
+    for (const auto& v : root.get("homeCardOrder").as_array()) {
+        if (v.is_string()) s.home_card_order.push_back(v.as_string());
+    }
+    for (const auto& v : root.get("homeHiddenCards").as_array()) {
+        if (v.is_string()) s.home_hidden_cards.push_back(v.as_string());
+    }
     if (root.contains("toolbarButtons") && root.get("toolbarButtons").is_array()) {
         std::vector<ToolbarButtonSpec> tbs;
         for (const auto& tv : root.get("toolbarButtons").as_array()) {
@@ -1435,6 +1441,13 @@ std::string AppSettings::to_json_string(int indent) const {
     JsonValue::Array recent;
     for (const auto& r : recent_folders) recent.emplace_back(r);
     root["recentFolders"] = std::move(recent);
+
+    JsonValue::Array hco;
+    for (const auto& r : home_card_order) hco.emplace_back(r);
+    root["homeCardOrder"] = std::move(hco);
+    JsonValue::Array hhc;
+    for (const auto& r : home_hidden_cards) hhc.emplace_back(r);
+    root["homeHiddenCards"] = std::move(hhc);
 
     JsonValue::Array tbs;
     for (const auto& b : toolbar_buttons) tbs.push_back(b.to_json());

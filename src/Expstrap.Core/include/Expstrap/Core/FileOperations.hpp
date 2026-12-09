@@ -376,6 +376,10 @@ struct AppSettings {
     // User collections & per-folder customizations
     std::vector<std::string> pinned_folders;
     std::vector<std::string> recent_folders;
+    /// §16 (v0.0.7): Home page card customization — order + hidden set (by quick-link target_path).
+    /// Cards absent from home_card_order keep their natural relative order at the end.
+    std::vector<std::string> home_card_order;
+    std::vector<std::string> home_hidden_cards;
     std::vector<std::string> hidden_context_verbs;
     std::unordered_map<std::string, std::string> approved_plugin_hashes; // §5 plugin_id -> sha256 hex approved by user
     /// §3.8 (0.0.7): per-folder memory — last sort column/direction, quick filter and view mode.

@@ -13,6 +13,10 @@
 #include <system_error>
 #include <cstdio>
 #include <cctype>
+#include <cmath>
+#include <cstdlib>
+#include <string>
+#include <vector>
 
 #if defined(_WIN32)
   #include <windows.h>
@@ -2475,6 +2479,44 @@ void MainViewModel::open_duplicate_finder() {
 
 namespace {
 
+// ---------- HSV <-> RGB (for the Advanced / Adaptive Studio color picker) ----------
+struct HsvColor { float h = 0.0f, s = 0.0f, v = 0.0f; };  // h in degrees 0..360, s/v in 0..1
+
+HsvColor rgb_to_hsv(core::RgbaColor c) {
+    const float r = c.r / 255.0f, g = c.g / 255.0f, b = c.b / 255.0f;
+    const float mx = std::max({r, g, b}), mn = std::min({r, g, b});
+    const float d = mx - mn;
+    HsvColor out;
+    out.v = mx;
+    out.s = (mx <= 0.0f) ? 0.0f : d / mx;
+    if (d <= 0.0f) { out.h = 0.0f; return out; }
+    if (mx == r)      out.h = 60.0f * (std::fmod((g - b) / d, 6.0f));
+    else if (mx == g) out.h = 60.0f * (((b - r) / d) + 2.0f);
+    else              out.h = 60.0f * (((r - g) / d) + 4.0f);
+    if (out.h < 0.0f) out.h += 360.0f;
+    return out;
+}
+
+core::RgbaColor hsv_to_rgb(float h, float s, float v) {
+    h = std::fmod(h, 360.0f);
+    if (h < 0.0f) h += 360.0f;
+    s = std::clamp(s, 0.0f, 1.0f);
+    v = std::clamp(v, 0.0f, 1.0f);
+    const float c = v * s;
+    const float hp = h / 60.0f;
+    const float x = c * (1.0f - std::fabs(std::fmod(hp, 2.0f) - 1.0f));
+    float r = 0.0f, g = 0.0f, b = 0.0f;
+    if (hp < 1.0f)      { r = c; g = x; }
+    else if (hp < 2.0f) { r = x; g = c; }
+    else if (hp < 3.0f) { g = c; b = x; }
+    else if (hp < 4.0f) { g = x; b = c; }
+    else if (hp < 5.0f) { r = x; b = c; }
+    else                { r = c; b = x; }
+    const float m = v - c;
+    auto q = [m](float f) { return static_cast<uint8_t>(std::lround(std::clamp(f + m, 0.0f, 1.0f) * 255.0f)); };
+    return core::RgbaColor{q(r), q(g), q(b), 255};
+}
+
 // Advanced-mode token table: label -> member pointer into ThemeColors. Order = display order.
 struct ThemeTokenField {
     const char* label;
@@ -2570,7 +2612,19 @@ void MainViewModel::open_theme_editor(std::string_view base_id) {
     t.seed_buffer = t.draft.colors.accent.to_hex();
     t.simple_variant = t.draft.is_dark ? "dark" : "light";
     t.focused_token = -1;
+    t.editing_field = -1;
     t.token_hex_buffer.clear();
+    t.rgb_buffer.clear();
+    t.token_scroll = 0;
+    t.advanced = false;
+    t.adaptive = false;
+    t.adaptive_seed_buffer = env_.settings().adaptive_seed_hex;
+    t.adaptive_variant = env_.settings().adaptive_preset;
+    // Seed the picker from the accent token so dragging feels alive immediately
+    {
+        const auto hsv = rgb_to_hsv(t.draft.colors.accent);
+        t.picker_h = hsv.h; t.picker_s = hsv.s; t.picker_v = hsv.v;
+    }
     t.status.clear();
     overlay_ = ActiveOverlay::ThemeEditor;
 }
@@ -2588,8 +2642,189 @@ void MainViewModel::theme_editor_derive_simple() {
     t.status = "Palette derived from " + seed.to_hex() + " (" + t.simple_variant + "). Fine-tune in Advanced, then Save.";
 }
 
+void MainViewModel::theme_editor_sync_token_buffers_(const core::RgbaColor& c) {
+    auto& t = theme_editor_ui_;
+    t.token_hex_buffer = c.to_hex();
+    char rbuf[8], gbuf[8], bbuf[8];
+    std::snprintf(rbuf, sizeof(rbuf), "%u", static_cast<unsigned>(c.r));
+    std::snprintf(gbuf, sizeof(gbuf), "%u", static_cast<unsigned>(c.g));
+    std::snprintf(bbuf, sizeof(bbuf), "%u", static_cast<unsigned>(c.b));
+    t.rgb_buffer = (t.editing_field == 1) ? rbuf : (t.editing_field == 2) ? gbuf : (t.editing_field == 3) ? bbuf : t.rgb_buffer;
+}
+
+void MainViewModel::theme_editor_focus_tab(int tab) {
+    auto& t = theme_editor_ui_;
+    t.advanced = (tab == 1);
+    t.adaptive = (tab == 2);
+    t.name_editing = false;
+    t.seed_editing = false;
+    t.editing_field = -1;
+    t.focused_token = -1;
+    if (t.adaptive) {
+        t.adaptive_seed_buffer = env_.settings().adaptive_seed_hex;
+        t.adaptive_variant = env_.settings().adaptive_preset;
+        t.token_hex_buffer = t.adaptive_seed_buffer;
+        t.editing_field = 0;
+        core::RgbaColor seed{217, 119, 6, 255};
+        core::RgbaColor::parse_hex(t.adaptive_seed_buffer, seed);
+        const auto hsv = rgb_to_hsv(seed);
+        t.picker_h = hsv.h; t.picker_s = hsv.s; t.picker_v = hsv.v;
+        // Start the draft from the live adaptive palette so edits default to it.
+        t.draft = core::ThemeDefinition::generate_adaptive_theme(seed, t.adaptive_variant == "auto"
+                     ? ( (env_.system_prefers_light() ? "light" : "dark") ) : t.adaptive_variant,
+                     "adaptive", "Adaptive");
+        t.status = "Pick any color — the app repaints live. Save when you like it.";
+        return;
+    }
+    t.adaptive_seed_buffer = t.draft.colors.accent.to_hex();
+}
+
+void MainViewModel::theme_editor_sync_picker_from_target() {
+    auto& t = theme_editor_ui_;
+    core::RgbaColor c{217, 119, 6, 255};
+    if (t.adaptive) {
+        core::RgbaColor::parse_hex(t.adaptive_seed_buffer, c);
+    } else if (t.focused_token >= 0 && static_cast<size_t>(t.focused_token) < kThemeTokenCount) {
+        c = t.draft.colors.*(kThemeTokenFields[t.focused_token].field);
+    } else {
+        c = t.draft.colors.accent;
+    }
+    const auto hsv = rgb_to_hsv(c);
+    t.picker_h = hsv.h; t.picker_s = hsv.s; t.picker_v = hsv.v;
+    t.token_hex_buffer = c.to_hex();
+    if (!t.adaptive) {
+        if (t.editing_field >= 1 && t.editing_field <= 3) {
+            char buf[8];
+            std::snprintf(buf, sizeof(buf), "%u",
+                          static_cast<unsigned>(t.editing_field == 1 ? c.r : (t.editing_field == 2 ? c.g : c.b)));
+            t.rgb_buffer = buf;
+        }
+    }
+}
+
+std::string MainViewModel::theme_editor_channel(int channel) const {
+    const auto& t = theme_editor_ui_;
+    core::RgbaColor c{217, 119, 6, 255};
+    if (t.adaptive) {
+        core::RgbaColor::parse_hex(t.adaptive_seed_buffer, c);
+    } else if (t.focused_token >= 0 && static_cast<size_t>(t.focused_token) < kThemeTokenCount) {
+        c = t.draft.colors.*(kThemeTokenFields[t.focused_token].field);
+    }
+    char buf[8];
+    std::snprintf(buf, sizeof(buf), "%u",
+                  static_cast<unsigned>(channel == 0 ? c.r : (channel == 1 ? c.g : c.b)));
+    return buf;
+}
+
+void MainViewModel::theme_editor_apply_picker_hsv() {
+    auto& t = theme_editor_ui_;
+    const core::RgbaColor c = hsv_to_rgb(t.picker_h, t.picker_s, t.picker_v);
+    if (t.adaptive) {
+        t.adaptive_seed_buffer = c.to_hex();
+        theme_editor_adaptive_regenerate();   // also syncs token_hex_buffer + picker
+        return;
+    }
+    if (t.focused_token < 0 || static_cast<size_t>(t.focused_token) >= kThemeTokenCount) {
+        t.status = "Select a token first, then drag the picker.";
+        return;
+    }
+    t.draft.colors.*(kThemeTokenFields[t.focused_token].field) = c;
+    theme_editor_sync_token_buffers_(c);
+    t.status = std::string(kThemeTokenFields[t.focused_token].label) + " updated live.";
+    // keep the seed field in Simple mode honest if accent is the edited token
+    if (kThemeTokenFields[t.focused_token].field == &core::ThemeColors::accent) {
+        t.seed_buffer = c.to_hex();
+    }
+}
+
+void MainViewModel::theme_editor_apply_rgb_field() {
+    auto& t = theme_editor_ui_;
+    if (t.editing_field < 1 || t.editing_field > 3) return;
+    const int channel = t.editing_field - 1;   // 0=R 1=G 2=B
+    char* endp = nullptr;
+    const long v = std::strtol(t.rgb_buffer.c_str(), &endp, 10);
+    if (endp == t.rgb_buffer.c_str() || v < 0 || v > 255) {
+        t.status = "Channel must be 0-255.";
+        return;
+    }
+    if (t.adaptive) {
+        // Adaptive Studio: the channel belongs to the SEED color.
+        core::RgbaColor seed{217, 119, 6, 255};
+        core::RgbaColor::parse_hex(t.adaptive_seed_buffer, seed);
+        if (channel == 0) seed.r = static_cast<uint8_t>(v);
+        else if (channel == 1) seed.g = static_cast<uint8_t>(v);
+        else seed.b = static_cast<uint8_t>(v);
+        seed.a = 255;
+        t.adaptive_seed_buffer = seed.to_hex();
+        const auto hsv = rgb_to_hsv(seed);
+        t.picker_h = hsv.h; t.picker_s = hsv.s; t.picker_v = hsv.v;
+        theme_editor_adaptive_regenerate();
+        return;
+    }
+    if (t.focused_token < 0 || static_cast<size_t>(t.focused_token) >= kThemeTokenCount) return;
+    auto c = t.draft.colors.*(kThemeTokenFields[t.focused_token].field);
+    if (channel == 0) c.r = static_cast<uint8_t>(v);
+    else if (channel == 1) c.g = static_cast<uint8_t>(v);
+    else c.b = static_cast<uint8_t>(v);
+    c.a = 255;
+    t.draft.colors.*(kThemeTokenFields[t.focused_token].field) = c;
+    const auto hsv = rgb_to_hsv(c);
+    t.picker_h = hsv.h; t.picker_s = hsv.s; t.picker_v = hsv.v;
+    t.token_hex_buffer = c.to_hex();
+    t.status = std::string(kThemeTokenFields[t.focused_token].label) + " updated.";
+}
+
+void MainViewModel::theme_editor_adaptive_regenerate() {
+    auto& t = theme_editor_ui_;
+    core::RgbaColor seed{217, 119, 6, 255};
+    if (!core::RgbaColor::parse_hex(t.adaptive_seed_buffer, seed)) {
+        t.status = "Invalid seed color — use #RRGGBB (e.g. #3B82F6).";
+        return;
+    }
+    std::string preset = t.adaptive_variant;
+    if (preset == "auto") preset = env_.system_prefers_light() ? "light" : "dark";
+    t.draft = core::ThemeDefinition::generate_adaptive_theme(seed, preset, "adaptive", "Adaptive");
+    const auto hsv = rgb_to_hsv(seed);
+    t.picker_h = hsv.h; t.picker_s = hsv.s; t.picker_v = hsv.v;
+    t.adaptive_seed_buffer = seed.to_hex();
+    t.token_hex_buffer = seed.to_hex();
+    t.status = "Adaptive preview from " + seed.to_hex() + " (" + t.adaptive_variant + ") — unsaved. Save commits it.";
+}
+
+void MainViewModel::theme_editor_adaptive_save() {
+    auto& t = theme_editor_ui_;
+    core::RgbaColor seed{217, 119, 6, 255};
+    if (!core::RgbaColor::parse_hex(t.adaptive_seed_buffer, seed)) {
+        t.status = "Invalid seed color — use #RRGGBB.";
+        return;
+    }
+    env_.settings().adaptive_seed_hex = seed.to_hex();
+    env_.settings().adaptive_preset  = t.adaptive_variant;
+    env_.settings().theme_id         = "adaptive";
+    env_.save_settings();
+    env_.refresh_active_theme();
+    t.status = "Adaptive theme saved — the whole app will use " + seed.to_hex() + " on every run.";
+    status_message_ = t.status;
+}
+
 void MainViewModel::theme_editor_apply_token_hex() {
     auto& t = theme_editor_ui_;
+    if (t.adaptive) {
+        std::string buf = t.token_hex_buffer;
+        if (!buf.empty() && buf.front() != '#') buf = "#" + buf;
+        core::RgbaColor parsed{217, 119, 6, 255};
+        if (!core::RgbaColor::parse_hex(buf, parsed)) {
+            t.status = "Invalid seed color — expected #RRGGBB.";
+            return;
+        }
+        parsed.a = 255;
+        t.adaptive_seed_buffer = parsed.to_hex();
+        t.token_hex_buffer = parsed.to_hex();
+        const auto hsv = rgb_to_hsv(parsed);
+        t.picker_h = hsv.h; t.picker_s = hsv.s; t.picker_v = hsv.v;
+        theme_editor_adaptive_regenerate();
+        return;
+    }
     if (t.focused_token < 0 || static_cast<size_t>(t.focused_token) >= kThemeTokenCount) return;
     core::RgbaColor parsed{0, 0, 0, 255};
     if (!core::RgbaColor::parse_hex(t.token_hex_buffer, parsed)) {
@@ -2599,6 +2834,8 @@ void MainViewModel::theme_editor_apply_token_hex() {
     parsed.a = 255; // token alpha is 255 for all editable fields
     t.draft.colors.*(kThemeTokenFields[t.focused_token].field) = parsed;
     t.token_hex_buffer = parsed.to_hex();
+    const auto hsv = rgb_to_hsv(parsed);
+    t.picker_h = hsv.h; t.picker_s = hsv.s; t.picker_v = hsv.v;
     t.status = std::string(kThemeTokenFields[t.focused_token].label) + " updated.";
 }
 
@@ -2610,9 +2847,11 @@ void MainViewModel::theme_editor_focus_token(int token_index) {
         return;
     }
     t.focused_token = token_index;
+    t.editing_field = 0;   // hex field is the focused edit context by default
     t.token_hex_buffer = (t.draft.colors.*(kThemeTokenFields[token_index].field)).to_hex();
     t.name_editing = false;
     t.seed_editing = false;
+    theme_editor_sync_picker_from_target();
 }
 
 void MainViewModel::theme_editor_save(bool apply) {
@@ -2650,7 +2889,8 @@ bool MainViewModel::is_any_text_input_focused() const noexcept {
            settings_ui_.editing_text_setting ||
            overlay_ == ActiveOverlay::CommandPalette ||
            (overlay_ == ActiveOverlay::ThemeEditor &&
-            (theme_editor_ui_.name_editing || theme_editor_ui_.seed_editing || theme_editor_ui_.focused_token >= 0));
+            (theme_editor_ui_.name_editing || theme_editor_ui_.seed_editing || theme_editor_ui_.focused_token >= 0 ||
+             theme_editor_ui_.editing_field >= 0));
 }
 
 std::vector<core::CommandItem> MainViewModel::collect_all_commands() const {

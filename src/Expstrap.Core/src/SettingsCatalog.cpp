@@ -293,6 +293,7 @@ std::vector<std::string> SettingsCatalog::sections() {
         "All Settings",  // §16 (0.0.5): one-page view of every setting; NOT a real section — search & descriptor filtering ignore it.
         "General",
         "Appearance",
+        "Adaptive Theme",
         "Behavior",
         "File operations",
         "Context menu",
@@ -316,10 +317,8 @@ const std::vector<SettingDescriptor>& SettingsCatalog::all_descriptors() {
         {"general.default_folder",      "General", "Custom Startup Folder",         "Folder opened on launch when Startup Page Behavior is default-folder", SettingControlKind::Choice, {"shell:Home", "shell:Downloads", "shell:Desktop", "shell:Documents", "C:\\"}},
         {"general.startup_splash",      "General", "Show Startup Timing Badge",     "Show cold-start timing badge in status bar", SettingControlKind::Toggle, {}},
 
-        // 2. Appearance (25)
+        // 2. Appearance (23)
         {"appearance.theme",            "Appearance", "Active Theme",               "16 hand-crafted palettes plus OKLCH Adaptive Theme", SettingControlKind::Choice, {"ember", "dusk", "workbench", "deep-sea", "paper", "terminal", "windows-xp", "windows-98", "windows-7-aero", "macos-classic", "nord", "gruvbox-dark", "catppuccin-mocha", "solarized-dark", "tokyonight", "amoled", "adaptive"}},
-        {"appearance.adaptive_seed",    "Appearance", "Adaptive Theme Seed Color",  "OKLCH perceptual primary hex color used when Active Theme is 'adaptive'", SettingControlKind::Choice, {"#D97706", "#3B82F6", "#10B981", "#E11D48", "#8B5CF6", "#0D9488", "#F59E0B"}},
-        {"appearance.adaptive_preset",  "Appearance", "Adaptive Theme Variant",     "Adaptive generates matching light & dark variants from one seed color; 'auto' follows Windows light/dark mode", SettingControlKind::Choice, {"auto", "dark", "light", "high-contrast"}},
         {"appearance.accent_override",  "Appearance", "Custom Accent Override",     "Optional hex accent override applied on top of any theme (empty = theme default)", SettingControlKind::Choice, {"", "#E07A3F", "#38BDF8", "#34D399", "#F43F5E", "#FBBF24"}},
         {"appearance.icon_recolor",     "Appearance", "Recolor File Icons",         "Paint file, folder, archive, drive and sidebar glyphs with one color instead of their per-category colors", SettingControlKind::Toggle, {}},
         {"appearance.icon_color_src",   "Appearance", "Icon Color Source",          "'theme' derives the icon color from the active theme's accent; 'custom' uses your own hex color (independent of the theme)", SettingControlKind::Choice, {"theme", "custom"}},
@@ -338,6 +337,9 @@ const std::vector<SettingDescriptor>& SettingsCatalog::all_descriptors() {
         {"appearance.preview_position", "Appearance", "Info / Preview Pane Dock",   "Dock right info/preview inspector on right or bottom", SettingControlKind::Choice, {"right", "bottom"}},
         {"appearance.preview_width",    "Appearance", "Info / Preview Width (px)",  "Width of the right info/preview inspector", SettingControlKind::Number, {"250", "295", "360", "420"}},
         {"appearance.icon_set",         "Appearance", "Folder & File Icon Set",     "6 distinct folder/file icon styles (System, Fluent, Minimal Outline/Filled, Duotone, Flat Solid)", SettingControlKind::Choice, {"fluent", "system", "minimal-outline", "minimal-filled", "duotone", "flat-solid"}},
+        // 2b. Adaptive Theme (2) — one seed → perceptual OKLCH light/dark palettes
+        {"appearance.adaptive_seed",    "Adaptive Theme", "Adaptive Theme Seed Color",  "OKLCH perceptual primary hex color used when Active Theme is 'adaptive'", SettingControlKind::Choice, {"#D97706", "#3B82F6", "#10B981", "#E11D48", "#8B5CF6", "#0D9488", "#F59E0B"}},
+        {"appearance.adaptive_preset",  "Adaptive Theme", "Adaptive Theme Variant",     "Adaptive generates matching light & dark variants from one seed color; 'auto' follows Windows light/dark mode", SettingControlKind::Choice, {"auto", "dark", "light", "high-contrast"}},
         {"appearance.backdrop",         "Appearance", "Window Backdrop Material",   "DWM solid surface, Windows 11 Mica, or Acrylic translucency", SettingControlKind::Choice, {"solid", "mica", "acrylic"}},
         {"appearance.show_sidebar",     "Appearance", "Show Navigation Sidebar",    "Toggle entire left/right sidebar (Ctrl+Shift+B)", SettingControlKind::Toggle, {}},
         {"appearance.sidebar_system",   "Appearance", "Show System / Drives in Sidebar", "Show Drives & This PC group in sidebar", SettingControlKind::Toggle, {}},
@@ -363,7 +365,6 @@ const std::vector<SettingDescriptor>& SettingsCatalog::all_descriptors() {
         {"behavior.confirm_perm_del",   "Behavior", "Ask Before Permanent Delete",  "Confirm Shift+Delete permanent file removal", SettingControlKind::Toggle, {}},
         {"behavior.multi_del_thresh",   "Behavior", "Multi-Delete Confirm Count",   "Warn when deleting at least N selected items", SettingControlKind::Number, {"3", "5", "10", "25"}},
         {"behavior.space_action",       "Behavior", "Spacebar Action in File List", "Toggle right Info/Preview panel ('toggle-info'), or disable ('off')", SettingControlKind::Choice, {"toggle-info", "off"}},
-        {"behavior.space_quick_view",   "Behavior", "Allow Spacebar Shortcut",      "Enable Spacebar shortcut when no text input has focus", SettingControlKind::Toggle, {}},
         {"behavior.type_to_search",     "Behavior", "Typing Starts Folder Search",  "Typing characters directly in a folder opens an inline search bar (Esc clears)", SettingControlKind::Toggle, {}},
         {"behavior.default_filter",     "Behavior", "Default Folder Filter",        "Initial filter mode when entering a folder", SettingControlKind::Choice, {"all", "files", "folders", "images", "videos", "audio", "documents", "archives"}},
         {"behavior.remember_filter",    "Behavior", "Remember Filter Per Folder",   "Persist and restore the last active filter for each folder", SettingControlKind::Toggle, {}},
@@ -520,7 +521,6 @@ std::string SettingsCatalog::format_value(const AppSettings& s, std::string_view
     if (id == "behavior.confirm_perm_del")   return yn(s.ask_before_permanent_delete);
     if (id == "behavior.multi_del_thresh")   return std::to_string(s.multi_delete_confirm_threshold);
     if (id == "behavior.space_action")       return s.spacebar_action;
-    if (id == "behavior.space_quick_view")   return yn(s.spacebar_quick_view);
     if (id == "behavior.type_to_search")     return yn(s.type_to_search);
     if (id == "behavior.default_filter")     return s.default_open_filter;
     if (id == "behavior.remember_filter")    return yn(s.remember_last_filter);
@@ -654,7 +654,6 @@ bool SettingsCatalog::set_value(AppSettings& s, std::string_view id, std::string
     if (id == "behavior.confirm_perm_del")   { s.ask_before_permanent_delete = parse_bool_val(val); return true; }
     if (id == "behavior.multi_del_thresh")   { s.multi_delete_confirm_threshold = std::max(1, std::atoi(val.c_str())); return true; }
     if (id == "behavior.space_action")       { s.spacebar_action = val; return true; }
-    if (id == "behavior.space_quick_view")   { s.spacebar_quick_view = parse_bool_val(val); return true; }
     if (id == "behavior.type_to_search")     { s.type_to_search = parse_bool_val(val); return true; }
     if (id == "behavior.default_filter")     { s.default_open_filter = val; return true; }
     if (id == "behavior.remember_filter")    { s.remember_last_filter = parse_bool_val(val); return true; }

@@ -18,11 +18,7 @@
 
 namespace expstrap::services {
 
-namespace {
-
-/// §17: resolve Adaptive Theme "auto" against the Windows light/dark personalization setting.
-/// Defaults to dark when the value is missing or unreadable (matches historic behavior).
-bool system_prefers_light() noexcept {
+bool PortableEnvironment::system_prefers_light() noexcept {
 #if defined(_WIN32)
     DWORD value = 0;
     DWORD size  = sizeof(value);
@@ -36,6 +32,8 @@ bool system_prefers_light() noexcept {
     return false;
 #endif
 }
+
+namespace {
 
 std::string read_file_utf8(const std::filesystem::path& p) {
     std::ifstream ifs(p, std::ios::binary);

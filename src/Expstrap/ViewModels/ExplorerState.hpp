@@ -243,16 +243,30 @@ const std::vector<ThemeTokenDisplay>& theme_token_table();
 std::string theme_token_hex(const core::ThemeDefinition& theme, size_t index);
 
 struct ThemeEditorUiState {
-    bool advanced = false;
+    bool advanced = false;              // tab == 1
+    bool adaptive = false;              // tab == 2 (Adaptive Studio — 0.0.7)
     bool name_editing = false;
     std::string name_buffer;
     bool seed_editing = false;
     std::string seed_buffer;
     std::string simple_variant = "dark"; // "dark" | "light"
+    // Adaptive Studio (0.0.7): seed-driven, always-live preview; Save commits to settings.
+    std::string adaptive_seed_buffer = "#D97706";
+    std::string adaptive_variant = "dark"; // "auto" | "light" | "dark"
     int focused_token = -1;             // advanced mode: index into the token table (-1 = none)
     std::string token_hex_buffer;       // buffered hex for the focused token (Enter applies)
     std::string status;                 // one-line status shown in the editor footer
-    core::ThemeDefinition draft;        // working palette (rendered live)
+    core::ThemeDefinition draft;        // working palette (rendered live — app chrome repaints with it)
+    // Advanced mode: palette token list scroll (wheel over the list)
+    int token_scroll = 0;
+    // Shared SV-square + hue-strip picker (Advanced token editing & Adaptive Studio)
+    float picker_h = 0.08f, picker_s = 0.75f, picker_v = 0.85f;
+    bool picker_drag_sv = false;
+    bool picker_drag_hue = false;
+    // Field editing within Hex/RGB (advanced token or adaptive seed):
+    //   -1 = not editing, 0 = hex field (buffer: token_hex_buffer / adaptive_seed_buffer), 1..3 = R/G/B (buffer: rgb_buffer)
+    int editing_field = -1;
+    std::string rgb_buffer;
 };
 
 class MainViewModel {
@@ -473,6 +487,13 @@ public:
     void theme_editor_derive_simple();       // re-derive draft palette from seed_buffer + simple_variant
     void theme_editor_apply_token_hex();     // commit token_hex_buffer -> focused token
     void theme_editor_focus_token(int token_index);
+    void theme_editor_focus_tab(int tab);          // 0 simple, 1 advanced, 2 adaptive (Adaptive Studio)
+    void theme_editor_apply_picker_hsv();          // picker state -> focused token (advanced) or adaptive seed (adaptive), live
+    void theme_editor_sync_picker_from_target();   // pull HSV from the focused token / adaptive seed
+    void theme_editor_apply_rgb_field();            // Enter in a R/G/B field: commit that channel to the focused token
+    void theme_editor_adaptive_regenerate();        // adaptive seed buffer -> draft (OKLCH), does NOT persist
+    void theme_editor_adaptive_save();              // commit adaptive seed/preset to settings + apply now
+    std::string theme_editor_channel(int channel) const;   // R/G/B channel preview of the current target (0..2)
     void theme_editor_save(bool apply);      // write expstrap/data/themes/<id>.json (never clobbers a builtin id)
     void theme_editor_refresh_themes();      // reload expstrap/data/themes/*.json from disk
     void apply_setting_mutation(std::string_view setting_id);
@@ -577,6 +598,7 @@ private:
     std::string preview_target_path_;
     SettingsUiState settings_ui_;
     ThemeEditorUiState theme_editor_ui_;
+    void theme_editor_sync_token_buffers_(const core::RgbaColor& c);
     UpdateUiState update_ui_;
     bool customize_mode_ = false;
     core::remote::RemoteVirtualFs remote_vfs_;

@@ -38,7 +38,7 @@ Chords listed here are the defaults. The ones seeded into `expstrap/data/keybind
 | `Alt+P` | Toggle right-hand Preview Pane |
 | `Ctrl+Shift+B` | Toggle left Sidebar tree |
 | `Ctrl+H` | Toggle hidden files visibility |
-| `Alt+Space` | Open floating Quick View for the selection |
+| `Alt+Space` | Toggle the right Info/Preview panel for the selection (same as Space by default) |
 | `Ctrl+Shift+A` | Toggle Always-on-Top window pin |
 | `Ctrl+Shift+T` | Reopen closed tab |
 | `Win+Shift+E` *(optional)* | Global summon hotkey (off by default; toggle in `settings.json`) |

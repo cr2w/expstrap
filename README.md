@@ -20,9 +20,9 @@
 
 ### everyday flow
 - **inline rename done right** — one-click or `f2`, small in-place input, caret movement, mouse-drag selection, double-click word select, multi-byte (cyrillic/cjk) safe editing
-- **type-to-search** — just start typing in the file list; `space` stays bound to quick view (`spacebar`), every other printable character starts an incremental search
+- **type-to-search** — just start typing in the file list; `space` toggles the info/preview panel (`spacebar` action), every other printable character starts an incremental search
 - **tabs, dual pane & sessions** — groups, colors, pinning, reopen-closed (`ctrl+shift+t`), `ctrl+1..9` jump, `f3` split, named sessions
-- **quick view** — `spacebar` on files (images, audio/video, pdf, fonts, archives, lrc); on folders it shows a real file tree; text previews are scrollable and selectable/copyable
+- **info / preview panel** — the right-hand panel renders a live preview (images, audio/video, pdf, fonts, archives, lrc); on folders it shows a real file tree; text and lyrics previews are scrollable and selectable/copyable; `space` toggles it
 - **pin your own folders** — drag a folder onto the pinned sidebar group, or right-click → pin
 
 ### files & drag & drop
@@ -96,7 +96,8 @@ docs:
 - [x] `0.0.4` — experimental open/save dialog interception (ui automation, win10+11), zero-startup-index search, known-folder quick access
 - [x] `0.0.5` — GitHub update check + in-app auto-update, preview pane audio transport, archive/app previews, single-view picker, reworked first-run setup
 - [x] `0.0.5.5` — single-instance `wm_copydata` forwarding, toolbar filter menu, retry-as-admin on file-op failures, type-to-search unification, adaptive single-submenu, in-app theme editor v1
-- [x] `0.0.6` — rename editor v2, drag & drop visuals + dwell navigation, per-folder filters, sort icons menu, theme editor remake, icon recoloring, exact file-op errors + windows-gui handoff, native verb merging (run as administrator / 7-zip), quick-view folder trees, pinned folders (drag or right-click), updater temp cleanup
+- [x] `0.0.6` — rename editor v2, drag & drop visuals + dwell navigation, per-folder filters, sort icons menu, theme editor remake, icon recoloring, exact file-op errors + windows-gui handoff, native verb merging (run as administrator / 7-zip), folder trees in the info panel, pinned folders (drag or right-click), updater temp cleanup
+- [ ] `0.0.7` — adaptive studio (live OKLCH seed → whole-app repaint, saved into settings), remade advanced token editor (SV-square + hue picker, hex & R/G/B fields, scrollable token list), theme cards render each palette's own font & button style, type-to-search/backspace latch fixes, press-flash feedback, dwell-to-navigate tuning
 - [ ] `0.1.0-beta` — indexed content search, cloud provider status badges, multi-tab workspace profiles
 
 see [`CHANGELOG.md`](CHANGELOG.md) for the full per-release history.

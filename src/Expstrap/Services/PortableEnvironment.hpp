@@ -92,6 +92,9 @@ public:
     void save_context_menu();
     const std::string& context_menu_parse_error() const noexcept { return context_menu_parse_error_; }
 
+    /// §17: resolve Adaptive Theme "auto" against the Windows light/dark personalization setting.
+    /// Defaults to dark when the value is missing or unreadable (matches historic behavior).
+    static bool system_prefers_light() noexcept;
     const std::vector<core::ThemeDefinition>& themes() const noexcept { return themes_; }
     const core::ThemeDefinition& active_theme() const noexcept { return active_theme_; }
     bool set_active_theme(std::string_view theme_id);

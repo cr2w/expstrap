@@ -18,6 +18,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "../Shell/FileDrop.hpp"
@@ -110,6 +111,8 @@ struct HitZone {
         UpdateToast,
         UpdateToastDismiss,
         PreviewPlayPause,
+        ThemePickerSV,
+        ThemePickerHue,
         OpenArchiveBtn,
         SortMenuBtn,
         SortMenuOption,
@@ -164,6 +167,13 @@ private:
     float mouse_y_ = -1.0f;
 #if defined(_WIN32)
     D2D1_RECT_F preview_pane_rect_{};   // §17 (v0.0.7): stored by render_preview_pane for wheel hit-testing
+    // §7 (v0.0.7): Theme Editor picker rects (stored by render for WM_MOUSEMOVE hit-testing while dragging)
+    D2D1_RECT_F te_sv_rect_{};
+    D2D1_RECT_F te_hue_rect_{};
+    D2D1_RECT_F te_token_list_rect_{};   // Advanced token list (mouse wheel scrolls it)
+    const core::ThemeDefinition& ui_theme() const;  // live overlay draft while Theme Editor is open (app chrome repaints)
+    std::unordered_map<std::string, void*> theme_font_cache_;  // theme-id -> IDWriteTextFormat* (own font for gallery cards)
+    void release_theme_font_cache();
 #endif
     bool window_active_ = true;
     bool search_focused_ = false;
@@ -285,6 +295,8 @@ private:
     void render_sort_menu(float win_w, float win_h);
 
     void on_left_click(float px, float py, bool double_click, bool ctrl, bool shift);
+    void apply_picker_drag(float px, float py);   // §7 (v0.0.7): Theme Editor SV square / hue strip dragging
+    IDWriteTextFormat* theme_font_for(const core::ThemeDefinition& t);   // §9 (v0.0.7): per-theme gallery card font (cached)
     void on_middle_click(float px, float py);
     void on_right_click(float px, float py);
     void on_key_down(WPARAM vk, bool ctrl, bool shift, bool alt);
